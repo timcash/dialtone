@@ -1,4 +1,6 @@
 /target
+/dist/
+/logs/
 /.installer-tests-*/
 /bin
 .DS_Store

@@ -2,6 +2,8 @@
 
 ## 1. Install
 
+Install **v0.5.3** (binary only, SHA-256 verified, placed in `~/.local/bin` or `$HOME\.local\bin` on Windows without editing `PATH` or starting a node):
+
 Linux / macOS:
 
 ```sh
@@ -14,14 +16,47 @@ Windows (PowerShell):
 $s = curl.exe -fsSL https://raw.githubusercontent.com/timcash/dialtone/main/install.ps1 | Out-String; if ($LASTEXITCODE) { throw 'install.ps1 download failed' }; iex $s
 ```
 
-Verifies SHA-256 and places only the binary in `~/.local/bin` (`$HOME\.local\bin` on Windows) without editing `PATH` or starting a node. See [`docs/install.md`](docs/install.md) for platforms, options, and source builds.
+See [`docs/install.md`](docs/install.md) for platforms, options, and source builds.
 
-## 2. CLI (`dialtone --help`)
+## 2. Go Developer CLI (`cli/` + `dialtone.json`)
+
+This repository follows the `timcash/template3` Go CLI layout while keeping the mesh runtime in Rust (along with `xtask` and Python installer tests). The root [`dialtone.json`](dialtone.json) manifest records the repo name, runtime language (`rust`), runtime path (`.`), CLI version, runtime version, and `protocol_version: 1`.
+
+Build or run the Go CLI from `cli/`:
+
+```sh
+cd cli
+go build ./...
+go vet ./...
+go run ./cmd/dialtone help
+```
+
+Or build a local CLI binary and run commands from the repo root:
+
+```sh
+go -C cli build -o ../dist/dialtone-cli ./cmd/dialtone
+```
+
+| Command | Description |
+| --- | --- |
+| `dialtone build [--profile release\|debug\|dist] [--json]` | Builds the Rust `dialtone` runtime with `cargo`, copies outputs into `dist/`, and writes matching `.sha256` checksum files plus `dist/build-manifest.json`. |
+| `dialtone test [--only xtask,rust,installers,go,lint] [--json]` | Runs the `xtask` + Rust workspace test suite (`cargo test --workspace`), Python installer fixture tests (`tests/installers.py`), and Go CLI tests (`go test ./...`), writing per-step logs and `state.json` under `logs/`. |
+| `dialtone dev [--listen 127.0.0.1:0] [--state-dir <dir>] [--duration <dur>]` | Starts the Rust `dialtone` runtime locally on a loopback port with an isolated state directory and live HUD reload (`DIALTONE_HUD_DIR=src/hud`), stopping cleanly on `SIGINT`/`SIGTERM`. |
+| `dialtone serve [flags]` | Alias for `dialtone dev`. |
+| `dialtone deploy [--json]` | Dry-run only deployment planner. Verifies local `dist/` binaries and `.sha256` checksums and prints the plan without changing any remote host, release, or hosted route. |
+| `dialtone auth [--strict] [--json]` | Checks required toolchains (`go`, `cargo`, `rustc`, `git`, and `python3` via `PATH`, `~/.cargo/bin`, `%USERPROFILE%\.cargo\bin`, and `/usr/local/go/bin`), validates `dialtone.json`, and readies `dist/` and `logs/` without using `gh` or `uv`. |
+| `dialtone code [package\|serve] [flags]` | Packages tracked repository source files for `/code` into `dist/code.tar.gz` + `.sha256`, or serves `/code` and `/code/<file>` read-only on loopback HTTP (`code serve`). |
+| `dialtone git [status\|branch\|log\|diff]` | Read-only repository git inspection. |
+| `dialtone api [--addr http://127.0.0.1:8788] [--path /api/boot-status]` | Queries a local loopback Dialtone node HTTP API. |
+| `dialtone runtime -- <args...>` | Invokes the built Rust `dialtone` binary directly. |
+| `dialtone version [--json]` | Prints CLI, runtime, and protocol versions from `dialtone.json`. |
+
+## 3. Rust Runtime CLI (`dialtone --help`)
 
 ```text
 usage: dialtone [action] [flags]
 
-Single-binary Iroh 1.3 + Rust mesh control plane, local status HUD, blob store & daemon.
+Single-binary Iroh 1.5 + Rust mesh control plane, local status HUD, blob store & daemon.
 Running `dialtone` with no arguments boots in dependency order and prints the local Web HUD URL.
 
 actions:
@@ -88,49 +123,37 @@ transport (the default: relays on, no public DNS or DHT, Tailscale addresses lef
   --allow-tailnet          Also use Tailscale addresses
 ```
 
-## 3. Template Alignment
-
-Keep `dialtone`'s repository layout, single-entry developer script (`./dialtone.sh <action>`), test reporting, and loopback UI aligned with [`timcash/template`](https://github.com/timcash/template):
-
-- One entrypoint per repo (`./dialtone.sh <action>`) owning lint, build, test, dev, and deploy without ad-hoc helper scripts.
-- Loopback-only local UI (`127.0.0.1`) reading live state from a single authoritative writer—never a fake fixture or exposed network server.
-- As new developer commands or recorded test-UI loops are added, follow `timcash/template`'s action names (`install`, `lint`, `format`, `build`, `test`, `dev`, `clean`, `deploy`) and immutable per-run `logs/state.json` + `logs/<test-id>.{json,log}` contract.
-
 ## 4. Test & Live Test Loop
 
-Dialtone has two live test loops: the **self-testing mesh loop** visible in the HUD, and the **repository verification loop** driven by `./dialtone.sh test`.
+Dialtone has two live test loops: the **self-testing mesh loop** visible in the HUD, and the **repository verification loop** driven by the Go CLI (`go -C cli run ./cmd/dialtone test`) or `./dialtone.sh test`.
 
 ### Watch the live mesh test loop (HUD + Probes)
 
-1. Start a node (use `DIALTONE_HUD_DIR=src/hud` when editing the HUD so browser reloads pick up changes without rebuilding):
+1. Start an isolated local node with live HUD reload:
 
    ```sh
-   dialtone up
-   # or with live HUD reload:
-   DIALTONE_HUD_DIR=src/hud cargo run -- up
+   go -C cli run ./cmd/dialtone dev
    ```
 
-2. Open **`http://127.0.0.1:8788`** in your browser.
+2. Open the printed loopback URL (or **`http://127.0.0.1:8788`** when running `dialtone up`) in your browser.
 3. Every running node automatically runs a **Probe** every 30s (`MSH` mesh membership, `NBR` gossip neighbors, `BEAT` two-way beats) and publishes the result in its **Beat**. Watch live pass/fail checks, neighbor Rtt, store blobs, processes, and active shell sessions update continuously in the HUD (or poll `GET http://127.0.0.1:8788/api/probe` and `GET /api/mesh`).
-4. Trigger a full live probe on demand—adding `STO` (store round trip), `PUL` (QUIC blob pulls from peers), `PRC` (supervised probe process), and `SEC` (security checks):
+4. Trigger a full live probe on demand, adding `STO` (store round trip), `PUL` (QUIC blob pulls from peers), `PRC` (supervised probe process), and `SEC` (security checks):
 
    ```sh
    dialtone probe --all
    ```
 
-### Run the automated repo test loop (`./dialtone.sh test`)
+### Run the automated repo test loop
 
 ```sh
-./dialtone.sh test --here                          # Local & CI loop: leak gate, domain lint, fmt, clippy, cargo test, release build
-./dialtone.sh test --here --only lint              # Fast gate: zero-leak check, domain language, rustfmt, clippy
+go -C cli run ./cmd/dialtone test                  # Full local loop: xtask + cargo test, Python installer fixtures, Go CLI tests, logs/
+./dialtone.sh test --here                          # xtask local loop: lint, fmt, clippy, cargo test, release build
 ./dialtone.sh test --here --only suite -- --test e2e   # Live 3-node mesh, deploy, link, invite & recovery suite
 ./dialtone.sh test --here --only installers        # Offline install.sh / install.ps1 fixture tests (Python 3.10+)
 ./dialtone.sh test --here --only scale --scale 20 --secs 30   # Live multi-node convergence & traffic budget loop
-./dialtone.sh test                                 # Full remote VM loop (reads uncommitted fleet.local.env): lint, suite, rejoin, probes, scale
-./dialtone.sh test --only probes                   # Verify every remote node's live probe passes
 ```
 
-On Windows PowerShell, invoke the same runner directly with `cargo run -q -p xtask -- test --here`.
+On Windows PowerShell, invoke the xtask runner directly with `cargo run -q -p xtask -- test --here` or run `go -C cli run ./cmd/dialtone test`.
 
 ## 5. Domain Language
 
@@ -155,6 +178,6 @@ Enforced by `./dialtone.sh test --only lint` (`.\dialtone.ps1 test --only lint` 
 
 ## 6. Docs
 
-- [`docs/install.md`](docs/install.md) — Supported platforms, SHA-256 verification, PATH setup, manual downloads, source builds, and installer tests
-- [`docs/guide.md`](docs/guide.md) — User guide, quick start, HUD controls, HTTP API reference, environment variables, and `./dialtone.sh` tasks
-- [`docs/plugins.md`](docs/plugins.md) — Blob-backed plugins and cross-OS persistent terminal sessions (`dialtone shell`)
+- [`docs/install.md`](docs/install.md) - Supported platforms, SHA-256 verification, PATH setup, manual downloads, source builds, and installer tests
+- [`docs/guide.md`](docs/guide.md) - User guide, quick start, HUD controls, HTTP API reference, environment variables, and `./dialtone.sh` tasks
+- [`docs/plugins.md`](docs/plugins.md) - Blob-backed plugins and cross-OS persistent terminal sessions (`dialtone shell`)
