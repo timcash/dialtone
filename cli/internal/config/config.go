@@ -13,7 +13,7 @@ const (
 	ProtocolVersion  = 1
 )
 
-// Manifest models the root dialtone.json file defined by the template3 layout.
+// Manifest models the root dialtone.json manifest.
 type Manifest struct {
 	Name            string `json:"name"`
 	CLIName         string `json:"cli_name,omitempty"`
@@ -108,7 +108,7 @@ func LoadFromRoot(root string) (*Config, error) {
 	}, nil
 }
 
-// Validate checks required template3 manifest fields.
+// Validate checks required dialtone.json manifest fields.
 func (m Manifest) Validate() error {
 	if m.Name == "" {
 		return errors.New("name is required")

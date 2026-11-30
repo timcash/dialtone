@@ -1,8 +1,16 @@
 # Dialtone
 
+Dialtone is a single-binary **Iroh 1.5 + Rust** peer-to-peer mesh control plane, local status HUD, content-addressed `iroh-blobs` store, process supervisor, and plugin host, wrapped by a **Go developer CLI** (`cli/` + `dialtone.json`).
+
+Current repository versions (from [`Cargo.toml`](Cargo.toml) and [`dialtone.json`](dialtone.json)):
+
+- **Runtime:** `0.6.0` (Rust)
+- **Go CLI:** `0.1.0`
+- **Protocol:** `1`
+
 ## 1. Install
 
-Install **v0.5.3** (binary only, SHA-256 verified, placed in `~/.local/bin` or `$HOME\.local\bin` on Windows without editing `PATH` or starting a node):
+Install **v0.5.3** via the release bootstrap scripts (binary only, SHA-256 verified, placed in `~/.local/bin` or `$HOME\.local\bin` on Windows without editing `PATH` or starting a node; override with `--version` / `-Version` or `DIALTONE_VERSION`), or build **v0.6.0** directly from this repository using the Go CLI in [Section 2](#2-go-developer-cli-cli--dialtonejson).
 
 Linux / macOS:
 
@@ -16,42 +24,71 @@ Windows (PowerShell):
 $s = curl.exe -fsSL https://raw.githubusercontent.com/timcash/dialtone/main/install.ps1 | Out-String; if ($LASTEXITCODE) { throw 'install.ps1 download failed' }; iex $s
 ```
 
-See [`docs/install.md`](docs/install.md) for platforms, options, and source builds.
+See [`docs/install.md`](docs/install.md) for supported platforms, version pinning (`--version` / `-Version`), manual verification, and source builds.
 
 ## 2. Go Developer CLI (`cli/` + `dialtone.json`)
 
-This repository follows the `timcash/template3` Go CLI layout while keeping the mesh runtime in Rust (along with `xtask` and Python installer tests). The root [`dialtone.json`](dialtone.json) manifest records the repo name, runtime language (`rust`), runtime path (`.`), CLI version, runtime version, and `protocol_version: 1`.
+The Go CLI in [`cli/cmd/dialtone`](cli/cmd/dialtone/main.go) wraps the Rust mesh runtime in [`src/`](src/main.rs), `xtask`, and the Python installer fixture tests. The root [`dialtone.json`](dialtone.json) manifest defines the repo name, runtime language (`rust`), runtime path (`.`), CLI version (`0.1.0`), runtime version (`0.6.0`), and `protocol_version: 1`.
 
-Build or run the Go CLI from `cli/`:
-
-```sh
-cd cli
-go build ./...
-go vet ./...
-go run ./cmd/dialtone help
-```
-
-Or build a local CLI binary and run commands from the repo root:
+Build the Go CLI binary from the repository root:
 
 ```sh
 go -C cli build -o ../dist/dialtone-cli ./cmd/dialtone
+./dist/dialtone-cli --help
+./dist/dialtone-cli version
+```
+
+Or run it directly with `go -C cli run ./cmd/dialtone <command>` (in the examples below, `dialtone` refers to `./dist/dialtone-cli` for developer CLI commands and to `dialtone runtime -- ...` or the installed Rust binary for mesh node commands):
+
+```text
+dialtone CLI (Go wrapper for the Rust dialtone runtime)
+
+Usage:
+  dialtone [--repo <dir>] <command> [flags]
+
+Commands:
+  build      Build the Rust runtime with cargo and stage outputs + .sha256 in dist/
+  test       Run xtask/Rust suite, Python installer tests, and Go CLI tests; log to logs/
+  dev        Start the local Rust dialtone node on a loopback port and stop cleanly
+  serve      Alias for dev
+  deploy     Dry-run only deployment plan (makes no remote or hosted changes)
+  auth       Check toolchains and ready a fresh local environment (no gh or uv)
+  code       Package or serve the repository source tree for /code
+  git        Read-only repository git status, branch, and recent commits
+  api        Query a local loopback dialtone node HTTP API
+  runtime    Invoke the built Rust dialtone binary directly
+  version    Print CLI, runtime, and protocol versions from dialtone.json
+  help       Show this help text
 ```
 
 | Command | Description |
 | --- | --- |
-| `dialtone build [--profile release\|debug\|dist] [--json]` | Builds the Rust `dialtone` runtime with `cargo`, copies outputs into `dist/`, and writes matching `.sha256` checksum files plus `dist/build-manifest.json`. |
-| `dialtone test [--only xtask,rust,installers,go,lint] [--json]` | Runs the `xtask` + Rust workspace test suite (`cargo test --workspace`), Python installer fixture tests (`tests/installers.py`), and Go CLI tests (`go test ./...`), writing per-step logs and `state.json` under `logs/`. |
-| `dialtone dev [--listen 127.0.0.1:0] [--state-dir <dir>] [--duration <dur>]` | Starts the Rust `dialtone` runtime locally on a loopback port with an isolated state directory and live HUD reload (`DIALTONE_HUD_DIR=src/hud`), stopping cleanly on `SIGINT`/`SIGTERM`. |
+| `dialtone auth [--strict] [--json]` | Checks required toolchains (`go`, `cargo`, `rustc`, `git`, and optional `python3` via `PATH`, `~/.cargo/bin`, `%USERPROFILE%\.cargo\bin`, and `/usr/local/go/bin`), validates `dialtone.json`, and readies `dist/` and `logs/` without using `gh` or `uv`. |
+| `dialtone build [--profile release\|debug\|dist] [--json]` | Builds the Rust `dialtone` runtime (`0.6.0`) with `cargo`, copies outputs into `dist/` atomically, and writes `.sha256` checksum files plus `dist/build-manifest.json`. |
+| `dialtone test [--only xtask,rust,installers,go,lint] [--json]` | Runs the `xtask` + Rust workspace suite (`cargo test --workspace`), Python installer fixture tests (`tests/installers.py`), and Go CLI tests (`go test ./...`), writing per-step logs and `state.json` under `logs/`. |
+| `dialtone dev [--listen 127.0.0.1:0] [--state-dir <dir>] [--duration <dur>] [--once] [--no-build]` | Starts the Rust `dialtone` runtime locally on a loopback port with an isolated `DIALTONE_STATE_DIR` and live HUD reload (`DIALTONE_HUD_DIR=src/hud`), stopping cleanly on `SIGINT`/`SIGTERM`. |
 | `dialtone serve [flags]` | Alias for `dialtone dev`. |
-| `dialtone deploy [--json]` | Dry-run only deployment planner. Verifies local `dist/` binaries and `.sha256` checksums and prints the plan without changing any remote host, release, or hosted route. |
-| `dialtone auth [--strict] [--json]` | Checks required toolchains (`go`, `cargo`, `rustc`, `git`, and `python3` via `PATH`, `~/.cargo/bin`, `%USERPROFILE%\.cargo\bin`, and `/usr/local/go/bin`), validates `dialtone.json`, and readies `dist/` and `logs/` without using `gh` or `uv`. |
-| `dialtone code [package\|serve] [flags]` | Packages tracked repository source files for `/code` into `dist/code.tar.gz` + `.sha256`, or serves `/code` and `/code/<file>` read-only on loopback HTTP (`code serve`). |
+| `dialtone deploy [--json] [--dry-run]` | Dry-run only deployment planner. Verifies local `dist/` binaries and `.sha256` checksums and prints the plan without modifying any remote host, release, or hosted route. |
+| `dialtone code [package\|serve] [--json] [--out <path>] [--listen <addr>] [--duration <dur>]` | Packages tracked source files into `dist/code.tar.gz` + `.sha256`, or serves `/code` and `/code/<file>` read-only on loopback HTTP. |
 | `dialtone git [status\|branch\|log\|diff]` | Read-only repository git inspection. |
-| `dialtone api [--addr http://127.0.0.1:8788] [--path /api/boot-status]` | Queries a local loopback Dialtone node HTTP API. |
-| `dialtone runtime -- <args...>` | Invokes the built Rust `dialtone` binary directly. |
-| `dialtone version [--json]` | Prints CLI, runtime, and protocol versions from `dialtone.json`. |
+| `dialtone api [--addr http://127.0.0.1:8788] [--path /api/boot-status] [--timeout 5s]` | Queries a local loopback Dialtone node HTTP API. |
+| `dialtone runtime -- <args...>` | Invokes the built Rust `dialtone` runtime binary directly (from `dist/` or `target/`). |
+| `dialtone version [--json]` | Prints CLI (`0.1.0`), runtime (`0.6.0`), and protocol (`1`) versions from `dialtone.json`. |
+| `dialtone help` | Prints Go CLI usage text. |
 
-## 3. Rust Runtime CLI (`dialtone --help`)
+Typical local build and verification flow:
+
+```sh
+./dist/dialtone-cli auth
+./dist/dialtone-cli build
+./dist/dialtone-cli version
+./dist/dialtone-cli deploy
+./dist/dialtone-cli test
+```
+
+## 3. Rust Runtime CLI (`dialtone runtime -- --help`)
+
+Once built with `dialtone build` (staged at `dist/dialtone`) or installed via `install.sh` / `install.ps1`, the Rust runtime exposes node, mesh, channel, blob, link, probe, and plugin commands. Invoke it directly as `dialtone <action>` or through the Go CLI as `./dist/dialtone-cli runtime -- <action>`.
 
 ```text
 usage: dialtone [action] [flags]
@@ -64,9 +101,12 @@ actions:
   join <invite>            Join a channel with an invite from any member (dialtone-invite-v2:...),
                            install this binary and start the node at login (--once: only join)
   join <secret>            Unlock (or start) a channel with its secret
+  channel create <name> [--allow task,shell,agent] Create a channel and sign its seq=1 manifest
+  channel manifest [init|sign|show|allow <plugin>|deny <plugin>] Manage signed channel policy manifest
   secret                   Generate a new channel secret (dt-...)
   allowlist [list|add|remove] [<node_id>] Manage the allowlist in ~/.dialtone/config.json
   blob [share|pull] <arg>  Share a file or text as a blob, or pull a blob by ticket
+  log [--channel <id>] [--follow] [--json] Read the encrypted channel-scoped log
   link export <name> --udp|--tcp <ip:port>    Offer a local source to peers over a direct link
   link import <node>/<name> --udp|--tcp <ip:port>  Open a peer's source and deliver it here
   link [list|close <id>]   Show links (path direct or relay, Rtt, packets), or close one
@@ -88,6 +128,7 @@ actions:
   shell kill <name> [--node <peer>] Stop a running terminal session
   devices [--json]         List the devices connected to this machine (cameras, mics, keyboards, ...)
   status                   Print this node's NodeId and transport report
+  <plugin> [args...]       Run an installed plugin binary from ~/.dialtone/plugins/<plugin>/
   help                     Show this help
 
 flags:
@@ -123,61 +164,270 @@ transport (the default: relays on, no public DNS or DHT, Tailscale addresses lef
   --allow-tailnet          Also use Tailscale addresses
 ```
 
+### Quick Start: Channels, Nodes, and Mesh
+
+Every node has a persistent Ed25519 identity (`~/.dialtone/iroh-secret-key`) and starts in an isolated standby topic until it joins an encrypted channel (`Argon2id` key derivation + `XChaCha20-Poly1305` gossip envelopes). In `v0.6.0`, channels can also carry a creator-signed policy manifest (`dialtone.channel.manifest.v1`) and an encrypted channel log (`dialtone/channel-log/v1`).
+
+```sh
+# 1. Create a channel with a signed seq=1 manifest allowing plugins
+dialtone channel create ops --allow shell,task,agent --json
+
+# 2. Boot the local node (HUD on http://127.0.0.1:8788)
+dialtone up --node node-alpha
+
+# 3. Create an expiring invite for another node to join
+dialtone invite --ttl 24h
+
+# 4. On node-beta, join with the invite and verify mesh health
+dialtone join 'dialtone-invite-v2:...' --node node-beta
+dialtone status
+dialtone probe --all
+```
+
 ## 4. Test & Live Test Loop
 
-Dialtone has two live test loops: the **self-testing mesh loop** visible in the HUD, and the **repository verification loop** driven by the Go CLI (`go -C cli run ./cmd/dialtone test`) or `./dialtone.sh test`.
+Dialtone has two test loops: the **self-testing mesh loop** visible in the local HUD, and the **repository verification loop** driven by the Go CLI.
 
 ### Watch the live mesh test loop (HUD + Probes)
 
 1. Start an isolated local node with live HUD reload:
 
    ```sh
-   go -C cli run ./cmd/dialtone dev
+   ./dist/dialtone-cli dev
    ```
 
-2. Open the printed loopback URL (or **`http://127.0.0.1:8788`** when running `dialtone up`) in your browser.
-3. Every running node automatically runs a **Probe** every 30s (`MSH` mesh membership, `NBR` gossip neighbors, `BEAT` two-way beats) and publishes the result in its **Beat**. Watch live pass/fail checks, neighbor Rtt, store blobs, processes, and active shell sessions update continuously in the HUD (or poll `GET http://127.0.0.1:8788/api/probe` and `GET /api/mesh`).
-4. Trigger a full live probe on demand, adding `STO` (store round trip), `PUL` (QUIC blob pulls from peers), `PRC` (supervised probe process), and `SEC` (security checks):
+2. Open the printed loopback URL (or `http://127.0.0.1:8788` when running `dialtone up`) in your browser, or inspect the local API through the Go CLI:
+
+   ```sh
+   ./dist/dialtone-cli api --path /api/boot-status
+   ./dist/dialtone-cli api --path /api/channels
+   ```
+
+3. Every running node automatically runs a **Probe** every 30s (`MSH` mesh membership, `NBR` gossip neighbors, `BEAT` two-way beats) and publishes the result in its **Beat**. Trigger a full probe on demand (adding `STO`, `PUL`, `PRC`, and `SEC`):
 
    ```sh
    dialtone probe --all
    ```
 
-### Run the automated repo test loop
+### Run the automated repository test loop
 
 ```sh
-go -C cli run ./cmd/dialtone test                  # Full local loop: xtask + cargo test, Python installer fixtures, Go CLI tests, logs/
-./dialtone.sh test --here                          # xtask local loop: lint, fmt, clippy, cargo test, release build
-./dialtone.sh test --here --only suite -- --test e2e   # Live 3-node mesh, deploy, link, invite & recovery suite
-./dialtone.sh test --here --only installers        # Offline install.sh / install.ps1 fixture tests (Python 3.10+)
-./dialtone.sh test --here --only scale --scale 20 --secs 30   # Live multi-node convergence & traffic budget loop
+./dist/dialtone-cli test                                     # Full local loop: xtask + cargo test, Python installer fixtures, Go CLI tests, logs/
+./dist/dialtone-cli test --only lint                         # Leak gate, domain language check, rustfmt, clippy
+./dist/dialtone-cli test --only go                           # Go CLI unit + plugin example integration tests
+./dist/dialtone-cli test --only installers                   # Offline install.sh / install.ps1 fixture tests (Python 3.10+)
+./dialtone.sh test --here --only suite -- --test e2e         # Live 3-node mesh, deploy, link, invite, and recovery suite
+./dialtone.sh test --here --only scale --scale 20 --secs 30  # Live multi-node convergence and traffic budget loop
 ```
 
-On Windows PowerShell, invoke the xtask runner directly with `cargo run -q -p xtask -- test --here` or run `go -C cli run ./cmd/dialtone test`.
+On Windows PowerShell, run `go -C cli run ./cmd/dialtone test` or `.\dialtone.ps1 test --here`.
 
-## 5. Domain Language
+## 5. Building plugins
 
-Every concept in Dialtone has **one word** across CLI, code, API, HUD, and docs (`./dialtone.sh test --here --only lint` rejects banned synonyms in `src/`):
+Dialtone supports two plugin models without restarting the running `dialtone up` daemon (see [`docs/plugins-hot-load.md`](docs/plugins-hot-load.md) and [`src/plugin.rs`](src/plugin.rs)):
+
+1. **Built-in protocol plugins** (`kind: "builtin-protocol"`), compiled into the Rust runtime and gated by verified installation in `~/.dialtone/plugins/<name>/manifest.json` (for example, `shell`).
+2. **Standalone executable plugins** (`kind: "blob-binary"`), shipped as content-addressed binaries stored in `~/.dialtone/blobs`, staged under `~/.dialtone/plugins/<name>/`, SHA-256 verified on every call-time CLI dispatch (`dialtone <plugin> [args...]`), and isolated per channel via HKDF-SHA256 derived keys (`dialtone/plugin-key/v1/<plugin>`) and signed channel manifests (`dialtone.channel.manifest.v1`).
+
+All plugin install, list, and channel-dispatch flows below are covered by automated Go CLI tests in [`cli/cmd/dialtone/plugin_examples_test.go`](cli/cmd/dialtone/plugin_examples_test.go) (`dialtone test --only go`).
+
+### Example 1: Built-in protocol plugin (`shell`)
+
+The `shell` plugin provides cross-OS persistent `bash` and `powershell` sessions over Dialtone QUIC (`dialtone/shell/1`), replacing SSH + `tmux`.
+
+**Directory layout**
+
+- Repository source:
+  - [`src/shell.rs`](src/shell.rs): QUIC protocol handler (`ALPN = b"dialtone/shell/1"`), `ShellHandler`, `ShellManager`, and `ShellRequest`/`ShellResponse`.
+  - [`src/plugin.rs`](src/plugin.rs): `SHELL_PLUGIN_NAME = "shell"`, `builtin_plugin_bundle`, `install_builtin_plugin`, and `stage_plugin_binary`.
+  - [`tests/plugin_shell.rs`](tests/plugin_shell.rs): local and two-node QUIC session integration tests.
+- Installed state under `$DIALTONE_STATE_DIR` (default `~/.dialtone`):
+  - `~/.dialtone/blobs/`: `iroh-blobs` content-addressed store holding the verified plugin bundle (or standalone binary from `timcash/dialtone-shell`).
+  - `~/.dialtone/plugins/shell/manifest.json`: `dialtone.plugin.v1` manifest.
+
+**Manifest and registration**
+
+`dialtone install shell` stores the bundle in `~/.dialtone/blobs` and atomically writes `~/.dialtone/plugins/shell/manifest.json`:
+
+```json
+{
+  "schema": "dialtone.plugin.v1",
+  "name": "shell",
+  "version": "0.6.0",
+  "kind": "builtin-protocol",
+  "description": "Cross-OS persistent terminal session manager over Dialtone QUIC (replaces SSH + tmux)",
+  "protocols": ["dialtone/shell/1"],
+  "blob_digest": "sha256:<64-hex>",
+  "blake3_hash": "<64-hex>",
+  "bytes": 412,
+  "installed_at_unix": 1796000000
+}
+```
+
+**Build and install through the `dialtone` CLI**
+
+```sh
+# 1. Build the Go CLI and Rust runtime (compiles src/shell.rs and src/plugin.rs into dist/dialtone)
+go -C cli build -o ../dist/dialtone-cli ./cmd/dialtone
+./dist/dialtone-cli build
+
+# 2. Authorize the plugin in a channel manifest and install it
+./dist/dialtone-cli runtime -- channel create ops --allow shell,task,agent --json
+./dist/dialtone-cli runtime -- install shell --json
+./dist/dialtone-cli runtime -- plugin list --json
+
+# Or install a standalone shell binary from its repo or peer blob ticket:
+# ./dist/dialtone-cli runtime -- install shell --repo timcash/dialtone-shell
+# ./dist/dialtone-cli runtime -- install shell --ticket 'iroh-blobs://ticket/...'
+
+# 3. Share the installed plugin to peers over iroh-blobs
+./dist/dialtone-cli runtime -- plugin share shell
+```
+
+**How `shell` joins a channel and protocol on the mesh**
+
+- The running node registers `ALPN = b"dialtone/shell/1"` on its Iroh QUIC `Router` (`src/main.rs`, `src/shell.rs`).
+- Every inbound `dialtone/shell/1` request is checked against three gates: (1) channel peer allowlist / membership, (2) verified local `shell` installation (`is_plugin_installed_and_verified`), and (3) fail-closed channel policy enforcement from `~/.dialtone/channels/<channel_id>/manifest.json` (`allowed_plugins` must contain `"shell"`, managed via `dialtone channel manifest allow shell` or `dialtone channel manifest deny shell`).
+- Once installed on a peer, open and drive persistent sessions over QUIC:
+
+```sh
+./dist/dialtone-cli runtime -- shell new work --node node-beta
+./dist/dialtone-cli runtime -- shell send work --node node-beta -- 'pwd && uname -a'
+./dist/dialtone-cli runtime -- shell capture work --node node-beta --lines 50
+./dist/dialtone-cli runtime -- shell ls --node node-beta --json
+./dist/dialtone-cli runtime -- shell kill work --node node-beta
+```
+
+### Example 2: Standalone executable plugin (`task`)
+
+Standalone plugins such as `task` (`timcash/dialtone-task`, protocol `dialtone/task/1`) compile to their own executable binary (`dialtone-task` / `dialtone-task.exe`) and plug into Dialtone via call-time CLI dispatch, SHA-256 verification, and per-channel derived keys.
+
+**Directory layout**
+
+- Core host integration in this repository:
+  - [`src/plugin.rs`](src/plugin.rs): `install_plugin_from_file_with_repo`, `stage_plugin_binary`, `resolve_plugin_binary`, `build_plugin_command`, and `dispatch_plugin`.
+  - [`src/channel_manifest.rs`](src/channel_manifest.rs): `dialtone.channel.manifest.v1` signing and fail-closed `check_plugin_allowed`.
+  - [`tests/plugin_dispatch.rs`](tests/plugin_dispatch.rs) and [`tests/channel_manifest.rs`](tests/channel_manifest.rs): call-time dispatch, tamper refusal, secret scrubbing, and channel policy enforcement tests.
+- Installed state under `$DIALTONE_STATE_DIR` (default `~/.dialtone`):
+  - `~/.dialtone/plugins/task/manifest.json`: `dialtone.plugin.v1` manifest.
+  - `~/.dialtone/plugins/task/bin/dialtone-task-<short12>` (staged automatically by `dialtone install task --file <path>`) or `~/.dialtone/plugins/task/dialtone-task` (referenced by `entrypoint`).
+  - `~/.dialtone/channels/<channel_id>/data/task/`: channel-scoped plugin data directory (`state.redb`, `config.json`, `blobs/`).
+
+**Manifest and registration**
+
+You can register a standalone binary in two ways:
+
+1. **Via `dialtone install`** (recommended for local builds, repos, and peer tickets): imports the binary into `~/.dialtone/blobs`, writes `manifest.json`, and stages the verified executable into `~/.dialtone/plugins/<name>/bin/dialtone-<name>-<short12>`.
+2. **Via the plugin's `write-manifest` subcommand** (used when replacing a fixed-path binary such as `~/.dialtone/plugins/task/dialtone-task` in place): computes SHA-256, BLAKE3, and byte length and writes `manifest.json` atomically:
+
+```sh
+~/.dialtone/plugins/task/dialtone-task write-manifest --binary ~/.dialtone/plugins/task/dialtone-task
+```
+
+Example `dialtone.plugin.v1` manifest for `task` (see [`docs/plugins-hot-load.md`](docs/plugins-hot-load.md)):
+
+```json
+{
+  "schema": "dialtone.plugin.v1",
+  "name": "task",
+  "version": "0.1.0",
+  "kind": "blob-binary",
+  "description": "Shared CRDT task tracker over Dialtone mesh",
+  "protocols": ["dialtone/task/1"],
+  "blob_digest": "sha256:<64-hex>",
+  "blake3_hash": "<64-hex>",
+  "bytes": 13919056,
+  "entrypoint": "dialtone-task",
+  "installed_at_unix": 1796000000
+}
+```
+
+**Build and install through the `dialtone` CLI**
+
+```sh
+# 1. Build the Dialtone runtime
+./dist/dialtone-cli build
+
+# 2. Authorize `task` in the active channel manifest (creator admin node)
+./dist/dialtone-cli runtime -- channel manifest allow task --json
+
+# 3. Install a locally built plugin binary (or use --repo timcash/dialtone-task / --ticket <uri>)
+./dist/dialtone-cli runtime -- install task --file /path/to/dialtone-task --json
+./dist/dialtone-cli runtime -- plugin list --json
+
+# 4. Run the plugin through call-time CLI dispatch (SHA-256 verified before exec)
+./dist/dialtone-cli runtime -- task status
+```
+
+**How `task` joins a channel and mesh protocol**
+
+- Before executing the binary, `dispatch_plugin` (`src/plugin.rs`) verifies the binary's SHA-256 digest and byte size against `manifest.json`, checks `allowed_plugins` in the channel's signed `manifest.json`, strips raw node secrets (`DIALTONE_SECRET`, `DIALTONE_SECRET_KEY`, `DIALTONE_GATEWAY_TOKEN`, `MESH_ORIGIN_TOKEN`), and injects safe context variables:
+  - `DIALTONE_HOME` / `DIALTONE_STATE_DIR`: resolved Dialtone state directory.
+  - `DIALTONE_API`: local loopback daemon API URL (default `http://127.0.0.1:8788`).
+  - `DIALTONE_NODE`, `DIALTONE_PLUGIN_NAME`, `DIALTONE_PLUGIN_DIR`.
+  - `DIALTONE_CHANNEL_ID`: active channel fingerprint (`ch-<12 hex>`).
+  - `DIALTONE_CHANNEL_PLUGIN_KEY`: 32-byte hex key derived via HKDF-SHA256 with label `dialtone/plugin-key/v1/task`. `dialtone-task` derives its `dialtone/task/1` CRDT gossip topic from this key via `blake3::derive_key("dialtone-task/mesh/v1", plugin_key)`.
+  - `DIALTONE_CHANNEL_DATA_DIR`: `$DIALTONE_STATE_DIR/channels/<channel_id>/data/task`.
+- The plugin discovers live mesh peers from `GET $DIALTONE_API/api/mesh` and `GET $DIALTONE_API/api/channels`, and appends signed audit entries via `POST $DIALTONE_API/api/channel/log` using the bearer token in `$DIALTONE_HOME/api-token` (readable with `dialtone log --channel <channel_id>`).
+
+### Example 3: Daemon-managed worker plugin (`agent`)
+
+Plugins that run as long-lived background workers, such as `agent` (`timcash/dialtone-agent`), follow the same `blob-binary` packaging and channel policy rules, and can also be supervised per channel by the Dialtone daemon.
+
+**Directory layout**
+
+- `~/.dialtone/plugins/agent/manifest.json`: `dialtone.plugin.v1` manifest (`kind: "blob-binary"`).
+- `~/.dialtone/plugins/agent/dialtone-agent` (or staged `bin/dialtone-agent-<short12>`).
+- `~/.dialtone/channels/<channel_id>/data/agent/`: per-channel state and isolated task workspaces (`DIALTONE_CHANNEL_DATA_DIR`).
+
+**Manifest, build, and install through the `dialtone` CLI**
+
+```sh
+# 1. Build the Dialtone runtime and allow `agent` in the channel manifest
+./dist/dialtone-cli build
+./dist/dialtone-cli runtime -- channel manifest allow agent --json
+
+# 2. Install the plugin binary via local build, repo, or peer ticket
+./dist/dialtone-cli runtime -- install agent --file /path/to/dialtone-agent --json
+./dist/dialtone-cli runtime -- plugin list --json
+
+# If updating a fixed-path binary directly on disk, refresh its manifest:
+~/.dialtone/plugins/agent/dialtone-agent write-manifest --binary ~/.dialtone/plugins/agent/dialtone-agent
+
+# 3. Invoke via call-time dispatch
+./dist/dialtone-cli runtime -- agent status
+```
+
+**How `agent` joins a channel and coordinates with the daemon**
+
+- `dialtone` injects `DIALTONE_CHANNEL_ID`, `DIALTONE_CHANNEL_PLUGIN_KEY` (derived via HKDF-SHA256 `dialtone/plugin-key/v1/agent`), and `DIALTONE_CHANNEL_DATA_DIR`.
+- The plugin queries `GET $DIALTONE_API/api/channels` (see [`docs/api-channels.md`](docs/api-channels.md)) to inspect joined channels, verify `manifest.signature_valid`, and locate the channel's `task` RPC address (`plugins.task.rpc_addr`).
+- To have the `dialtone up` daemon supervise plugins per joined channel automatically, add `"managed_plugins": ["task", "agent"]` to `~/.dialtone/config.json`. Start and supervision are enforced fail-closed against `manifest.json`: if a higher-`seq` signed manifest denies `agent`, the daemon stops it immediately.
+
+## 6. Architecture & Domain Language
+
+Every concept in Dialtone has **one word** across CLI, code, API, HUD, and docs (`./dist/dialtone-cli test --only lint` rejects banned synonyms in `src/`):
 
 | Word | Meaning |
 | --- | --- |
 | **Node** | One running `dialtone` binary identified by its persistent Ed25519 **Key** (`NodeId`). |
-| **Channel** | A named encrypted gossip room unlocked by a **Secret** (`dt-...`) or joined via an expiring **Invite**. |
+| **Channel** | A named encrypted gossip room unlocked by a **Secret** (`dt-...`) or joined via an expiring **Invite**, optionally governed by a signed policy manifest (`dialtone.channel.manifest.v1`). |
 | **Mesh** | All **Peers** (other nodes in the channel) permitted by the **Allowlist**. |
 | **Beat** | Compact signed status message gossiped periodically (stats, neighbor Rtt, probe checks). |
 | **Blob** | Immutable bytes named by a `sha256` **Digest** in the local **Store**, shared by **Ticket**. |
 | **Program** | An executable **Blob** staged and run as a supervised **Process** (or rolled out by **Deploy**). |
-| **Plugin** | A verified **Blob**-backed extension living in its own repo (e.g. `dialtone-shell`), installed via `dialtone install`. |
-| **Session** | A persistent cross-OS terminal (`bash` or `powershell`) managed over QUIC by the `shell` plugin. |
+| **Plugin** | A verified **Blob**-backed extension (`builtin-protocol` or `blob-binary`), installed via `dialtone install` and dispatched via `dialtone <plugin>`. |
+| **Session** | A persistent cross-OS terminal (`bash` or `powershell`) managed over QUIC (`dialtone/shell/1`) by the `shell` plugin. |
 | **Link** | A direct QUIC UDP/TCP tunnel exported by one node and imported by another. |
 | **Probe** | A node testing itself and the live mesh (`MSH`, `NBR`, `BEAT`; `--all` adds `STO`, `PUL`, `PRC`, `SEC`). |
 | **Daemon** | The OS login service (`launchd`, `systemd --user`, Scheduled Task) that restarts the node on boot or crash. |
 | **HUD** | The node's local web UI and bearer-authenticated HTTP **API** on `127.0.0.1:8788`. |
 
-Enforced by `./dialtone.sh test --only lint` (`.\dialtone.ps1 test --only lint` on Windows).
-
-## 6. Docs
+## 7. Docs
 
 - [`docs/install.md`](docs/install.md) - Supported platforms, SHA-256 verification, PATH setup, manual downloads, source builds, and installer tests
 - [`docs/guide.md`](docs/guide.md) - User guide, quick start, HUD controls, HTTP API reference, environment variables, and `./dialtone.sh` tasks
 - [`docs/plugins.md`](docs/plugins.md) - Blob-backed plugins and cross-OS persistent terminal sessions (`dialtone shell`)
+- [`docs/plugins-hot-load.md`](docs/plugins-hot-load.md) - Call-time CLI plugin dispatch, `dialtone.plugin.v1` manifest schema, and zero-restart hot updates
+- [`docs/api-channels.md`](docs/api-channels.md) - Channel HTTP API contract (`GET /api/channels`, `/api/channel/manifest`, `/api/channel/log`, `managed_plugins`)
+- [`docs/MIGRATION-metal-channel-scope.md`](docs/MIGRATION-metal-channel-scope.md) - Channel-scoped plugin migration runbook and verification gates
