@@ -39,6 +39,67 @@ pub fn run_cmd(prog: &str, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+/// Clear `HANDLE_FLAG_INHERIT` on this process's own standard handles on Windows so children
+/// spawned with redirected stdio never inherit the daemon's `daemon.log` handle.
+#[cfg(windows)]
+pub fn disable_stdio_inheritance() {
+    use windows_sys::Win32::Foundation::{
+        SetHandleInformation, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+    for std_id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        // SAFETY: Win32 handle query and flag update on our own process standard handles.
+        unsafe {
+            let handle = GetStdHandle(std_id);
+            if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+                let _ = SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn disable_stdio_inheritance() {}
+
+/// Harden a child `Command` so spawned processes (exec, shell, plugins, supervisor) cannot
+/// inherit dialtone's log handles:
+/// - Windows: clears `HANDLE_FLAG_INHERIT` on dialtone's own standard handles before spawn.
+/// - Unix: sets `FD_CLOEXEC` on all open file descriptors >= 3 in `pre_exec`.
+pub fn harden_child_stdio(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        let _ = cmd;
+        disable_stdio_inheritance();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: only async-signal-safe POSIX calls (getrlimit, fcntl) run in pre_exec.
+        unsafe {
+            cmd.pre_exec(|| {
+                let mut lim = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                let max_fd = if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) == 0 {
+                    (lim.rlim_cur as i32).clamp(3, 4096)
+                } else {
+                    1024
+                };
+                for fd in 3..max_fd {
+                    let flags = libc::fcntl(fd, libc::F_GETFD);
+                    if flags >= 0 && (flags & libc::FD_CLOEXEC) == 0 {
+                        let _ = libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+                    }
+                }
+                Ok(())
+            });
+        }
+    }
+}
+
 pub fn hex_encode(bytes: &[u8]) -> String {
     hex::encode(bytes)
 }

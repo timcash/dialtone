@@ -630,6 +630,7 @@ impl Supervisor {
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        crate::harden_child_stdio(&mut cmd);
         tree::isolate(&mut cmd);
         // The node's own settings (DIALTONE_SECRET above all) never reach a process.
         for (key, _) in std::env::vars_os() {

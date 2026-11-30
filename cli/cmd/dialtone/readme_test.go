@@ -80,6 +80,8 @@ func TestREADMEVersionCapabilitiesAndHelpMatch(t *testing.T) {
 		{"remote exec", "dialtone/exec/1"},
 		{"hardware devices", "dialtone devices"},
 		{"login daemon", "dialtone daemon"},
+		{"stuck update repair section", "Repairing a stuck update"},
+		{"repair update command", "dialtone repair update --node <name>"},
 	}
 	for _, topic := range requiredTopics {
 		if !strings.Contains(readme, topic.needle) {

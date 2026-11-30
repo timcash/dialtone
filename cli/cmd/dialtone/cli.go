@@ -32,10 +32,24 @@ Commands:
   code       Package or serve the repository source tree for /code
   git        Read-only repository git status, branch, and recent commits
   api        Query a local loopback dialtone node HTTP API
+  doctor     Diagnose local or remote node health and stuck updates
+  repair     Repair a stuck node self-update (log holders, supervisor restart, app relaunch)
   runtime    Invoke the built Rust dialtone binary directly
   version    Print CLI, runtime, and protocol versions from dialtone.json
   help       Show this help text
 `
+
+type exitCodeError struct {
+	code int
+	err  error
+}
+
+func (e *exitCodeError) Error() string {
+	if e.err != nil {
+		return e.err.Error()
+	}
+	return fmt.Sprintf("exit status %d", e.code)
+}
 
 // Execute runs the CLI and returns a process exit code.
 func Execute(args []string, stdout, stderr io.Writer) int {
@@ -92,6 +106,10 @@ dispatch:
 		runErr = runGit(cfg, rest, stdout, stderr)
 	case "api":
 		runErr = runAPI(cfg, rest, stdout, stderr)
+	case "doctor":
+		runErr = runDoctor(cfg, rest, stdout, stderr)
+	case "repair":
+		runErr = runRepair(cfg, rest, stdout, stderr)
 	case "runtime":
 		runErr = runRuntimePassthrough(cfg, rest, stdout, stderr)
 	case "version", "--version", "-v":
@@ -101,6 +119,13 @@ dispatch:
 	}
 
 	if runErr != nil {
+		var codeErr *exitCodeError
+		if errors.As(runErr, &codeErr) {
+			if codeErr.err != nil {
+				_, _ = fmt.Fprintf(stderr, "error: %v\n", codeErr.err)
+			}
+			return codeErr.code
+		}
 		_, _ = fmt.Fprintf(stderr, "error: %v\n", runErr)
 		return 1
 	}

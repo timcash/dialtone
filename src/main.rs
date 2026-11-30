@@ -1033,6 +1033,7 @@ async fn run_node(mut opts: CliOptions) -> Result<(), String> {
         }
     }
     let auto_update = owns_run_dir && update_paths.as_ref().is_some_and(dialtone::update::enabled);
+    dialtone::disable_stdio_inheritance();
     if auto_update {
         if let Some(p) = &update_paths {
             dialtone::update::on_start(p);
