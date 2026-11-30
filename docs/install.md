@@ -1,6 +1,6 @@
 # Installing Dialtone
 
-The [README](../README.md) has the one-command installers. The scripts in the `main` source branch default to **v0.5.3**, not a moving `latest/download` alias. They download the binary and its `.sha256` from the same explicit tag, validate the complete checksum record and expected filename, compare SHA-256, and only then replace the executable. Repeating the installation is safe. Failed downloads, missing or malformed checksums, and hash mismatches leave an existing executable unchanged. Temporary files are cleaned up on normal exit and errors, except recovery files retained after a failed Windows rollback.
+The [README](../README.md) has the one-command installers. With no `--version` / `-Version` or `DIALTONE_VERSION`, the scripts in the `main` source branch resolve `releases/latest` to one explicit release tag (never using a moving `latest/download` alias). They download both the binary and its `.sha256` from that same explicit tag, validate the complete checksum record and expected filename, compare SHA-256, and only then replace the executable. Repeating the installation is safe. Failed downloads, missing or malformed checksums, and hash mismatches leave an existing executable unchanged. Temporary files are cleaned up on normal exit and errors, except recovery files retained after a failed Windows rollback.
 
 Windows replacement keeps an independent copy of the previous executable as well as passing a backup path to `File.Replace`. If replacement partially fails, the installer restores the independent copy. If the OS also prevents restoration, the installer fails and prints the retained `INSTALL_DIR\.dialtone-install-<id>\dialtone.previous.exe` recovery path and destination. Keep that directory. After resolving the reported file/permission error, copy the recovery file to the printed destination; do not run an unknown partial replacement. The installer never deletes this recovery copy when rollback fails.
 
@@ -8,7 +8,7 @@ The scripts install only the executable. They do not run it, access node state, 
 
 ## Supported platforms
 
-| OS / architecture | Asset at the v0.5.3 release | Requirements |
+| OS / architecture | Release asset | Requirements |
 | --- | --- | --- |
 | Linux x86_64 / amd64 | `dialtone-linux-x86_64` | Static musl binary |
 | Linux aarch64 / arm64 | `dialtone-linux-arm64` | GNU/glibc runtime; not musl/Alpine |
@@ -23,7 +23,7 @@ An exact minimum glibc version for the existing ARM64 asset has not been verifie
 
 ## Download and inspect
 
-The bootstrap scripts live in the source repository; v0.5.3 release assets do **not** contain `install.sh` or `install.ps1`. The short README commands trust the current `main` script over HTTPS.
+The bootstrap scripts live in the source repository; release assets do **not** contain `install.sh` or `install.ps1`. The short README commands trust the current `main` script over HTTPS.
 
 The Windows command fetches the script with the built-in `curl.exe` (Windows 10 1803+, Windows 11, Server 2019+), which uses the OS TLS stack, so Windows PowerShell 5.1's legacy .NET TLS default does not apply to the bootstrap. Write `curl.exe`, not `curl`: in Windows PowerShell 5.1, `curl` is an alias for `Invoke-WebRequest`. Both one-line commands keep the whole script in memory (no temporary file) and run it only if the download succeeded: the Unix form with `&&` after the assignment, the Windows form by checking `$LASTEXITCODE` before `iex`. A failed or cut-off download (for example, a connection that closes before the promised length) therefore runs nothing and fails, even if the bytes received would parse. From `cmd.exe`, run `powershell -NoProfile -Command "$s = curl.exe -fsSL https://raw.githubusercontent.com/timcash/dialtone/main/install.ps1 | Out-String; if ($LASTEXITCODE) { throw 'install.ps1 download failed' }; iex $s"`.
 
@@ -50,25 +50,25 @@ Get-Content -LiteralPath .\install.ps1
 & .\install.ps1
 ```
 
-For a reproducible bootstrap, replace `main` in the script URL with a full commit SHA that contains the installers, obtained from [repository history](https://github.com/timcash/dialtone/commits/main/). Check out or inspect that commit before executing. The original v0.5.3 source tag predates these scripts, so it cannot supply a pinned installer script. Pinning the script source and pinning the binary version are separate choices.
+For a reproducible bootstrap, replace `main` in the script URL with a full commit SHA (or a tag that contains the installers, starting with `v0.6.1`), obtained from [repository history](https://github.com/timcash/dialtone/commits/main/). Check out or inspect that revision before executing. Pinning the script source and pinning the binary version are separate choices.
 
 ## Advanced options
 
 After downloading and reviewing the script:
 
 ```sh
-sh install.sh --version v0.5.3 --install-dir "$HOME/Applications/Dialtone tools"
+sh install.sh --version v0.6.1 --install-dir "$HOME/Applications/Dialtone tools"
 # Or pass options through the one-command form:
-sh -c 's=$(curl -fsSL https://raw.githubusercontent.com/timcash/dialtone/main/install.sh) && eval "$s"' sh --version v0.5.3 --install-dir "$HOME/Applications/Dialtone tools"
+sh -c 's=$(curl -fsSL https://raw.githubusercontent.com/timcash/dialtone/main/install.sh) && eval "$s"' sh --version v0.6.1 --install-dir "$HOME/Applications/Dialtone tools"
 ```
 
 ```powershell
-& .\install.ps1 -Version v0.5.3 -InstallDir "$HOME\Applications\Dialtone tools"
+& .\install.ps1 -Version v0.6.1 -InstallDir "$HOME\Applications\Dialtone tools"
 # Or pass options through the one-command form:
-$s = curl.exe -fsSL https://raw.githubusercontent.com/timcash/dialtone/main/install.ps1 | Out-String; if ($LASTEXITCODE) { throw 'install.ps1 download failed' }; & ([ScriptBlock]::Create($s)) -Version v0.5.3 -InstallDir "$HOME\Applications\Dialtone tools"
+$s = curl.exe -fsSL https://raw.githubusercontent.com/timcash/dialtone/main/install.ps1 | Out-String; if ($LASTEXITCODE) { throw 'install.ps1 download failed' }; & ([ScriptBlock]::Create($s)) -Version v0.6.1 -InstallDir "$HOME\Applications\Dialtone tools"
 ```
 
-Both scripts also accept `DIALTONE_VERSION` and `DIALTONE_INSTALL_DIR` environment variables; explicit options take precedence. Versions must be explicit tags such as `v0.5.3` (or a prerelease tag); `latest` is deliberately rejected. An unavailable tag or asset fails without changing an existing executable. Custom directories can contain spaces and may be relative to your current directory. PowerShell resolves them against its current FileSystem provider location, including after `Set-Location`, rather than the process working directory. They must be writable by your user.
+Both scripts also accept `DIALTONE_VERSION` and `DIALTONE_INSTALL_DIR` environment variables; explicit options take precedence. When omitted, the scripts resolve the latest published tag from `releases/latest`. When specified explicitly, versions must be tags such as `v0.6.1` (or a prerelease tag); passing `--version latest` / `-Version latest` is deliberately rejected. An unavailable tag or asset fails without changing an existing executable. Custom directories can contain spaces and may be relative to your current directory. PowerShell resolves them against its current FileSystem provider location, including after `Set-Location`, rather than the process working directory. They must be writable by your user.
 
 For a trusted release mirror, `DIALTONE_RELEASE_BASE_URL` replaces `https://github.com/timcash/dialtone/releases`. It must serve `download/<tag>/<asset>` and `download/<tag>/<asset>.sha256` over HTTPS. HTTP is accepted only for `127.0.0.1` fixture servers. This changes the source of first-install integrity data, so use only a mirror you trust. It does not change the node's `DIALTONE_RELEASE_URL` or signed update verification.
 
@@ -92,7 +92,7 @@ If another Dialtone is already on PATH, `command -v dialtone` (Unix) or `Get-Com
 
 ## Manual binary download and trust
 
-You can download a binary and its adjacent `.sha256` directly from the [v0.5.3 release](https://github.com/timcash/dialtone/releases/tag/v0.5.3). Pick the exact asset from the platform table and download both from that **same tag**. Compare its SHA-256 with the 64 hex characters in the checksum file using `sha256sum`, `shasum -a 256`, or `Get-FileHash -Algorithm SHA256`. Confirm that the checksum record names exactly the intended asset. Do not execute or replace an existing binary if either download or verification fails. The scripts automate these steps and atomic replacement.
+You can download a binary and its adjacent `.sha256` directly from the [latest GitHub release](https://github.com/timcash/dialtone/releases/latest) (or a specific tag such as [v0.6.1](https://github.com/timcash/dialtone/releases/tag/v0.6.1)). Pick the exact asset from the platform table and download both from that **same tag**. Compare its SHA-256 with the 64 hex characters in the checksum file using `sha256sum`, `shasum -a 256`, or `Get-FileHash -Algorithm SHA256`. Confirm that the checksum record names exactly the intended asset. Do not execute or replace an existing binary if either download or verification fails. The scripts automate these steps and atomic replacement.
 
 First-install SHA-256 detects corruption using checksums fetched over HTTPS from the same release source. It is **not independent publisher-signature verification**. Trusting that source and the bootstrap script is part of installation. Running nodes separately require the release-key-signed manifest for automatic updates; these installers do not disable or weaken that check.
 
@@ -114,4 +114,4 @@ The executable is `target/release/dialtone` (`target\release\dialtone.exe` on Wi
 
 CI runs the fixture tests on native Linux x86_64 and ARM64, macOS ARM64, and Windows x86_64 with both PowerShell versions. The payloads are fixtures, so these jobs test installer behavior and native target selection, not execution of release binaries. Linux ARM64 release building remains in the release matrix. No native Intel macOS or Windows ARM64 support is claimed.
 
-The opt-in `python tests/installers.py --live-release Installers.test_live_release_https` (add `--powershell powershell` on Windows) downloads the actual v0.5.3 release into an isolated custom directory and checks the installed bytes again against the published `.sha256`. On Windows it starts from a legacy process TLS default and checks that the TLS state is restored. Only after verification does it run `dialtone --help`, with isolated `HOME`, `USERPROFILE` and `DIALTONE_STATE_DIR`. It never runs `up`, `join`, `daemon` or `probe`, and never contacts a node. CI runs it on native Linux x86_64 and ARM64, macOS ARM64 and Windows x64, separately from the offline fixtures. A network-blocked local run must be reported as pending, not counted as a pass.
+The opt-in `python tests/installers.py --live-release Installers.test_live_release_https` (add `--powershell powershell` on Windows) resolves and downloads the latest release into an isolated custom directory and checks the installed bytes again against the published `.sha256`. On Windows it starts from a legacy process TLS default and checks that the TLS state is restored. Only after verification does it run `dialtone --help`, with isolated `HOME`, `USERPROFILE` and `DIALTONE_STATE_DIR`. It never runs `up`, `join`, `daemon` or `probe`, and never contacts a node. CI runs it on native Linux x86_64 and ARM64, macOS ARM64 and Windows x64, separately from the offline fixtures. A network-blocked local run must be reported as pending, not counted as a pass.

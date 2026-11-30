@@ -290,8 +290,7 @@ impl Blobs {
         path: &Path,
         expected_digest: Option<&str>,
     ) -> Result<(String, Hash, u64), String> {
-        let meta = fs::metadata(path)
-            .map_err(|e| format!("stat file {}: {e}", path.display()))?;
+        let meta = fs::metadata(path).map_err(|e| format!("stat file {}: {e}", path.display()))?;
         if !meta.is_file() {
             return Err(format!("path {} is not a regular file", path.display()));
         }
@@ -1265,11 +1264,14 @@ mod tests {
             (store_a1, store_a2, store_b1, proto_a1, router_a1)
         });
 
-        let payload = b"channel-a-confidential-artifact";
+        let payload = b"channel-a-confidential-blob";
         let shared = store_a1.share_blob(payload, None).unwrap();
 
         // Channel A store lists the blob; Channel B stores do NOT list it.
-        assert!(blobs_a1.list_digests_blocking().unwrap().contains(&shared.digest));
+        assert!(blobs_a1
+            .list_digests_blocking()
+            .unwrap()
+            .contains(&shared.digest));
         assert!(blobs_a1_chan_b.list_digests_blocking().unwrap().is_empty());
         assert!(blobs_b1.list_digests_blocking().unwrap().is_empty());
 
@@ -1289,7 +1291,7 @@ mod tests {
 
         // Clearing channel members and disconnecting unauthorized pooled connections
         // immediately prevents A2 from fetching any new blob on Channel A.
-        let payload2 = b"channel-a-post-revocation-artifact";
+        let payload2 = b"channel-a-post-revocation-blob";
         let shared2 = store_a1.share_blob(payload2, None).unwrap();
         members_a.clear();
         proto_a1.disconnect_unauthorized();
@@ -1318,16 +1320,13 @@ mod tests {
     fn large_blob_8mb_shares_and_pulls_on_same_channel_and_stays_invisible_to_other_channel() {
         use crate::mesh::{channel_blobs_dir, derive_channel_keys_v2, LiveAllowlist};
 
-        let root = env::temp_dir().join(format!(
-            "dialtone-blob-large-8mb-{}",
-            std::process::id()
-        ));
+        let root = env::temp_dir().join(format!("dialtone-blob-large-8mb-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
 
         // Create an 8.5 MiB deterministic payload on disk (> 8 MB, well past the old 2-3 MB cap).
         let total_size: usize = 8 * 1024 * 1024 + 512 * 1024;
-        let src_file = root.join("large-artifact.bin");
+        let src_file = root.join("large-blob.bin");
         {
             use std::io::Write;
             let mut f = fs::File::create(&src_file).unwrap();
@@ -1405,7 +1404,9 @@ mod tests {
 
         // Stream-export on A2 and confirm SHA-256 and byte length match bit-for-bit.
         let exported = root.join("a2-exported.bin");
-        let exported_bytes = blobs_a2.export_file_blocking(&expected_digest, &exported).unwrap();
+        let exported_bytes = blobs_a2
+            .export_file_blocking(&expected_digest, &exported)
+            .unwrap();
         assert_eq!(exported_bytes, total_size as u64);
         let (exported_digest, _) = digest_of_file(&exported).unwrap();
         assert_eq!(exported_digest, expected_digest);

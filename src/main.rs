@@ -73,6 +73,7 @@ fn print_usage() {
          \x20 devices [--json]         List the devices connected to this machine (cameras, mics, keyboards, ...)\n\
          \x20 status                   Print this node's NodeId and transport report\n\
          \x20 <plugin> [args...]       Run an installed plugin binary from ~/.dialtone/plugins/<plugin>/\n\
+         \x20 version                  Print this binary's version (--version / -V)\n\
          \x20 help                     Show this help\n\n\
          flags:\n\
          \x20 --node <name>            Node name (default: saved config or hostname)\n\
@@ -251,6 +252,10 @@ fn parse_cli(args: Vec<String>) -> Result<CliOptions, String> {
         match args[idx].as_str() {
             "help" | "-h" | "--help" => {
                 opts.action = "help".to_string();
+                return Ok(opts);
+            }
+            "version" | "-V" | "--version" if !action_set => {
+                opts.action = "version".to_string();
                 return Ok(opts);
             }
             "secret" if !action_set => {
@@ -902,12 +907,8 @@ async fn join_with_invite(opts: &CliOptions, raw: &str) -> Result<serde_json::Va
     cfg.updated_at_unix = now;
     save_mesh_config(&path, &cfg)?;
     let state_dir = dialtone::mesh::default_state_dir();
-    let _ = dialtone::channel_manifest::ensure_channel_local_meta(
-        &state_dir,
-        &cid,
-        &keys.channel,
-        now,
-    );
+    let _ =
+        dialtone::channel_manifest::ensure_channel_local_meta(&state_dir, &cid, &keys.channel, now);
     let mut manifest_seq: Option<u64> = None;
     if let Some(ref m) = answer.manifest {
         if dialtone::channel_manifest::apply_incoming_manifest(&state_dir, &cid, m).is_ok() {
@@ -1394,7 +1395,9 @@ async fn run_node(mut opts: CliOptions) -> Result<(), String> {
                     now_unix(),
                 );
                 let log_path = dialtone::channel_log::channel_log_path(&state_dir, &cid);
-                if let Ok(store) = dialtone::channel_log::ChannelLogStore::open(&log_path, cid.clone()) {
+                if let Ok(store) =
+                    dialtone::channel_log::ChannelLogStore::open(&log_path, cid.clone())
+                {
                     let log_arc = Arc::new(Mutex::new(store));
                     st.channel_log = Some(log_arc.clone());
                     policy_guard.set_active_channel(Some(cid), Some(log_arc));
@@ -1779,6 +1782,10 @@ async fn main() {
     let result: Result<(), String> = match opts.action.as_str() {
         "help" => {
             print_usage();
+            Ok(())
+        }
+        "version" => {
+            println!("dialtone {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         "secret" => {

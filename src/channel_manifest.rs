@@ -192,11 +192,7 @@ impl ChannelManifest {
     }
 
     /// Remove `plugin` from `allowed_plugins` (and its constraints), bump `seq`, and re-sign.
-    pub fn deny_plugin(
-        &mut self,
-        plugin: &str,
-        admin_key: &iroh::SecretKey,
-    ) -> Result<(), String> {
+    pub fn deny_plugin(&mut self, plugin: &str, admin_key: &iroh::SecretKey) -> Result<(), String> {
         let canonical = validate_plugin_name(plugin)?;
         self.allowed_plugins.retain(|p| p != &canonical);
         self.plugin_constraints.remove(&canonical);
@@ -873,7 +869,7 @@ mod tests {
             decision,
             PluginPolicyDecision::LegacyNoManifest { .. }
         ));
-        record_legacy_manifest_warning(&dir, "legion", Some(&admin_key), None, None, &decision);
+        record_legacy_manifest_warning(&dir, "node-alpha", Some(&admin_key), None, None, &decision);
         let log_store =
             ChannelLogStore::open(&channel_log_path(&dir, cid), cid.to_string()).unwrap();
         let entries = log_store.query(&crate::channel_log::ChannelLogQuery::default());

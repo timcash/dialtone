@@ -1775,41 +1775,42 @@ mod tests {
         let keys_a = crate::mesh::derive_channel_keys_v2("alpha", raw_secret_a);
         let keys_b = crate::mesh::derive_channel_keys_v2("beta", raw_secret_b);
 
-        let run_for = |plugin: &str, keys: &crate::mesh::ChannelKeys| -> (String, String, String, String) {
-            let ctx = PluginDispatchContext {
-                state_dir: root.clone(),
-                plugins_dir: plugins_dir.clone(),
-                api_url: "http://127.0.0.1:8788".to_string(),
-                node_name: "legion".to_string(),
-                channel_keys: Some(keys.clone()),
-            };
-            let resolved = resolve_plugin_binary(&plugins_dir, plugin).unwrap();
-            let mut cmd = build_plugin_command(&ctx, &resolved, &[]);
-            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-            let out = cmd.output().expect("run plugin");
-            assert!(
-                out.status.success(),
-                "stderr={}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let mut cid = String::new();
-            let mut pkey = String::new();
-            let mut ddir = String::new();
-            let mut sec = String::new();
-            for line in stdout.lines() {
-                if let Some(v) = line.strip_prefix("CID=") {
-                    cid = v.trim().to_string();
-                } else if let Some(v) = line.strip_prefix("PKEY=") {
-                    pkey = v.trim().to_string();
-                } else if let Some(v) = line.strip_prefix("DDIR=") {
-                    ddir = v.trim().to_string();
-                } else if let Some(v) = line.strip_prefix("SEC=") {
-                    sec = v.trim().to_string();
+        let run_for =
+            |plugin: &str, keys: &crate::mesh::ChannelKeys| -> (String, String, String, String) {
+                let ctx = PluginDispatchContext {
+                    state_dir: root.clone(),
+                    plugins_dir: plugins_dir.clone(),
+                    api_url: "http://127.0.0.1:8788".to_string(),
+                    node_name: "node-alpha".to_string(),
+                    channel_keys: Some(keys.clone()),
+                };
+                let resolved = resolve_plugin_binary(&plugins_dir, plugin).unwrap();
+                let mut cmd = build_plugin_command(&ctx, &resolved, &[]);
+                cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+                let out = cmd.output().expect("run plugin");
+                assert!(
+                    out.status.success(),
+                    "stderr={}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let mut cid = String::new();
+                let mut pkey = String::new();
+                let mut ddir = String::new();
+                let mut sec = String::new();
+                for line in stdout.lines() {
+                    if let Some(v) = line.strip_prefix("CID=") {
+                        cid = v.trim().to_string();
+                    } else if let Some(v) = line.strip_prefix("PKEY=") {
+                        pkey = v.trim().to_string();
+                    } else if let Some(v) = line.strip_prefix("DDIR=") {
+                        ddir = v.trim().to_string();
+                    } else if let Some(v) = line.strip_prefix("SEC=") {
+                        sec = v.trim().to_string();
+                    }
                 }
-            }
-            (cid, pkey, ddir, sec)
-        };
+                (cid, pkey, ddir, sec)
+            };
 
         let (cid_a_task, key_a_task, ddir_a_task, sec_a_task) = run_for("task", &keys_a);
         let (cid_a_agent, key_a_agent, ddir_a_agent, _) = run_for("agent", &keys_a);
@@ -1827,8 +1828,14 @@ mod tests {
             assert!(!k.contains(raw_secret_a));
             assert!(!k.contains(raw_secret_b));
         }
-        assert_ne!(key_a_task, key_a_agent, "different plugins must get different keys");
-        assert_ne!(key_a_task, key_b_task, "different channels must get different keys");
+        assert_ne!(
+            key_a_task, key_a_agent,
+            "different plugins must get different keys"
+        );
+        assert_ne!(
+            key_a_task, key_b_task,
+            "different channels must get different keys"
+        );
         assert_ne!(key_a_task, crate::hex_encode(&keys_a.enc_key));
         assert_ne!(key_a_task, crate::hex_encode(&keys_a.auth_key));
 

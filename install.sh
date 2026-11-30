@@ -3,7 +3,8 @@
 # Keep execution at the end: a truncated curl | sh must not begin an install.
 main() {
     set -eu
-    version=${DIALTONE_VERSION:-v0.5.3}
+    version=${DIALTONE_VERSION:-}
+    version_explicit=0
     install_dir=${DIALTONE_INSTALL_DIR:-"$HOME/.local/bin"}
     release_base=${DIALTONE_RELEASE_BASE_URL:-https://github.com/timcash/dialtone/releases}
     download_dir=
@@ -22,19 +23,23 @@ main() {
             --version|--install-dir)
                 [ "$#" -ge 2 ] || die "$1 needs a value"
                 case "$1" in
-                    --version) version=$2 ;;
+                    --version) version=$2; version_explicit=1 ;;
                     --install-dir) install_dir=$2 ;;
                 esac
                 shift 2 ;;
             -h|--help)
-                printf '%s\n' 'Usage: sh install.sh [--version v0.5.3] [--install-dir DIR]'
+                printf '%s\n' 'Usage: sh install.sh [--version vX.Y.Z] [--install-dir DIR]'
                 return ;;
             *) die "unknown option: $1" ;;
         esac
     done
-    # A single explicit tag supplies BOTH requests; never use latest/download.
-    case "$version" in *[!A-Za-z0-9.-]*) die 'version must be a tag such as v0.5.3' ;; esac
-    printf '%s\n' "$version" | LC_ALL=C grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9][A-Za-z0-9.-]*)?$' || die 'version must be a tag such as v0.5.3'
+    validate_version() {
+        case "$1" in *[!A-Za-z0-9.-]*) die 'version must be a tag such as v0.6.1' ;; esac
+        printf '%s\n' "$1" | LC_ALL=C grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9][A-Za-z0-9.-]*)?$' || die 'version must be a tag such as v0.6.1'
+    }
+    if [ "$version_explicit" = 1 ] || [ -n "$version" ]; then
+        validate_version "$version"
+    fi
     [ -n "$install_dir" ] || die 'install directory is empty'
     case "$install_dir" in /*) ;; *) install_dir="$PWD/$install_dir" ;; esac
     release_base=${release_base%/}
@@ -66,6 +71,37 @@ main() {
         hash_tool=shasum
     else
         die 'sha256sum or shasum is required'
+    fi
+
+    # With no explicit version, resolve releases/latest to one explicit tag so
+    # BOTH binary and checksum requests come from the same release (never latest/download).
+    if [ -z "$version" ] && [ "$version_explicit" = 0 ]; then
+        latest_meta=$(curl --silent --show-error --proto "$protocols" --connect-timeout 15 --max-time 60 -o /dev/null -w '%{http_code}\n%{redirect_url}\n' "$release_base/latest")
+        latest_code=$(printf '%s\n' "$latest_meta" | sed -n '1p' | tr -d '\r')
+        latest_url=$(printf '%s\n' "$latest_meta" | sed -n '2p' | tr -d '\r')
+        case "$latest_code" in
+            301|302|303|307|308) ;;
+            *) die "failed to resolve latest release (HTTP $latest_code)" ;;
+        esac
+        case "$release_base" in
+            https://*)
+                case "$latest_url" in
+                    https://*) ;;
+                    *) die 'refusing insecure latest release redirect' ;;
+                esac ;;
+            http://127.0.0.1:*)
+                case "$latest_url" in
+                    http://127.0.0.1:*) ;;
+                    *) die 'refusing non-loopback latest release redirect' ;;
+                esac ;;
+        esac
+        case "$latest_url" in
+            *'?'*|*'#'*) die 'invalid latest release redirect URL' ;;
+            */tag/*) version=${latest_url##*/tag/} ;;
+            *) die 'could not resolve latest release tag' ;;
+        esac
+        case "$version" in */*|'') die 'could not resolve latest release tag' ;; esac
+        validate_version "$version"
     fi
 
     download_dir=$(mktemp -d "${TMPDIR:-/tmp}/dialtone-install.XXXXXXXX")

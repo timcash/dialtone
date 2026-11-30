@@ -17,7 +17,7 @@ Read-only endpoint returning all joined channels known to this node, their manif
 ```json
 {
   "schema": "dialtone.channels.v1",
-  "node": "rosie",
+  "node": "node-alpha",
   "channels": [
     {
       "channel_id": "ch-b39d38af727e",
@@ -113,7 +113,7 @@ Query parameters:
       "hlc_ms": 1795000001000,
       "hlc_seq": 0,
       "author_node_id": "<ed25519 endpoint id hex>",
-      "author_node": "rosie",
+      "author_node": "node-alpha",
       "source": "daemon",
       "kind": "manifest.legacy_warning",
       "level": "warn",

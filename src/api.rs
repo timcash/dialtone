@@ -215,7 +215,8 @@ pub struct NodeState {
     pub channel_log: Option<Arc<Mutex<crate::channel_log::ChannelLogStore>>>,
     /// Outbound channel log broadcast queue drained by the Mesh actor.
     #[serde(skip)]
-    pub channel_log_tx: Option<tokio::sync::mpsc::UnboundedSender<crate::channel_log::ChannelLogEntry>>,
+    pub channel_log_tx:
+        Option<tokio::sync::mpsc::UnboundedSender<crate::channel_log::ChannelLogEntry>>,
     /// Outbound signed channel manifest broadcast queue drained by the Mesh actor.
     #[serde(skip)]
     pub manifest_tx:
@@ -360,10 +361,9 @@ impl NodeState {
                 .as_deref()
                 .is_some_and(|a| a.eq_ignore_ascii_case(&cid));
             let meta = crate::channel_manifest::load_channel_local_meta(&state_dir, &cid);
-            let manifest_opt =
-                crate::channel_manifest::load_channel_manifest(&state_dir, &cid)
-                    .ok()
-                    .flatten();
+            let manifest_opt = crate::channel_manifest::load_channel_manifest(&state_dir, &cid)
+                .ok()
+                .flatten();
             let name = if is_active {
                 self.mesh_config.channel.clone()
             } else if let Some(ref m) = meta {
@@ -377,12 +377,10 @@ impl NodeState {
                 .as_ref()
                 .map(|m| m.joined_at_unix)
                 .filter(|t| *t > 0)
-                .or_else(|| {
-                    if is_active && self.mesh_config.updated_at_unix > 0 {
-                        Some(self.mesh_config.updated_at_unix)
-                    } else {
-                        None
-                    }
+                .or(if is_active && self.mesh_config.updated_at_unix > 0 {
+                    Some(self.mesh_config.updated_at_unix)
+                } else {
+                    None
                 });
             let is_admin = manifest_opt.as_ref().is_some_and(|m| {
                 crate::channel_manifest::is_local_admin(&state_dir, &cid, &self_node_id, m)
@@ -1902,7 +1900,8 @@ fn route_request(
                         Some(&manifest.version),
                         Some(&manifest.blob_digest),
                     ) {
-                        let _ = crate::plugin::remove_installed_plugin(&plugins_dir, &manifest.name);
+                        let _ =
+                            crate::plugin::remove_installed_plugin(&plugins_dir, &manifest.name);
                         return write_json(&mut stream, 403, &json!({ "error": err }));
                     }
                     write_json(&mut stream, 200, &manifest)
@@ -2191,11 +2190,9 @@ fn route_request(
                     }
                 } else {
                     match blobs.put_file_blocking(fpath, expected_sha.as_deref()) {
-                        Ok((sha, size)) => write_json(
-                            &mut stream,
-                            200,
-                            &json!({ "digest": sha, "bytes": size }),
-                        ),
+                        Ok((sha, size)) => {
+                            write_json(&mut stream, 200, &json!({ "digest": sha, "bytes": size }))
+                        }
                         Err(err) => write_json(&mut stream, 400, &json!({ "error": err })),
                     }
                 }
@@ -2247,7 +2244,9 @@ fn route_request(
                 .get("channel")
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
-            let active_cid = st.active_channel_id().unwrap_or_else(|| "unconfigured".to_string());
+            let active_cid = st
+                .active_channel_id()
+                .unwrap_or_else(|| "unconfigured".to_string());
             let target_cid = requested.unwrap_or_else(|| active_cid.clone());
             let state_dir = st.state_dir();
             let self_node_id = st.iroh_runtime.node_id.clone();
@@ -2306,7 +2305,11 @@ fn route_request(
                 );
             };
             let state_dir = st.state_dir();
-            match crate::channel_manifest::apply_incoming_manifest(&state_dir, &active_cid, &manifest) {
+            match crate::channel_manifest::apply_incoming_manifest(
+                &state_dir,
+                &active_cid,
+                &manifest,
+            ) {
                 Ok(changed) => {
                     if let Some(ref tx) = st.manifest_tx {
                         let _ = tx.send(manifest.clone());
@@ -2395,11 +2398,7 @@ fn route_request(
                 .trim()
                 .to_string();
             if message.is_empty() {
-                return write_json(
-                    &mut stream,
-                    400,
-                    &json!({ "error": "message is required" }),
-                );
+                return write_json(&mut stream, 400, &json!({ "error": "message is required" }));
             }
             let source = parsed
                 .get("source")
@@ -2484,7 +2483,11 @@ fn route_request(
                     if let Some(tx) = log_tx {
                         let _ = tx.send(entry.clone());
                     }
-                    write_json(&mut stream, 200, &json!({ "status": "logged", "entry": entry }))
+                    write_json(
+                        &mut stream,
+                        200,
+                        &json!({ "status": "logged", "entry": entry }),
+                    )
                 }
                 Err(err) => write_json(&mut stream, 400, &json!({ "error": err })),
             }
@@ -3535,7 +3538,10 @@ mod tests {
         );
         let resp_post = raw_http_request(addr, &req_post);
         assert!(resp_post.starts_with("HTTP/1.1 200 OK"), "got: {resp_post}");
-        assert!(!resp_post.contains("MustNeverLeakSecret"), "got: {resp_post}");
+        assert!(
+            !resp_post.contains("MustNeverLeakSecret"),
+            "got: {resp_post}"
+        );
 
         // 2. GET /api/channel/log?channel=<cid>&source=task returns the entry.
         let req_get = format!(

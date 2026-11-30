@@ -1976,12 +1976,10 @@ impl Mesh {
                     &self.channel,
                     now_unix(),
                 );
-                let new_log_arc = dialtone::channel_log::ChannelLogStore::open(
-                    &log_path,
-                    fingerprint.clone(),
-                )
-                .ok()
-                .map(|s| Arc::new(Mutex::new(s)));
+                let new_log_arc =
+                    dialtone::channel_log::ChannelLogStore::open(&log_path, fingerprint.clone())
+                        .ok()
+                        .map(|s| Arc::new(Mutex::new(s)));
                 self.ctx.with_state(|st| {
                     st.channel_log = new_log_arc.clone();
                     if let Some(ref guard) = st.policy_guard {
@@ -2331,8 +2329,8 @@ impl Mesh {
             (self.seal(&Message::Manifest(env)), &self.events_sender)
         {
             self.ctx.net.count_out(wire.len());
-            let _ = tokio::time::timeout(Duration::from_millis(600), tx.broadcast(wire.into()))
-                .await;
+            let _ =
+                tokio::time::timeout(Duration::from_millis(600), tx.broadcast(wire.into())).await;
             self.manifest_announced_at = monotonic_now_ms();
         }
     }
@@ -2347,7 +2345,8 @@ impl Mesh {
         let now = monotonic_now_ms();
         let due = self.manifest_announced_at == 0
             || self.new_node_seen
-            || now.saturating_sub(self.manifest_announced_at) >= REANNOUNCE_EVERY.as_millis() as u64;
+            || now.saturating_sub(self.manifest_announced_at)
+                >= REANNOUNCE_EVERY.as_millis() as u64;
         if !due {
             return;
         }
@@ -2386,7 +2385,10 @@ impl Mesh {
             }
             Ok(false) => {}
             Err(reason) => {
-                eprintln!("[manifest-reject] dropped manifest from {}: {reason}", env.node);
+                eprintln!(
+                    "[manifest-reject] dropped manifest from {}: {reason}",
+                    env.node
+                );
             }
         }
     }

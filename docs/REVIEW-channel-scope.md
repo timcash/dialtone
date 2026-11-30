@@ -2,13 +2,13 @@
 
 - Task ID: `t-1a21a7ada23-434d905d`
 - Owner: Tim | Orchestrator: Grok Bot
-- Requested agent spec: provider `openai`, model `astra`, effort `high`, node `legion`
-- Actual runner: `agy` (`gemini-4-neon-high`, effort high) on `legion` (dispatched by `dialtone-agent` on `legion`)
+- Requested agent spec: provider `openai`, model `astra`, effort `high`, node `node-win`
+- Actual runner: `agy` (`gemini-4-neon-high`, effort high) on `node-win` (dispatched by `dialtone-agent` on `node-win`)
 - Audited commits:
   - `timcash/dialtone`: `origin/main` at `f8f1dcb1` (`v0.5.6`)
   - `timcash/dialtone-task`: `origin/main` at `9cd8e1c` (includes `v0.3.0` `2d6c8c9`, `origin/feat/scaling` `f653cf1`, and GB-34 `origin/feat/agent-spec` `9cd8e1c`)
   - `timcash/dialtone-agent`: `origin/main` at `10c4db7` (includes GB-34 `origin/feat/agent-spec` `10c4db7`)
-  - Sibling plugin inspected read-only on `legion`: `dialtone-shell`
+  - Sibling plugin inspected read-only on `node-win`: `dialtone-shell`
 - Base branch and GB-34 coordination note:
   - GB-34 (`origin/feat/agent-spec`) is merged and pushed on `origin/main` in both `timcash/dialtone-task` (`9cd8e1c`, containing `v0.3.0` `2d6c8c9`) and `timcash/dialtone-agent` (`10c4db7`).
   - `dialtone-task` `feat/channel-scope` is based on `origin/main` (`9cd8e1c`). `dialtone-agent` `feat/channel-scope` is based on `origin/main` (`10c4db7`). `dialtone` `feat/channel-plugin-keys` is based on `origin/main` (`f8f1dcb1`).
@@ -279,9 +279,9 @@ Every channel includes a built-in, append-only, channel-scoped activity log alon
 
 ### 4.8 Migration Plan for the 41 Existing `metal` Tasks
 
-The `metal` fleet (`rosie`, `legion`, `build-1`, `vm-us`, `vm-eu`, `vm-asia`, `steamdeck-2`, `grok-bot-metal`) runs `dialtone v0.5.6` and `dialtone-task v0.3.0` with 41 live tasks in `~/.dialtone/plugins/task/state.redb`. Zero task loss is mandatory.
+The `metal` mesh (`node-mac`, `node-win`, `node-build`, `node-us`, `node-eu`, `node-asia`, `node-portable`, `node-bot`) runs `dialtone v0.5.6` and `dialtone-task v0.3.0` with 41 live tasks in `~/.dialtone/plugins/task/state.redb`. Zero task loss is mandatory.
 
-1. **Pre-flight backup**: Snapshot `~/.dialtone/plugins/task/state.redb` and `config.json` on `rosie` and `legion`; record `task_count` and `state_hash`.
+1. **Pre-flight backup**: Snapshot `~/.dialtone/plugins/task/state.redb` and `config.json` on `node-mac` and `node-win`; record `task_count` and `state_hash`.
 2. **Stage 1 (compat deploy)**: Deploy updated `dialtone-task` and `dialtone-agent` with no channel env vars set yet (100% legacy compat).
 3. **Stage 2 (preserve state + dual-key bridge)**: Copy `~/.dialtone/plugins/task/{state.redb, config.json, iroh-secret-key, blobs/}` into `~/.dialtone/channels/<metal_fp>/data/task/` and keep `legacy-mesh.key` during transition. Dual-key transition mode seals outbound frames with the channel-derived `mesh_key` while accepting inbound frames decrypting under `legacy-mesh.key` and re-gossiping merged entries under the new key.
 4. **Stage 3 (daemon + agent cutover)**: Upgrade `dialtone` daemon across all 8 nodes (injects `DIALTONE_CHANNEL_*`, enables streamed large blobs and channel logs), write signed `metal` manifest authorizing `["task", "shell", "agent"]`, configure `dialtone-agent` with `channels = ["ch-<metal_fp>"]`, and verify identical `state_hash` and `task_count >= 41`.
@@ -318,6 +318,6 @@ The `metal` fleet (`rosie`, `legion`, `build-1`, `vm-us`, `vm-eu`, `vm-asia`, `s
 1. Approve frozen KDF labels: `"dialtone/plugin-key/v1/<plugin_name>"` (HKDF-SHA256 in `dialtone`), `"dialtone/channel-log/v1"` (HKDF-SHA256 in `dialtone`), and `"dialtone-task/mesh/v1"` (`blake3::derive_key` in `dialtone-task`).
 2. Approve merging all three feature branches (`timcash/dialtone` `feat/channel-plugin-keys`, `timcash/dialtone-task` `feat/channel-scope`, `timcash/dialtone-agent` `feat/channel-scope`).
 3. Approve deploying the `dialtone` >= 3 MB blob streaming fix (`file_path` + `add_path` + streaming `adopt`) to unblock unchunked binary rollouts.
-4. Approve the `metal` 41-task zero-loss migration plan (backup `state.redb` on `rosie`/`legion`, enable dual-key transition window, seed signed `metal` manifest authorizing `["task", "shell", "agent"]`, upgrade all 8 fleet nodes, verify `channel_id` and identical `state_hash`, then retire legacy `mesh.key`).
+4. Approve the `metal` 41-task zero-loss migration plan (backup `state.redb` on `node-mac`/`node-win`, enable dual-key transition window, seed signed `metal` manifest authorizing `["task", "shell", "agent"]`, upgrade all 8 mesh nodes, verify `channel_id` and identical `state_hash`, then retire legacy `mesh.key`).
 5. Approve whether `dialtone-task serve` and `dialtone-agent serve` on fleet nodes should run under `dialtone` daemon supervision (auto-injecting `DIALTONE_CHANNEL_*`) or stay standalone services with per-channel config / `0600` env files.
 6. Approve the `dialtone.channel.manifest.v1` admin key model (creator `EndpointId` as initial admin, monotonic `seq`) before P3 daemon enforcement and P5c `GET /api/channels` Mac app work.

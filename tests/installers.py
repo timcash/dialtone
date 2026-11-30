@@ -118,10 +118,10 @@ class Installers(unittest.TestCase):
             self.env["TMPDIR"] = shell_path(self.tmp)
         Fixture.files = {}
         Fixture.requests = []
-        Fixture.redirects = {}
+        Fixture.redirects = {"/releases/latest": "/releases/tag/v0.6.1"}
         Fixture.truncated = set()
         self.payloads = {}
-        for version in ("v0.5.3", "v1.2.3-rc.1"):
+        for version in ("v0.6.1", "v1.2.3-rc.1"):
             for asset in ASSETS:
                 # Deliberately inert payloads, never real Dialtone nodes.
                 body = f"#!/bin/sh\nexit 91\n# {version} {asset}\n".encode()
@@ -175,7 +175,7 @@ class Installers(unittest.TestCase):
 
     @property
     def asset_path(self):
-        return f"/releases/download/v0.5.3/{self.asset}"
+        return f"/releases/download/v0.6.1/{self.asset}"
 
     def run_installer(self, *args, ok=True, default_dir=False, piped=False, error=None, recovery=False, timeout=45):
         if UNIX:
@@ -243,16 +243,49 @@ class Installers(unittest.TestCase):
 
     def test_native_install_and_repeat_with_spaces(self):
         self.run_installer()
-        self.assertEqual(self.installed.read_bytes(), self.payloads["v0.5.3", self.asset])
+        self.assertEqual(self.installed.read_bytes(), self.payloads["v0.6.1", self.asset])
         if UNIX and os.name != "nt":
             self.assertTrue(self.installed.stat().st_mode & 0o111)
         self.run_installer()
-        self.assertEqual(self.installed.read_bytes(), self.payloads["v0.5.3", self.asset])
-        self.assertEqual(Fixture.requests, [self.asset_path, self.asset_path + ".sha256"] * 2)
+        self.assertEqual(self.installed.read_bytes(), self.payloads["v0.6.1", self.asset])
+        self.assertEqual(
+            Fixture.requests,
+            ["/releases/latest", self.asset_path, self.asset_path + ".sha256"] * 2,
+        )
 
     def test_piped_bootstrap(self):
         self.run_installer(piped=True)
-        self.assertEqual(self.installed.read_bytes(), self.payloads["v0.5.3", self.asset])
+        self.assertEqual(self.installed.read_bytes(), self.payloads["v0.6.1", self.asset])
+
+    def test_latest_resolution_selects_redirected_tag(self):
+        Fixture.redirects["/releases/latest"] = "/releases/tag/v1.2.3-rc.1"
+        self.run_installer()
+        self.assertEqual(self.installed.read_bytes(), self.payloads["v1.2.3-rc.1", self.asset])
+        expected_asset = f"/releases/download/v1.2.3-rc.1/{self.asset}"
+        self.assertEqual(
+            Fixture.requests,
+            ["/releases/latest", expected_asset, expected_asset + ".sha256"],
+        )
+
+    def test_latest_resolution_failures_preserve_previous(self):
+        cases = {
+            "missing_latest": None,
+            "not_a_tag_path": "/releases/not-a-tag",
+            "bad_tag": "/releases/tag/not-a-semver",
+            "tag_with_query": "/releases/tag/v0.6.1?extra=1",
+            "insecure_remote_redirect": "http://example.invalid/releases/tag/v0.6.1",
+        }
+        for label, target in cases.items():
+            with self.subTest(case=label):
+                self.old_install()
+                Fixture.requests = []
+                if target is None:
+                    Fixture.redirects.pop("/releases/latest", None)
+                else:
+                    Fixture.redirects["/releases/latest"] = target
+                self.run_installer(ok=False)
+                self.assert_preserved()
+                self.assertEqual(Fixture.requests, ["/releases/latest"])
 
     @unittest.skipUnless(UNIX, "curl | sh truncation guard")
     def test_truncated_pipe_does_not_install(self):
@@ -289,7 +322,7 @@ class Installers(unittest.TestCase):
         else:
             self.run_installer(default_dir=True)
         target = self.home / ".local" / "bin" / ("dialtone" if UNIX else "dialtone.exe")
-        self.assertEqual(target.read_bytes(), self.payloads["v0.5.3", self.asset])
+        self.assertEqual(target.read_bytes(), self.payloads["v0.6.1", self.asset])
         self.assertEqual(list(self.tmp.iterdir()), [])
 
     def test_custom_directory_environment(self):
@@ -297,12 +330,13 @@ class Installers(unittest.TestCase):
         self.env["DIALTONE_VERSION"] = "v1.2.3-rc.1"
         self.run_installer(default_dir=True)
         self.assertEqual(self.installed.read_bytes(), self.payloads["v1.2.3-rc.1", self.asset])
+        self.assertNotIn("/releases/latest", Fixture.requests)
 
     def test_relative_directory_with_spaces(self):
         self.destination = self.root / "relative tools"
         self.env["DIALTONE_INSTALL_DIR"] = "relative tools"
         self.run_installer(default_dir=True)
-        self.assertEqual(self.installed.read_bytes(), self.payloads["v0.5.3", self.asset])
+        self.assertEqual(self.installed.read_bytes(), self.payloads["v0.6.1", self.asset])
 
     @unittest.skipIf(UNIX, "PowerShell provider location")
     def test_provider_location_differs_from_process_directory(self):
@@ -313,7 +347,7 @@ class Installers(unittest.TestCase):
         quoted = str(provider_dir).replace("'", "''")
         self.ps_prefix = f"Set-Location -LiteralPath '{quoted}'; "
         self.run_installer(default_dir=True)
-        self.assertEqual(self.installed.read_bytes(), self.payloads["v0.5.3", self.asset])
+        self.assertEqual(self.installed.read_bytes(), self.payloads["v0.6.1", self.asset])
         self.assertFalse((self.root / "relative tools").exists())
 
     @unittest.skipIf(UNIX, "PowerShell provider validation")
@@ -323,15 +357,20 @@ class Installers(unittest.TestCase):
         self.run_installer(default_dir=True, ok=False, error="must use the FileSystem provider")
         self.assertEqual(Fixture.requests, [])
 
-    def test_default_versions_match_scripts_and_docs(self):
+    def test_scripts_default_to_latest_and_readme_has_no_versions(self):
         sh = (ROOT / "install.sh").read_text(encoding="utf-8")
         ps = (ROOT / "install.ps1").read_text(encoding="utf-8")
-        shell_default = re.search(r'version=\$\{DIALTONE_VERSION:-(v[^}]+)\}', sh).group(1)
-        windows_default = re.search(r"DIALTONE_VERSION } else { '(v[^']+)'", ps).group(1)
-        self.assertEqual(shell_default, windows_default)
-        self.assertIn(f'Install **{shell_default}**', (ROOT / "README.md").read_text(encoding="utf-8"))
-        self.assertIn(f'default to **{shell_default}**', (ROOT / "docs/install.md").read_text(encoding="utf-8"))
-        self.assertIn((shell_default, self.asset), self.payloads)
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        docs = (ROOT / "docs/install.md").read_text(encoding="utf-8")
+        self.assertIsNone(re.search(r'version=\$\{DIALTONE_VERSION:-v', sh))
+        self.assertIsNone(re.search(r"DIALTONE_VERSION } else { 'v", ps))
+        self.assertIn("/latest", sh)
+        self.assertIn("/latest", ps)
+        scrubbed = readme.replace("127.0.0.1", "LOCALHOST")
+        self.assertIsNone(re.search(r'\bv0\.', scrubbed))
+        self.assertIsNone(re.search(r'\b\d+\.\d+\.\d+\b', scrubbed))
+        self.assertIn("latest", readme.lower())
+        self.assertIn("releases/latest", docs)
 
     @unittest.skipUnless(UNIX and os.name != "nt", "Unix filenames with backslash/newline")
     def test_odd_temp_directory_name(self):
@@ -339,7 +378,7 @@ class Installers(unittest.TestCase):
         self.tmp.mkdir()
         self.env["TMPDIR"] = str(self.tmp)
         self.run_installer()
-        self.assertEqual(self.installed.read_bytes(), self.payloads["v0.5.3", self.asset])
+        self.assertEqual(self.installed.read_bytes(), self.payloads["v0.6.1", self.asset])
 
     def legacy_tls_setup(self):
         self.ps_prefix = "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls; $beforeTls = [Net.ServicePointManager]::SecurityProtocol; "
@@ -394,7 +433,7 @@ class Installers(unittest.TestCase):
                 self.assertEqual(code == 0, success, output)
                 if not UNIX:
                     self.assertIn("TLS_STATE_RESTORED", output)
-                self.assertEqual(self.installed.read_bytes(), self.payloads["v0.5.3", self.asset])
+                self.assertEqual(self.installed.read_bytes(), self.payloads["v0.6.1", self.asset])
 
     def test_readme_bootstrap_truncated_script_does_not_install(self):
         source = (ROOT / self.script_name).read_bytes()
@@ -421,8 +460,8 @@ class Installers(unittest.TestCase):
         Fixture.files["/bootstrap/" + self.script_name] = (ROOT / self.script_name).read_bytes()
         docs = (ROOT / "docs/install.md").read_text(encoding="utf-8")
         start = "sh -c 's=$(curl" if UNIX else "$s = curl.exe"
-        line = next(l for l in docs.splitlines() if l.startswith(start) and "v0.5.3" in l)
-        command = self.to_fixture(line.replace("v0.5.3", "v1.2.3-rc.1"))
+        line = next(l for l in docs.splitlines() if l.startswith(start) and "v0.6.1" in l)
+        command = self.to_fixture(line.replace("v0.6.1", "v1.2.3-rc.1"))
         if not UNIX:
             # PowerShell's automatic $HOME comes from the profile; isolate it.
             command = f"Set-Variable HOME '{str(self.home).replace(chr(39), chr(39) * 2)}' -Force; " + command
@@ -435,15 +474,19 @@ class Installers(unittest.TestCase):
     def test_live_release_https(self):
         del self.env["DIALTONE_RELEASE_BASE_URL"]
         if UNIX:
-            self.run_installer(timeout=330)
+            output = self.run_installer(timeout=330)
         else:
             self.legacy_tls_setup()
-            self.assertIn("TLS_STATE_RESTORED", self.run_installer(timeout=330))
+            output = self.run_installer(timeout=330)
+            self.assertIn("TLS_STATE_RESTORED", output)
         self.assertGreater(self.installed.stat().st_size, 1024 * 1024)
         self.assertEqual(Fixture.requests, [])
         # Independently re-check the installed bytes against the published record.
         import urllib.request
-        url = f"https://github.com/timcash/dialtone/releases/download/v0.5.3/{self.asset}.sha256"
+        m = re.search(r"Installed (v[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9][A-Za-z0-9.-]*)?) to ", output)
+        self.assertIsNotNone(m, output)
+        resolved = m.group(1)
+        url = f"https://github.com/timcash/dialtone/releases/download/{resolved}/{self.asset}.sha256"
         with urllib.request.urlopen(url, timeout=60) as response:
             record = response.read().decode("ascii")
         self.assertEqual(record, f"{hashlib.sha256(self.installed.read_bytes()).hexdigest()}  {self.asset}\n")
@@ -469,21 +512,21 @@ class Installers(unittest.TestCase):
         self.old_install()
         del Fixture.files[self.asset_path]
         self.run_installer(ok=False)
-        self.assertEqual(Fixture.requests, [self.asset_path])
+        self.assertEqual(Fixture.requests, ["/releases/latest", self.asset_path])
         self.assert_preserved()
 
     def test_missing_checksum_preserves_previous(self):
         self.old_install()
         del Fixture.files[self.asset_path + ".sha256"]
         self.run_installer(ok=False)
-        self.assertEqual(Fixture.requests, [self.asset_path, self.asset_path + ".sha256"])
+        self.assertEqual(Fixture.requests, ["/releases/latest", self.asset_path, self.asset_path + ".sha256"])
         self.assert_preserved()
 
     def test_truncated_download_preserves_previous(self):
         self.old_install()
         Fixture.truncated.add(self.asset_path)
         self.run_installer(ok=False)
-        self.assertEqual(Fixture.requests, [self.asset_path])
+        self.assertEqual(Fixture.requests, ["/releases/latest", self.asset_path])
         self.assert_preserved()
 
     def test_invalid_checksum_records_preserve_previous(self):
@@ -524,7 +567,7 @@ class Installers(unittest.TestCase):
 
     def test_missing_version_and_bad_tag(self):
         self.old_install()
-        for tag in ("v9.9.9", "latest", "v0.5.3/../v1.2.3", "v0.5.3?query"):
+        for tag in ("v9.9.9", "latest", "v0.6.1/../v1.2.3", "v0.6.1?query"):
             with self.subTest(tag=tag):
                 args = ["--version", tag] if UNIX else ["-Version", tag]
                 self.run_installer(*args, ok=False)
@@ -645,7 +688,7 @@ function Restore-DialtoneExecutable($Backup, $Destination) {
             with self.subTest(system=system, arch=arch, rosetta=silicon):
                 self.simulate(system, arch, silicon)
                 self.run_installer()
-                self.assertEqual(self.installed.read_bytes(), self.payloads["v0.5.3", asset])
+                self.assertEqual(self.installed.read_bytes(), self.payloads["v0.6.1", asset])
 
     def test_unsupported_platforms_before_download(self):
         self.old_install()
