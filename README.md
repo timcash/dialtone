@@ -26,7 +26,7 @@ See [`docs/install.md`](docs/install.md) for supported platforms, version pinnin
 
 Every capability below corresponds directly to code in `src/` and `cli/`:
 
-- **Go developer CLI (`cli/` + `dialtone.json`):** Wraps the Rust runtime, `xtask`, and Python installer fixture tests via `build`, `test`, `dev`, `serve`, `deploy` (dry-run only), `auth`, `code`, `git`, `api`, `runtime`, `version`, and `help`, staging SHA-256 verified builds in `dist/` and structured run logs in `logs/`.
+- **Go developer CLI (`cli/` + `dialtone.json`):** Wraps the Rust runtime, `xtask`, and Python installer fixture tests via `build`, `test`, `dev`, `serve`, `deploy` (dry-run only), `auth`, `code`, `git`, `api`, `doctor`, `repair`, `runtime`, `version`, and `help`, staging SHA-256 verified builds in `dist/` and structured run logs in `logs/`.
 - **Encrypted Iroh 1.5 QUIC mesh (`src/node.rs`, `src/mesh.rs`, `src/actors.rs`, `src/wire.rs`, `src/fetch.rs`):** Persistent Ed25519 node identity (`~/.dialtone/iroh-secret-key`), Argon2id + XChaCha20-Poly1305 encrypted gossip envelopes, compact postcard beats, on-demand peer detail fetch (`dialtone/fetch/1`), allowlist management (`dialtone allowlist`), expiring join invites (`dialtone/join/1`, `dialtone invite` / `dialtone join`), LAN-first mDNS (`--lan`), private mesh (`--private-mesh`), relay-only (`--relay-only`), custom relays (`--relay-url`), and optional tailnet addresses (`--allow-tailnet`).
 - **Channels & signed channel manifests (`src/channel_manifest.rs`, `docs/api-channels.md`):** Per-channel directories under `~/.dialtone/channels/<channel_id>/` governed by creator-signed Ed25519 policy manifests (`dialtone.channel.manifest.v1`, monotonic `seq`, `allowed_plugins`). Manifests propagate over gossip and are enforced fail-closed across `dialtone install`, call-time plugin dispatch, `ShellHandler`, and daemon-managed plugins, exposed via `dialtone channel create`, `dialtone channel manifest`, `GET /api/channels`, and `GET`/`POST /api/channel/manifest`.
 - **Encrypted channel log (`src/channel_log.rs`):** Built-in channel-scoped append-only CRDT log (`dialtone log`, `GET`/`POST /api/channel/log`). Entries are signed with the author's Ed25519 key, encrypted with an HKDF-SHA256 channel log key (`dialtone/channel-log/v1`) using XChaCha20-Poly1305, redacted for secrets and tokens before storage, and synced over a dedicated channel log gossip topic.
@@ -66,6 +66,8 @@ Commands:
   code       Package or serve the repository source tree for /code
   git        Read-only repository git status, branch, and recent commits
   api        Query a local loopback dialtone node HTTP API
+  doctor     Diagnose local or remote node health and stuck updates
+  repair     Repair a stuck node self-update (log holders, supervisor restart, app relaunch)
   runtime    Invoke the built Rust dialtone binary directly
   version    Print CLI, runtime, and protocol versions from dialtone.json
   help       Show this help text
@@ -82,6 +84,8 @@ Commands:
 | `dialtone code [package\|serve] [--json] [--out <path>] [--listen <addr>] [--duration <dur>]` | Packages tracked source files into `dist/code.tar.gz` + `.sha256`, or serves `/code` and `/code/<file>` read-only on loopback HTTP. |
 | `dialtone git [status\|branch\|log\|diff]` | Read-only repository git inspection. |
 | `dialtone api [--addr http://127.0.0.1:8788] [--path /api/boot-status] [--timeout 5s]` | Queries a local loopback Dialtone node HTTP API. |
+| `dialtone doctor [--node <name>] [--json]` | Checks node process, update state, and peer visibility locally or over `dialtone exec`, suggesting `dialtone repair update` when an update is stuck. |
+| `dialtone repair update [--node <name>] [--dry-run] [--json]` | Detects a stuck self-update, finds processes holding the supervisor log, stops only those log holders (protecting `dialtone-task`, `dialtone-agent`, browsers, apps not holding the log, and the supervisor), verifies the restarted node and peers, and relaunches long-running apps detached without inherited handles. |
 | `dialtone runtime -- <args...>` | Invokes the built Rust `dialtone` runtime binary directly (from `dist/` or `target/`). |
 | `dialtone version [--json]` | Prints CLI, runtime, and protocol versions from `dialtone.json`. |
 | `dialtone help` | Prints Go CLI usage text. |
@@ -95,6 +99,18 @@ Typical local build and verification flow:
 ./dist/dialtone-cli deploy
 ./dist/dialtone-cli test
 ```
+
+### Repairing a stuck update
+
+If a self-update leaves a node stopped (for example, `update.json` has a trial with zero starts or the supervisor log cannot be opened for append because an orphaned child process holds the log handle), inspect the plan first with `--dry-run` and then run the repair:
+
+```sh
+dialtone doctor --node <name>
+dialtone repair update --node <name> --dry-run
+dialtone repair update --node <name>
+```
+
+When `<name>` is a remote peer, the command runs on the target via `dialtone exec`. It uses Windows Restart Manager (`RmGetList`) on Windows and `/proc` or `lsof` on Linux/macOS to stop only the exact log-holding processes (never `dialtone-task`, `dialtone-agent`, or the supervisor loop), waits for the supervisor or installed service to restart `dialtone`, verifies the version and peer visibility, and relaunches stopped long-running apps detached without handle inheritance while skipping one-shot helpers. Exit codes: `0` healthy or repaired, `1` repair failed, `2` stuck update detected during `--dry-run`.
 
 ## 4. Rust Runtime CLI (`dialtone runtime -- --help`)
 

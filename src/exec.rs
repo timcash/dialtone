@@ -220,6 +220,7 @@ pub fn run_local_sync(node_name: &str, req: &ExecRequest) -> Result<ExecResponse
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    crate::harden_child_stdio(&mut cmd);
     if let Some(cwd) = &req.cwd {
         cmd.current_dir(cwd);
     }

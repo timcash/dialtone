@@ -1237,6 +1237,7 @@ impl ManagedPluginManager {
                 cmd.stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null());
+                crate::harden_child_stdio(&mut cmd);
                 match cmd.spawn() {
                     Ok(child) => {
                         let pid = child.id();

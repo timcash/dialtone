@@ -357,6 +357,7 @@ impl PersistentSession {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        crate::harden_child_stdio(&mut cmd);
         if let Some(dir) = cwd {
             let trimmed = dir.trim();
             if !trimmed.is_empty() {
@@ -698,11 +699,13 @@ struct ExternalShellProcess {
 
 impl ExternalShellProcess {
     fn spawn(digest: String, bin_path: &Path, node_name: &str) -> Result<Self, String> {
-        let mut child = Command::new(bin_path)
-            .args(["--serve", "--node", node_name])
+        let mut cmd = Command::new(bin_path);
+        cmd.args(["--serve", "--node", node_name])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+        crate::harden_child_stdio(&mut cmd);
+        let mut child = cmd
             .spawn()
             .map_err(|e| format!("spawn external shell plugin {}: {e}", bin_path.display()))?;
         let stdin = child
