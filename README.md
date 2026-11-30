@@ -2,15 +2,11 @@
 
 Dialtone is a single-binary **Iroh 1.5 + Rust** peer-to-peer mesh control plane, local status HUD, content-addressed `iroh-blobs` store, process supervisor, and plugin host, wrapped by a **Go developer CLI** (`cli/` + `dialtone.json`).
 
-Current repository versions (from [`Cargo.toml`](Cargo.toml) and [`dialtone.json`](dialtone.json)):
-
-- **Runtime:** `0.6.0` (Rust)
-- **Go CLI:** `0.1.0`
-- **Protocol:** `1`
+Current versions live in [`Cargo.toml`](Cargo.toml) and [`dialtone.json`](dialtone.json) (inspect them with `dialtone --version` or `./dist/dialtone-cli version`).
 
 ## 1. Install
 
-Install **v0.6.0** via the release bootstrap scripts (binary only, SHA-256 verified, placed in `~/.local/bin` or `$HOME\.local\bin` on Windows without editing `PATH` or starting a node; override with `--version` / `-Version` or `DIALTONE_VERSION`), or build **v0.6.0** directly from this repository using the Go CLI in [Section 3](#3-go-developer-cli-cli--dialtonejson).
+Install the latest GitHub release via the release bootstrap scripts (resolves `releases/latest`, binary only, SHA-256 verified, placed in `~/.local/bin` or `$HOME\.local\bin` on Windows without editing `PATH` or starting a node; pin a specific tag with `--version` / `-Version` or `DIALTONE_VERSION`), or build directly from this repository using the Go CLI in [Section 3](#3-go-developer-cli-cli--dialtonejson).
 
 Linux / macOS:
 
@@ -28,7 +24,7 @@ See [`docs/install.md`](docs/install.md) for supported platforms, version pinnin
 
 ## 2. Capabilities
 
-Every capability below corresponds directly to code in `src/` and `cli/` in `v0.6.0`:
+Every capability below corresponds directly to code in `src/` and `cli/`:
 
 - **Go developer CLI (`cli/` + `dialtone.json`):** Wraps the Rust runtime, `xtask`, and Python installer fixture tests via `build`, `test`, `dev`, `serve`, `deploy` (dry-run only), `auth`, `code`, `git`, `api`, `runtime`, `version`, and `help`, staging SHA-256 verified builds in `dist/` and structured run logs in `logs/`.
 - **Encrypted Iroh 1.5 QUIC mesh (`src/node.rs`, `src/mesh.rs`, `src/actors.rs`, `src/wire.rs`, `src/fetch.rs`):** Persistent Ed25519 node identity (`~/.dialtone/iroh-secret-key`), Argon2id + XChaCha20-Poly1305 encrypted gossip envelopes, compact postcard beats, on-demand peer detail fetch (`dialtone/fetch/1`), allowlist management (`dialtone allowlist`), expiring join invites (`dialtone/join/1`, `dialtone invite` / `dialtone join`), LAN-first mDNS (`--lan`), private mesh (`--private-mesh`), relay-only (`--relay-only`), custom relays (`--relay-url`), and optional tailnet addresses (`--allow-tailnet`).
@@ -42,7 +38,7 @@ Every capability below corresponds directly to code in `src/` and `cli/` in `v0.
 
 ## 3. Go Developer CLI (`cli/` + `dialtone.json`)
 
-The Go CLI in [`cli/cmd/dialtone`](cli/cmd/dialtone/main.go) wraps the Rust mesh runtime in [`src/`](src/main.rs), `xtask`, and the Python installer fixture tests. The root [`dialtone.json`](dialtone.json) manifest defines the repo name, runtime language (`rust`), runtime path (`.`), CLI version (`0.1.0`), runtime version (`0.6.0`), and `protocol_version: 1`.
+The Go CLI in [`cli/cmd/dialtone`](cli/cmd/dialtone/main.go) wraps the Rust mesh runtime in [`src/`](src/main.rs), `xtask`, and the Python installer fixture tests. The root [`dialtone.json`](dialtone.json) manifest defines the repo name, runtime language (`rust`), runtime path (`.`), CLI and runtime versions, and protocol version.
 
 Build the Go CLI binary from the repository root:
 
@@ -78,7 +74,7 @@ Commands:
 | Command | Description |
 | --- | --- |
 | `dialtone auth [--strict] [--json]` | Checks required toolchains (`go`, `cargo`, `rustc`, `git`, and optional `python3` via `PATH`, `~/.cargo/bin`, `%USERPROFILE%\.cargo\bin`, and `/usr/local/go/bin`), validates `dialtone.json`, and readies `dist/` and `logs/` without using `gh` or `uv`. |
-| `dialtone build [--profile release\|debug\|dist] [--json]` | Builds the Rust `dialtone` runtime (`0.6.0`) with `cargo`, copies outputs into `dist/` atomically, and writes `.sha256` checksum files plus `dist/build-manifest.json`. |
+| `dialtone build [--profile release\|debug\|dist] [--json]` | Builds the Rust `dialtone` runtime with `cargo`, copies outputs into `dist/` atomically, and writes `.sha256` checksum files plus `dist/build-manifest.json`. |
 | `dialtone test [--only xtask,rust,installers,go,lint] [--json]` | Runs the `xtask` + Rust workspace suite (`cargo test --workspace`), Python installer fixture tests (`tests/installers.py`), and Go CLI tests (`go test ./...`), writing per-step logs and `state.json` under `logs/`. |
 | `dialtone dev [--listen 127.0.0.1:0] [--state-dir <dir>] [--duration <dur>] [--once] [--no-build]` | Starts the Rust `dialtone` runtime locally on a loopback port with an isolated `DIALTONE_STATE_DIR` and live HUD reload (`DIALTONE_HUD_DIR=src/hud`), stopping cleanly on `SIGINT`/`SIGTERM`. |
 | `dialtone serve [flags]` | Alias for `dialtone dev`. |
@@ -87,7 +83,7 @@ Commands:
 | `dialtone git [status\|branch\|log\|diff]` | Read-only repository git inspection. |
 | `dialtone api [--addr http://127.0.0.1:8788] [--path /api/boot-status] [--timeout 5s]` | Queries a local loopback Dialtone node HTTP API. |
 | `dialtone runtime -- <args...>` | Invokes the built Rust `dialtone` runtime binary directly (from `dist/` or `target/`). |
-| `dialtone version [--json]` | Prints CLI (`0.1.0`), runtime (`0.6.0`), and protocol (`1`) versions from `dialtone.json`. |
+| `dialtone version [--json]` | Prints CLI, runtime, and protocol versions from `dialtone.json`. |
 | `dialtone help` | Prints Go CLI usage text. |
 
 Typical local build and verification flow:
@@ -143,6 +139,7 @@ actions:
   devices [--json]         List the devices connected to this machine (cameras, mics, keyboards, ...)
   status                   Print this node's NodeId and transport report
   <plugin> [args...]       Run an installed plugin binary from ~/.dialtone/plugins/<plugin>/
+  version                  Print this binary's version (--version / -V)
   help                     Show this help
 
 flags:
@@ -291,7 +288,7 @@ The `shell` plugin provides cross-OS persistent `bash` and `powershell` sessions
 {
   "schema": "dialtone.plugin.v1",
   "name": "shell",
-  "version": "0.6.0",
+  "version": "<runtime-version>",
   "kind": "builtin-protocol",
   "description": "Cross-OS persistent terminal session manager over Dialtone QUIC (replaces SSH + tmux)",
   "protocols": ["dialtone/shell/1"],
@@ -370,7 +367,7 @@ Example `dialtone.plugin.v1` manifest for `task` (see [`docs/plugins-hot-load.md
 {
   "schema": "dialtone.plugin.v1",
   "name": "task",
-  "version": "0.1.0",
+  "version": "<plugin-version>",
   "kind": "blob-binary",
   "description": "Shared CRDT task tracker over Dialtone mesh",
   "protocols": ["dialtone/task/1"],

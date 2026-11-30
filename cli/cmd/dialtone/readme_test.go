@@ -22,18 +22,27 @@ func TestREADMEVersionCapabilitiesAndHelpMatch(t *testing.T) {
 		t.Fatalf("README.md must not contain em-dash characters")
 	}
 
-	wantTag := "v" + cfg.Manifest.RuntimeVersion
-	if !strings.Contains(readme, "Install **"+wantTag+"**") {
-		t.Fatalf("README.md must contain Install **%s**", wantTag)
+	// README.md must contain no version numbers (v0.x, vX.Y.Z, or standalone X.Y.Z; ignore IPv4 127.0.0.1).
+	scrubbedIPs := strings.ReplaceAll(readme, "127.0.0.1", "LOCALHOST")
+	if re := regexp.MustCompile(`\bv[0-9]+\.[0-9]+`); re.MatchString(scrubbedIPs) {
+		t.Fatalf("README.md must not contain version tags: %q", re.FindString(scrubbedIPs))
+	}
+	if re := regexp.MustCompile(`\b[0-9]+\.[0-9]+\.[0-9]+\b`); re.MatchString(scrubbedIPs) {
+		t.Fatalf("README.md must not contain semver version strings: %q", re.FindString(scrubbedIPs))
+	}
+	if !strings.Contains(strings.ToLower(readme), "latest") {
+		t.Fatalf("README.md install section must describe installing the latest release")
 	}
 
-	// No stale v0.5.x install references outside an explicit history/changelog section.
-	mainBody := readme
-	if idx := strings.Index(strings.ToLower(readme), "\n## changelog"); idx >= 0 {
-		mainBody = readme[:idx]
-	}
-	if re := regexp.MustCompile(`v0\.5\.[0-9]+`); re.MatchString(mainBody) {
-		t.Fatalf("README.md contains stale v0.5.x reference outside changelog: %q", re.FindString(mainBody))
+	// Rust runtime must support --version and version and report dialtone.json's runtime_version.
+	for _, flag := range []string{"--version", "version"} {
+		var vOut, vErr bytes.Buffer
+		if code := Execute([]string{"runtime", "--", flag}, &vOut, &vErr); code != 0 {
+			t.Fatalf("runtime %s exit=%d stderr=%s", flag, code, vErr.String())
+		}
+		if !strings.Contains(vOut.String(), cfg.Manifest.RuntimeVersion) {
+			t.Fatalf("runtime %s output %q does not contain runtime_version %q", flag, vOut.String(), cfg.Manifest.RuntimeVersion)
+		}
 	}
 
 	// Capture live Go CLI --help and Rust runtime --help from the branch build.

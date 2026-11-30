@@ -1,9 +1,10 @@
 # Download only. Compatible with Windows PowerShell 5.1 and PowerShell 7.
 [CmdletBinding()]
 param(
-    [string]$Version = $(if ($env:DIALTONE_VERSION) { $env:DIALTONE_VERSION } else { 'v0.6.0' }),
+    [string]$Version = $(if ($env:DIALTONE_VERSION) { $env:DIALTONE_VERSION } else { '' }),
     [string]$InstallDir = $(if ($env:DIALTONE_INSTALL_DIR) { $env:DIALTONE_INSTALL_DIR } else { Join-Path $HOME '.local\bin' })
 )
+$script:VersionExplicit = $PSBoundParameters.ContainsKey('Version')
 
 # Small file-operation boundaries let local tests reproduce partial Windows
 # replacement errors without changing the registry or using a real executable.
@@ -40,8 +41,11 @@ function Install-Dialtone {
         if ($arch -ne 'AMD64' -or $machineArch -ne 'AMD64') {
             throw "Unsupported Windows architecture: $machineArch (shell: $arch). Only x86_64 is published; see docs/install.md."
         }
-        if ($Version -cnotmatch '\Av[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9][A-Za-z0-9.-]*)?\z') {
-            throw 'Version must be a tag such as v0.6.0.'
+        $versionPattern = '\Av[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9][A-Za-z0-9.-]*)?\z'
+        if ($script:VersionExplicit -or -not [string]::IsNullOrEmpty($Version)) {
+            if ($Version -cnotmatch $versionPattern) {
+                throw 'Version must be a tag such as v0.6.1.'
+            }
         }
         if ([string]::IsNullOrWhiteSpace($InstallDir)) { throw 'Install directory is empty.' }
         $provider = $null
@@ -56,8 +60,6 @@ function Install-Dialtone {
             throw 'Release base must use HTTPS (or loopback HTTP for tests).'
         }
         $asset = 'dialtone-windows-x86_64.exe'
-        # Both requests use this one validated tag, never latest/download.
-        $url = "$releaseBase/download/$Version/$asset"
         $downloadDir = Join-Path ([IO.Path]::GetTempPath()) ('dialtone-install-' + [Guid]::NewGuid().ToString('N'))
         $null = [IO.Directory]::CreateDirectory($downloadDir)
         $binary = Join-Path $downloadDir $asset
@@ -77,6 +79,32 @@ function Install-Dialtone {
         $client = New-Object System.Net.Http.HttpClient($handler)
         $client.Timeout = [TimeSpan]::FromSeconds(300)
         try {
+            if (-not $script:VersionExplicit -and [string]::IsNullOrEmpty($Version)) {
+                $latestReqUri = [Uri]"$releaseBase/latest"
+                $latestResp = $client.GetAsync($latestReqUri).GetAwaiter().GetResult()
+                try {
+                    if ([int]$latestResp.StatusCode -notin 301, 302, 303, 307, 308 -or -not $latestResp.Headers.Location) {
+                        throw "Failed to resolve latest release (HTTP $([int]$latestResp.StatusCode))."
+                    }
+                    $latestUri = New-Object Uri($latestReqUri, $latestResp.Headers.Location)
+                } finally { $latestResp.Dispose() }
+                if ($latestUri.Scheme -ne 'https' -and -not
+                    ($baseUri.Scheme -eq 'http' -and $latestUri.Scheme -eq 'http' -and $latestUri.Host -eq '127.0.0.1')) {
+                    throw 'Refusing insecure latest release redirect.'
+                }
+                if (-not [string]::IsNullOrEmpty($latestUri.Query) -or -not [string]::IsNullOrEmpty($latestUri.Fragment)) {
+                    throw 'Invalid latest release redirect URL.'
+                }
+                if ($latestUri.AbsolutePath -cnotmatch '/tag/([^/]+)\z') {
+                    throw 'Could not resolve latest release tag.'
+                }
+                $Version = $Matches[1]
+                if ($Version -cnotmatch $versionPattern) {
+                    throw 'Resolved latest release is not a valid tag.'
+                }
+            }
+            # Both requests use this one validated tag, never latest/download.
+            $url = "$releaseBase/download/$Version/$asset"
             foreach ($item in @(@($url, $binary), @("$url.sha256", $checksum))) {
                 $uri = [Uri]$item[0]
                 for ($redirects = 0; ; $redirects++) {

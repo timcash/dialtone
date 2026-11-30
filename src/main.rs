@@ -73,6 +73,7 @@ fn print_usage() {
          \x20 devices [--json]         List the devices connected to this machine (cameras, mics, keyboards, ...)\n\
          \x20 status                   Print this node's NodeId and transport report\n\
          \x20 <plugin> [args...]       Run an installed plugin binary from ~/.dialtone/plugins/<plugin>/\n\
+         \x20 version                  Print this binary's version (--version / -V)\n\
          \x20 help                     Show this help\n\n\
          flags:\n\
          \x20 --node <name>            Node name (default: saved config or hostname)\n\
@@ -251,6 +252,10 @@ fn parse_cli(args: Vec<String>) -> Result<CliOptions, String> {
         match args[idx].as_str() {
             "help" | "-h" | "--help" => {
                 opts.action = "help".to_string();
+                return Ok(opts);
+            }
+            "version" | "-V" | "--version" if !action_set => {
+                opts.action = "version".to_string();
                 return Ok(opts);
             }
             "secret" if !action_set => {
@@ -1777,6 +1782,10 @@ async fn main() {
     let result: Result<(), String> = match opts.action.as_str() {
         "help" => {
             print_usage();
+            Ok(())
+        }
+        "version" => {
+            println!("dialtone {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         "secret" => {
