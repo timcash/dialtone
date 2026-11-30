@@ -3,7 +3,7 @@
 # Keep execution at the end: a truncated curl | sh must not begin an install.
 main() {
     set -eu
-    version=${DIALTONE_VERSION:-v0.5.3}
+    version=${DIALTONE_VERSION:-v0.6.0}
     install_dir=${DIALTONE_INSTALL_DIR:-"$HOME/.local/bin"}
     release_base=${DIALTONE_RELEASE_BASE_URL:-https://github.com/timcash/dialtone/releases}
     download_dir=
@@ -27,14 +27,14 @@ main() {
                 esac
                 shift 2 ;;
             -h|--help)
-                printf '%s\n' 'Usage: sh install.sh [--version v0.5.3] [--install-dir DIR]'
+                printf '%s\n' 'Usage: sh install.sh [--version v0.6.0] [--install-dir DIR]'
                 return ;;
             *) die "unknown option: $1" ;;
         esac
     done
     # A single explicit tag supplies BOTH requests; never use latest/download.
-    case "$version" in *[!A-Za-z0-9.-]*) die 'version must be a tag such as v0.5.3' ;; esac
-    printf '%s\n' "$version" | LC_ALL=C grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9][A-Za-z0-9.-]*)?$' || die 'version must be a tag such as v0.5.3'
+    case "$version" in *[!A-Za-z0-9.-]*) die 'version must be a tag such as v0.6.0' ;; esac
+    printf '%s\n' "$version" | LC_ALL=C grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9][A-Za-z0-9.-]*)?$' || die 'version must be a tag such as v0.6.0'
     [ -n "$install_dir" ] || die 'install directory is empty'
     case "$install_dir" in /*) ;; *) install_dir="$PWD/$install_dir" ;; esac
     release_base=${release_base%/}

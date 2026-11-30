@@ -1,7 +1,7 @@
 # Download only. Compatible with Windows PowerShell 5.1 and PowerShell 7.
 [CmdletBinding()]
 param(
-    [string]$Version = $(if ($env:DIALTONE_VERSION) { $env:DIALTONE_VERSION } else { 'v0.5.3' }),
+    [string]$Version = $(if ($env:DIALTONE_VERSION) { $env:DIALTONE_VERSION } else { 'v0.6.0' }),
     [string]$InstallDir = $(if ($env:DIALTONE_INSTALL_DIR) { $env:DIALTONE_INSTALL_DIR } else { Join-Path $HOME '.local\bin' })
 )
 
@@ -41,7 +41,7 @@ function Install-Dialtone {
             throw "Unsupported Windows architecture: $machineArch (shell: $arch). Only x86_64 is published; see docs/install.md."
         }
         if ($Version -cnotmatch '\Av[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9][A-Za-z0-9.-]*)?\z') {
-            throw 'Version must be a tag such as v0.5.3.'
+            throw 'Version must be a tag such as v0.6.0.'
         }
         if ([string]::IsNullOrWhiteSpace($InstallDir)) { throw 'Install directory is empty.' }
         $provider = $null

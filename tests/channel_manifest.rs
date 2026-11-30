@@ -199,8 +199,13 @@ fn manifest_enforces_install_dispatch_and_shell_fail_closed_and_legacy_no_manife
 
     // Legacy channel allows installing `shell` and calling POST /api/shell, and logs a warning to channel log.
     let token = api_token(dir.path());
-    let inst_ok = post_json(api_port, "/api/plugins/install", &token, r#"{"name":"shell"}"#)
-        .expect("legacy channel should allow install");
+    let inst_ok = post_json(
+        api_port,
+        "/api/plugins/install",
+        &token,
+        r#"{"name":"shell"}"#,
+    )
+    .expect("legacy channel should allow install");
     assert_eq!(inst_ok["name"].as_str(), Some("shell"));
 
     let shell_ok = post_json(
@@ -225,13 +230,7 @@ fn manifest_enforces_install_dispatch_and_shell_fail_closed_and_legacy_no_manife
     run_ok(
         d,
         &[
-            "channel",
-            "manifest",
-            "init",
-            "--allow",
-            "task",
-            "--listen",
-            &listen,
+            "channel", "manifest", "init", "--allow", "task", "--listen", &listen,
         ],
     );
 
@@ -244,13 +243,18 @@ fn manifest_enforces_install_dispatch_and_shell_fail_closed_and_legacy_no_manife
         Some(r#"{"name":"agent"}"#),
     )
     .unwrap();
-    assert_eq!(code_inst, 403, "expected 403 for disallowed install: {body_inst}");
+    assert_eq!(
+        code_inst, 403,
+        "expected 403 for disallowed install: {body_inst}"
+    );
     assert!(body_inst.contains("not allowed"), "{body_inst}");
 
     // CLI `dialtone install agent` must also refuse (never bypass daemon 403 to offline install).
-    let (cli_ok, cli_out, cli_err) =
-        run_full(d, &["install", "agent", "--listen", &listen]);
-    assert!(!cli_ok, "CLI install of disallowed plugin must fail: {cli_out}{cli_err}");
+    let (cli_ok, cli_out, cli_err) = run_full(d, &["install", "agent", "--listen", &listen]);
+    assert!(
+        !cli_ok,
+        "CLI install of disallowed plugin must fail: {cli_out}{cli_err}"
+    );
 
     // POST /api/shell must be refused with HTTP 403 while `shell` is not in allowed_plugins!
     let (code_sh, body_sh) = http(
@@ -467,13 +471,9 @@ async fn manifest_propagates_between_two_nodes_on_one_channel_and_invisible_to_o
     let _ = tokio::time::timeout(Duration::from_secs(10), rx_a2.joined()).await;
 
     // Admin A1 creates & seals manifest seq=1 for Channel A and broadcasts on Channel A events topic.
-    let m1 = ChannelManifest::new_signed(
-        &cid_a,
-        "alpha",
-        &["task".into(), "shell".into()],
-        &key_a1,
-    )
-    .unwrap();
+    let m1 =
+        ChannelManifest::new_signed(&cid_a, "alpha", &["task".into(), "shell".into()], &key_a1)
+            .unwrap();
     save_channel_manifest(&dir_a1, &m1).unwrap();
     let env1 = ManifestEnvelope {
         node: "a1".to_string(),
@@ -508,11 +508,7 @@ async fn manifest_propagates_between_two_nodes_on_one_channel_and_invisible_to_o
     );
     let b_got = tokio::time::timeout(Duration::from_millis(400), rx_b.next()).await;
     assert!(
-        b_got.is_err()
-            || !matches!(
-                b_got,
-                Ok(Some(Ok(GossipEvent::Received(_))))
-            ),
+        b_got.is_err() || !matches!(b_got, Ok(Some(Ok(GossipEvent::Received(_))))),
         "Channel B unexpectedly received a Channel A gossip frame"
     );
     assert!(load_channel_manifest(&dir_b, &cid_a).unwrap().is_none());
@@ -621,14 +617,16 @@ fn get_api_channels_matches_api_md_contract_and_since_hlc_log_query() {
     let node_key = load_or_create_secret_key_at(&dir.join("iroh-secret-key")).unwrap();
     let node_id = node_key.public().to_string();
 
-    let mut diag = IrohTransportDiagnostics::default();
-    diag.node_id = node_id.clone();
+    let diag = IrohTransportDiagnostics {
+        node_id: node_id.clone(),
+        ..Default::default()
+    };
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let listen = format!("127.0.0.1:{port}");
 
-    let mut state = NodeState::new_live("rosie", "up", &listen, blobs.clone(), diag);
+    let mut state = NodeState::new_live("node-alpha", "up", &listen, blobs.clone(), diag);
     let keys = state.mesh_config.apply_secret("metal", SECRET_A);
     let cid = keys.fingerprint();
     state.mesh_config.updated_at_unix = 1_795_000_000;
@@ -650,7 +648,12 @@ fn get_api_channels_matches_api_md_contract_and_since_hlc_log_query() {
     // Install mock `task` and `agent` plugins and write a channel task config with rpc_addr.
     let plugins_dir = dir.join("plugins");
     write_mock_plugin(&plugins_dir, "task", "#!/bin/sh\nexit 0\n", "@echo off\r\n");
-    write_mock_plugin(&plugins_dir, "agent", "#!/bin/sh\nexit 0\n", "@echo off\r\n");
+    write_mock_plugin(
+        &plugins_dir,
+        "agent",
+        "#!/bin/sh\nexit 0\n",
+        "@echo off\r\n",
+    );
     let task_data_dir = channel_plugin_data_dir(dir.path(), &cid, "task");
     fs::create_dir_all(&task_data_dir).unwrap();
     fs::write(
@@ -660,14 +663,30 @@ fn get_api_channels_matches_api_md_contract_and_since_hlc_log_query() {
     .unwrap();
 
     // Seed two channel log entries to verify `GET /api/channel/log?channel=...&since_hlc=...`.
-    let mut log_store = ChannelLogStore::open(&channel_log_path(dir.path(), &cid), cid.clone())
-        .unwrap();
+    let mut log_store =
+        ChannelLogStore::open(&channel_log_path(dir.path(), &cid), cid.clone()).unwrap();
     let e1 = log_store
-        .append_local(&node_key, "rosie", "daemon", "test.one", None, "info", "first")
+        .append_local(
+            &node_key,
+            "node-alpha",
+            "daemon",
+            "test.one",
+            None,
+            "info",
+            "first",
+        )
         .unwrap();
     std::thread::sleep(Duration::from_millis(5));
     let _e2 = log_store
-        .append_local(&node_key, "rosie", "daemon", "test.two", None, "info", "second")
+        .append_local(
+            &node_key,
+            "node-alpha",
+            "daemon",
+            "test.two",
+            None,
+            "info",
+            "second",
+        )
         .unwrap();
     state.channel_log = Some(Arc::new(Mutex::new(log_store)));
 
@@ -679,7 +698,7 @@ fn get_api_channels_matches_api_md_contract_and_since_hlc_log_query() {
 
     let body = get_json(port, "/api/channels").expect("GET /api/channels");
     assert_eq!(body["schema"].as_str(), Some("dialtone.channels.v1"));
-    assert_eq!(body["node"].as_str(), Some("rosie"));
+    assert_eq!(body["node"].as_str(), Some("node-alpha"));
     let channels = body["channels"].as_array().unwrap();
     assert_eq!(channels.len(), 1);
     let ch = &channels[0];
@@ -720,15 +739,15 @@ fn get_api_channels_matches_api_md_contract_and_since_hlc_log_query() {
     // Verify `GET /api/channel/log?channel=<cid>&limit=10&since_hlc=<hlc_ms>` works cleanly.
     let log_resp = get_json(
         port,
-        &format!("/api/channel/log?channel={cid}&limit=10&since_hlc={}:0", e1.hlc_ms),
+        &format!(
+            "/api/channel/log?channel={cid}&limit=10&since_hlc={}:0",
+            e1.hlc_ms
+        ),
     )
     .expect("GET /api/channel/log with since_hlc");
     assert_eq!(log_resp["channel_id"].as_str(), Some(cid.as_str()));
     assert_eq!(log_resp["entries"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        log_resp["entries"][0]["message"].as_str(),
-        Some("second")
-    );
+    assert_eq!(log_resp["entries"][0]["message"].as_str(), Some("second"));
 
     let _ = server.join();
     blobs.close_blocking();
@@ -756,7 +775,7 @@ fn managed_plugins_start_with_channel_env_only_when_manifest_permits() {
         state_dir: dir.path().to_path_buf(),
         plugins_dir,
         api_url: "http://127.0.0.1:8788".to_string(),
-        node_name: "legion".to_string(),
+        node_name: "node-beta".to_string(),
         channel_keys: Some(keys.clone()),
     };
 
@@ -764,8 +783,14 @@ fn managed_plugins_start_with_channel_env_only_when_manifest_permits() {
     let statuses = mgr.reconcile(&ctx, &["task".into(), "agent".into()], &[], None);
     let task_st = statuses.iter().find(|s| s.name == "task").unwrap();
     let agent_st = statuses.iter().find(|s| s.name == "agent").unwrap();
-    assert!(task_st.running, "permitted plugin task should start: {task_st:?}");
-    assert!(!agent_st.running, "disallowed plugin agent must not start: {agent_st:?}");
+    assert!(
+        task_st.running,
+        "permitted plugin task should start: {task_st:?}"
+    );
+    assert!(
+        !agent_st.running,
+        "disallowed plugin agent must not start: {agent_st:?}"
+    );
     assert!(
         agent_st
             .error
@@ -777,19 +802,28 @@ fn managed_plugins_start_with_channel_env_only_when_manifest_permits() {
 
     let marker = channel_plugin_data_dir(dir.path(), &cid, "task").join("env.txt");
     until_ok(10, "managed plugin wrote channel env marker", || {
-        marker.is_file() && fs::read_to_string(&marker).map(|s| s.contains("PKEY=")).unwrap_or(false)
+        marker.is_file()
+            && fs::read_to_string(&marker)
+                .map(|s| s.contains("PKEY="))
+                .unwrap_or(false)
     });
     let env_txt = fs::read_to_string(&marker).unwrap();
     assert!(env_txt.contains(&format!("CID={cid}")), "{env_txt}");
     let expected_key = dialtone::mesh::derive_channel_plugin_key_hex(&keys, "task");
-    assert!(env_txt.contains(&format!("PKEY={expected_key}")), "{env_txt}");
+    assert!(
+        env_txt.contains(&format!("PKEY={expected_key}")),
+        "{env_txt}"
+    );
 
     // Now deny `task` in manifest -> reconcile must stop it!
     let mut m2 = m1.clone();
     m2.deny_plugin("task", &admin_key).unwrap();
     save_channel_manifest(dir.path(), &m2).unwrap();
     let statuses2 = mgr.reconcile(&ctx, &["task".into()], &[], None);
-    assert!(!statuses2[0].running, "denied plugin must be stopped: {statuses2:?}");
+    assert!(
+        !statuses2[0].running,
+        "denied plugin must be stopped: {statuses2:?}"
+    );
 
     // Ensure channel log warning helper did not fire when manifest was present.
     let log_store = ChannelLogStore::open(&channel_log_path(dir.path(), &cid), cid).unwrap();

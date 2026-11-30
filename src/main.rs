@@ -902,12 +902,8 @@ async fn join_with_invite(opts: &CliOptions, raw: &str) -> Result<serde_json::Va
     cfg.updated_at_unix = now;
     save_mesh_config(&path, &cfg)?;
     let state_dir = dialtone::mesh::default_state_dir();
-    let _ = dialtone::channel_manifest::ensure_channel_local_meta(
-        &state_dir,
-        &cid,
-        &keys.channel,
-        now,
-    );
+    let _ =
+        dialtone::channel_manifest::ensure_channel_local_meta(&state_dir, &cid, &keys.channel, now);
     let mut manifest_seq: Option<u64> = None;
     if let Some(ref m) = answer.manifest {
         if dialtone::channel_manifest::apply_incoming_manifest(&state_dir, &cid, m).is_ok() {
@@ -1394,7 +1390,9 @@ async fn run_node(mut opts: CliOptions) -> Result<(), String> {
                     now_unix(),
                 );
                 let log_path = dialtone::channel_log::channel_log_path(&state_dir, &cid);
-                if let Ok(store) = dialtone::channel_log::ChannelLogStore::open(&log_path, cid.clone()) {
+                if let Ok(store) =
+                    dialtone::channel_log::ChannelLogStore::open(&log_path, cid.clone())
+                {
                     let log_arc = Arc::new(Mutex::new(store));
                     st.channel_log = Some(log_arc.clone());
                     policy_guard.set_active_channel(Some(cid), Some(log_arc));

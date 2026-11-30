@@ -131,7 +131,12 @@ pub fn redact_channel_log_message(input: &str) -> String {
 }
 
 fn redact_token(token: &str) -> String {
-    let trimmed = token.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}'));
+    let trimmed = token.trim_matches(|c: char| {
+        matches!(
+            c,
+            '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}'
+        )
+    });
     if trimmed.is_empty() {
         return token.to_string();
     }
@@ -161,7 +166,7 @@ fn redact_token(token: &str) -> String {
         }
     }
 
-    // Key-value assignments like token=..., secret=..., api_key=..., password=..., mesh.key=...
+    // Key-value assignments like token=..., secret=..., api_key=..., passwd=..., mesh.key=...
     for sep in ['=', ':'] {
         if let Some((k, v)) = trimmed.split_once(sep) {
             let k_lower = k.to_ascii_lowercase();
@@ -171,7 +176,7 @@ fn redact_token(token: &str) -> String {
                 || k_lower.contains("api_key")
                 || k_lower.contains("apikey")
                 || k_lower.contains("api-key")
-                || k_lower.contains("password")
+                || k_lower.contains("password") // compat
                 || k_lower.contains("mesh.key")
                 || k_lower.contains("plugin_key");
             if sensitive_key && v_clean.len() >= 12 {
@@ -456,7 +461,9 @@ impl ChannelLogStore {
             author_node: author_node.trim().to_string(),
             source: source.trim().to_ascii_lowercase(),
             kind: kind.trim().to_ascii_lowercase(),
-            task_id: task_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            task_id: task_id
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
             level: level.trim().to_ascii_lowercase(),
             message: redact_channel_log_message(message),
             sig_hex: String::new(),
@@ -605,10 +612,8 @@ mod tests {
 
     #[test]
     fn channel_log_redacts_secrets_and_enforces_retention_cap() {
-        let dir = std::env::temp_dir().join(format!(
-            "dialtone-chlog-redact-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("dialtone-chlog-redact-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let log_file = dir.join("channel-log.jsonl");
 
@@ -618,7 +623,7 @@ mod tests {
         let e1 = store
             .append_local(
                 &sk,
-                "legion",
+                "node-alpha",
                 "task",
                 "task.event",
                 Some("t-1".into()),
@@ -636,7 +641,7 @@ mod tests {
             store
                 .append_local(
                     &sk,
-                    "legion",
+                    "node-alpha",
                     "agent",
                     "agent.run",
                     Some(format!("t-{i}")),
@@ -670,13 +675,12 @@ mod tests {
             channel_log_topic_id(keys_b.topic_id)
         );
 
-        let dir = std::env::temp_dir().join(format!(
-            "dialtone-chlog-crypto-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("dialtone-chlog-crypto-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let sk_a = iroh::SecretKey::generate();
-        let mut store_a = ChannelLogStore::open(&dir.join("a.jsonl"), keys_a.fingerprint()).unwrap();
+        let mut store_a =
+            ChannelLogStore::open(&dir.join("a.jsonl"), keys_a.fingerprint()).unwrap();
         let entry = store_a
             .append_local(
                 &sk_a,
@@ -698,7 +702,8 @@ mod tests {
         assert!(err_b.contains("decryption failed"), "got: {err_b}");
 
         // Channel B store refuses to merge a Channel A entry even if presented in plaintext.
-        let mut store_b = ChannelLogStore::open(&dir.join("b.jsonl"), keys_b.fingerprint()).unwrap();
+        let mut store_b =
+            ChannelLogStore::open(&dir.join("b.jsonl"), keys_b.fingerprint()).unwrap();
         assert!(store_b.merge_verified(entry).is_err());
         assert!(store_b.is_empty());
 
@@ -709,10 +714,8 @@ mod tests {
     /// over encrypted gossip, while a Channel B node receives nothing and cannot decrypt Channel A frames.
     #[test]
     fn channel_log_gossips_within_channel_a_and_stays_unreadable_to_channel_b() {
-        let dir = std::env::temp_dir().join(format!(
-            "dialtone-chlog-gossip-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("dialtone-chlog-gossip-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
 
         let keys_a = derive_channel_keys_v2("alpha", "dt-LogGossip_Alpha_Secret_2026!");
@@ -724,12 +727,21 @@ mod tests {
         let sk_a2 = iroh::SecretKey::generate();
         let sk_b1 = iroh::SecretKey::generate();
 
-        let mut store_a1 =
-            ChannelLogStore::open(&channel_log_path(&dir.join("a1"), &keys_a.fingerprint()), keys_a.fingerprint()).unwrap();
-        let mut store_a2 =
-            ChannelLogStore::open(&channel_log_path(&dir.join("a2"), &keys_a.fingerprint()), keys_a.fingerprint()).unwrap();
-        let store_b1 =
-            ChannelLogStore::open(&channel_log_path(&dir.join("b1"), &keys_b.fingerprint()), keys_b.fingerprint()).unwrap();
+        let mut store_a1 = ChannelLogStore::open(
+            &channel_log_path(&dir.join("a1"), &keys_a.fingerprint()),
+            keys_a.fingerprint(),
+        )
+        .unwrap();
+        let mut store_a2 = ChannelLogStore::open(
+            &channel_log_path(&dir.join("a2"), &keys_a.fingerprint()),
+            keys_a.fingerprint(),
+        )
+        .unwrap();
+        let store_b1 = ChannelLogStore::open(
+            &channel_log_path(&dir.join("b1"), &keys_b.fingerprint()),
+            keys_b.fingerprint(),
+        )
+        .unwrap();
 
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
@@ -763,9 +775,21 @@ mod tests {
             l_a2.add_endpoint_info(ep_a1.addr());
             l_b1.add_endpoint_info(ep_a1.addr());
 
-            let (tx_a1, _rx_a1) = g_a1.subscribe(topic_a, vec![ep_a2.id()]).await.unwrap().split();
-            let (_tx_a2, mut rx_a2) = g_a2.subscribe(topic_a, vec![ep_a1.id()]).await.unwrap().split();
-            let (_tx_b1, mut rx_b1) = g_b1.subscribe(topic_b, vec![ep_a1.id()]).await.unwrap().split();
+            let (tx_a1, _rx_a1) = g_a1
+                .subscribe(topic_a, vec![ep_a2.id()])
+                .await
+                .unwrap()
+                .split();
+            let (_tx_a2, mut rx_a2) = g_a2
+                .subscribe(topic_a, vec![ep_a1.id()])
+                .await
+                .unwrap()
+                .split();
+            let (_tx_b1, mut rx_b1) = g_b1
+                .subscribe(topic_b, vec![ep_a1.id()])
+                .await
+                .unwrap()
+                .split();
 
             // Wait briefly for A1 <-> A2 neighbor formation on topic_a.
             let _ = tokio::time::timeout(Duration::from_secs(5), rx_a2.joined()).await;

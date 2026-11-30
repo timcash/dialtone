@@ -16,13 +16,13 @@
 
 | Wave | Node | OS / Arch | Role |
 |---|---|---|---|
-| 1 (Canary) | `rosie` | macOS arm64 | Tim's Mac, orchestrator, channel manifest creator/admin |
-| 2 | `legion` | Windows x86_64 | Primary Windows worker |
-| 2 | `build-1` | Linux | Build VM |
+| 1 (Canary) | `node-mac` | macOS arm64 | Tim's Mac, orchestrator, channel manifest creator/admin |
+| 2 | `node-win` | Windows x86_64 | Primary Windows worker |
+| 2 | `node-build` | Linux | Build VM |
 | 3 | `vm-us` | Linux | US VM |
 | 3 | `vm-eu` | Linux | EU VM |
 | 3 | `vm-asia` | Linux | Asia VM |
-| 3 | `steamdeck-2` | Linux | Portable Linux node |
+| 3 | `node-portable` | Linux | Portable Linux node |
 
 **Hard Safety Rules During Migration:**
 - Never print, echo, log, or paste secrets, `mesh.key`, `iroh-secret-key`, `api-token`, `rpc.token`, `derived_keys`, blob tickets, or invite strings into chat, task notes, or terminal transcripts. Copy key files directly on disk only.
@@ -66,7 +66,7 @@ Add and pass the following integration test in `timcash/dialtone-task` before ex
 
 Record versions, peer counts, `task_count`, `state_hash`, and the full list of existing task IDs on every node before modifying anything. Confirm `task_count >= 41` and identical `state_hash` across all 7 nodes.
 
-### macOS (`rosie`)
+### macOS (`node-mac`)
 ```bash
 TS=$(date +%Y%m%d-%H%M)
 PRE="$HOME/dialtone-preflight-$TS"
@@ -79,7 +79,7 @@ mkdir -p "$PRE"
 curl -s http://127.0.0.1:8788/api/mesh | tee "$PRE/mesh.json" > /dev/null
 ```
 
-### Linux (`build-1`, `vm-us`, `vm-eu`, `vm-asia`, `steamdeck-2`)
+### Linux (`node-build`, `vm-us`, `vm-eu`, `vm-asia`, `node-portable`)
 ```bash
 TS=$(date +%Y%m%d-%H%M)
 PRE="$HOME/dialtone-preflight-$TS"
@@ -92,7 +92,7 @@ mkdir -p "$PRE"
 curl -s http://127.0.0.1:8788/api/mesh > "$PRE/mesh.json"
 ```
 
-### Windows PowerShell (`legion`)
+### Windows PowerShell (`node-win`)
 ```powershell
 $ts = Get-Date -Format "yyyyMMdd-HHmm"
 $pre = "$env:USERPROFILE\dialtone-preflight-$ts"
@@ -115,7 +115,7 @@ Invoke-RestMethod -Uri "http://127.0.0.1:8788/api/mesh" | ConvertTo-Json -Depth 
 
 Copy `state.redb`, `config.json`, `mesh.key` (copy only, never print!), `iroh-secret-key` (copy only, never print!), plugin manifests, and existing binaries into a dated backup directory outside `~/.dialtone` (so clients never scan backups). Verify SHA-256 checksums for every copied file.
 
-### macOS (`rosie`)
+### macOS (`node-mac`)
 ```bash
 TS=$(date +%Y%m%d-%H%M)
 BK="$HOME/dialtone-backup-$TS"
@@ -144,7 +144,7 @@ cp -p "$HOME/.dialtone/plugins/agent/policy.toml" "$BK/agent/" 2>/dev/null || tr
 (cd "$BK" && shasum -a 256 -c SHA256SUMS)
 ```
 
-### Linux (`build-1`, `vm-us`, `vm-eu`, `vm-asia`, `steamdeck-2`)
+### Linux (`node-build`, `vm-us`, `vm-eu`, `vm-asia`, `node-portable`)
 ```bash
 TS=$(date +%Y%m%d-%H%M)
 BK="$HOME/dialtone-backup-$TS"
@@ -173,7 +173,7 @@ cp -p "$HOME/.dialtone/plugins/agent/policy.toml" "$BK/agent/" 2>/dev/null || tr
 (cd "$BK" && sha256sum -c SHA256SUMS)
 ```
 
-### Windows PowerShell (`legion`)
+### Windows PowerShell (`node-win`)
 ```powershell
 $ts = Get-Date -Format "yyyyMMdd-HHmm"
 $bk = "$env:USERPROFILE\dialtone-backup-$ts"
@@ -213,11 +213,11 @@ if ($failed -eq 0) { Write-Host "Backup verified: $bk ($($sums.Count) files)" }
 
 ---
 
-## Gate 2: Canary Upgrade on `rosie` (macOS arm64) and Metal Manifest Initialization
+## Gate 2: Canary Upgrade on `node-mac` (macOS arm64) and Metal Manifest Initialization
 
-Upgrade `rosie` FIRST and verify everything before touching any other node.
+Upgrade `node-mac` FIRST and verify everything before touching any other node.
 
-### 2.1 Stage `dialtone v0.6.0`, `dialtone-task v0.5.0`, `dialtone-agent v0.5.0` on `rosie`
+### 2.1 Stage `dialtone v0.6.0`, `dialtone-task v0.5.0`, `dialtone-agent v0.5.0` on `node-mac`
 ```bash
 CH_ID="ch-b39d38af727e"
 CH_TASK_DIR="$HOME/.dialtone/channels/$CH_ID/data/task"
@@ -253,9 +253,9 @@ sleep 3
 curl -fsS http://127.0.0.1:8788/api/channels | head -c 500
 ```
 
-### 2.2 Initialize the Signed `metal` Channel Manifest on `rosie` (Creator/Admin Node)
+### 2.2 Initialize the Signed `metal` Channel Manifest on `node-mac` (Creator/Admin Node)
 ```bash
-# On rosie (creator/admin node for metal):
+# On node-mac (creator/admin node for metal):
 "$HOME/.dialtone/bin/dialtone" channel manifest init --allow task,shell,agent --json
 
 # Verify signature_valid == true and is_admin == true
@@ -271,7 +271,7 @@ Expected:
 - `manifest.signature_valid`: `true`
 - `is_admin`: `true`
 
-### 2.3 Enable Dual-Key Window and Start `dialtone-task v0.5.0` and `dialtone-agent v0.5.0` on `rosie`
+### 2.3 Enable Dual-Key Window and Start `dialtone-task v0.5.0` and `dialtone-agent v0.5.0` on `node-mac`
 
 Configure `dialtone-task` (either daemon-managed via `managed_plugins: ["task", "agent"]` in `~/.dialtone/config.json`, or launched by `launchd` with `DIALTONE_CHANNEL_ID=ch-b39d38af727e`, `DIALTONE_CHANNEL_DATA_DIR=$CH_TASK_DIR`, `DIALTONE_TASK_LEGACY_MESH_KEY=$CH_TASK_DIR/legacy-mesh.key`, and channel plugin key injected by `dialtone`):
 
@@ -282,18 +282,18 @@ sleep 3
 "$HOME/.dialtone/plugins/task/dialtone-task" status --json
 ```
 
-**Canary (`rosie`) verification before Wave 2:**
+**Canary (`node-mac`) verification before Wave 2:**
 - `GET http://127.0.0.1:8788/api/channels` returns `dialtone.channels.v1`, `signature_valid: true`, `peers: 6`.
 - `dialtone-task status --json` shows `channel_id: "ch-b39d38af727e"`, `task_count >= 41`, and identical `state_hash` to pre-flight.
 - `dialtone log --channel ch-b39d38af727e --limit 5` succeeds.
 
 ---
 
-## Gate 3: Wave 2 (`legion`, `build-1`) and Wave 3 (`vm-us`, `vm-eu`, `vm-asia`, `steamdeck-2`)
+## Gate 3: Wave 2 (`node-win`, `node-build`) and Wave 3 (`vm-us`, `vm-eu`, `vm-asia`, `node-portable`)
 
 Upgrade ONE node at a time. Verify each node before advancing to the next.
 
-### Windows Procedure (`legion`)
+### Windows Procedure (`node-win`)
 ```powershell
 $cid = "ch-b39d38af727e"
 $chTask = "$env:USERPROFILE\.dialtone\channels\$cid\data\task"
@@ -324,7 +324,7 @@ Copy-Item -Force "C:\path\to\dialtone-agent-v0.5.0-windows-x86_64.exe" "$env:USE
 # 4. Restart services (with dual-key env enabled on dialtone-task during transition)
 Start-ScheduledTask -TaskName "DialtoneNode"
 Start-Sleep -Seconds 5
-# Confirm signed manifest propagated via gossip from rosie
+# Confirm signed manifest propagated via gossip from node-mac
 & "$env:USERPROFILE\.dialtone\bin\dialtone.exe" channel manifest show --json
 Invoke-RestMethod -Uri "http://127.0.0.1:8788/api/channels" | ConvertTo-Json -Depth 8
 
@@ -334,7 +334,7 @@ Start-Sleep -Seconds 3
 & "$env:USERPROFILE\.dialtone\plugins\task\dialtone-task.exe" status --json
 ```
 
-### Linux Procedure (`build-1`, then `vm-us`, `vm-eu`, `vm-asia`, `steamdeck-2`)
+### Linux Procedure (`node-build`, then `vm-us`, `vm-eu`, `vm-asia`, `node-portable`)
 ```bash
 CH_ID="ch-b39d38af727e"
 CH_TASK_DIR="$HOME/.dialtone/channels/$CH_ID/data/task"
@@ -363,7 +363,7 @@ install -m 0755 /path/to/dialtone-agent-v0.5.0-linux-arch "$HOME/.dialtone/plugi
 "$HOME/.dialtone/plugins/task/dialtone-task" write-manifest --binary "$HOME/.dialtone/plugins/task/dialtone-task" > /dev/null
 "$HOME/.dialtone/plugins/agent/dialtone-agent" write-manifest --binary "$HOME/.dialtone/plugins/agent/dialtone-agent" > /dev/null
 
-# 4. Start daemon and verify manifest propagation from rosie
+# 4. Start daemon and verify manifest propagation from node-mac
 systemctl --user start dialtone.service
 sleep 5
 "$HOME/.dialtone/bin/dialtone" channel manifest show --json
@@ -377,7 +377,7 @@ sleep 3
 ```
 
 **Per-node verification before moving to the next node:**
-- `dialtone channel manifest show --json` reports `signature_valid: true`, `admin == <rosie EndpointId>`, `allowed_plugins: ["agent", "shell", "task"]`.
+- `dialtone channel manifest show --json` reports `signature_valid: true`, `admin == <node-mac EndpointId>`, `allowed_plugins: ["agent", "shell", "task"]`.
 - `dialtone-task status --json` reports `channel_id == "ch-b39d38af727e"`, `task_count >= 41`, and matching `state_hash`.
 
 ---
@@ -388,7 +388,7 @@ Run all 5 checks before closing the dual-key window:
 
 1. **Identical `channel_id` and `state_hash` across all 7 nodes:**
    ```bash
-   for n in rosie legion build-1 vm-us vm-eu vm-asia steamdeck-2; do
+   for n in node-mac node-win node-build vm-us vm-eu vm-asia node-portable; do
      echo "=== $n ==="
      dialtone exec --node "$n" -- "dialtone-task status --json"
    done
@@ -396,7 +396,7 @@ Run all 5 checks before closing the dual-key window:
    Confirm all 7 report `channel_id: "ch-b39d38af727e"`, identical `state_hash`, and `task_count >= 41`.
 
 2. **Every pre-migration task ID is preserved:**
-   Compare task IDs from `$PRE/task-list.json` (Gate 0) against live `dialtone-task list --all --json` on `rosie` and `legion`:
+   Compare task IDs from `$PRE/task-list.json` (Gate 0) against live `dialtone-task list --all --json` on `node-mac` and `node-win`:
    ```bash
    jq -r '.[].id' "$PRE/task-list.json" | sort > /tmp/pre_ids.txt
    "$HOME/.dialtone/plugins/task/dialtone-task" list --all --json | jq -r '.[].id' | sort > /tmp/post_ids.txt
@@ -405,15 +405,15 @@ Run all 5 checks before closing the dual-key window:
    ```
 
 3. **New task round trip:**
-   Create a smoke-test task on `rosie`, ping it from `legion`, verify it appears on `vm-asia` and `steamdeck-2`, then close it.
+   Create a smoke-test task on `node-mac`, ping it from `node-win`, verify it appears on `vm-asia` and `node-portable`, then close it.
 
 4. **Channel log visibility on all 7 nodes:**
-   Post a test log entry via `POST http://127.0.0.1:8788/api/channel/log` on `rosie` (using local `api-token`), then run `dialtone log --channel ch-b39d38af727e --limit 10` on all 7 nodes and verify the signed entry is visible everywhere.
+   Post a test log entry via `POST http://127.0.0.1:8788/api/channel/log` on `node-mac` (using local `api-token`), then run `dialtone log --channel ch-b39d38af727e --limit 10` on all 7 nodes and verify the signed entry is visible everywhere.
 
 5. **Out-of-channel isolation check:**
    Start a disposable test node in a temporary directory (`DIALTONE_STATE_DIR=/tmp/dt-outsider-check`) on a different channel (`outsider` with a fresh secret):
    - Confirm it sees 0 `metal` peers, 0 `metal` tasks, 0 `metal` channel log entries, and no `metal` manifest.
-   - Confirm attempting to pull a `metal` blob hash/ticket from `rosie` is refused by `ChannelBlobsProtocol`.
+   - Confirm attempting to pull a `metal` blob hash/ticket from `node-mac` is refused by `ChannelBlobsProtocol`.
    - Stop and remove `/tmp/dt-outsider-check`.
 
 ---
@@ -422,7 +422,7 @@ Run all 5 checks before closing the dual-key window:
 
 Only after Gate 4 is 100% green across all 7 nodes:
 
-1. On every node (`rosie`, `legion`, `build-1`, `vm-us`, `vm-eu`, `vm-asia`, `steamdeck-2`):
+1. On every node (`node-mac`, `node-win`, `node-build`, `vm-us`, `vm-eu`, `vm-asia`, `node-portable`):
    - Remove `DIALTONE_TASK_LEGACY_MESH_KEY` / `--dual-key-legacy` from the `dialtone-task` service configuration.
    - Remove active legacy key files (`~/.dialtone/channels/ch-b39d38af727e/data/task/legacy-mesh.key` and `~/.dialtone/plugins/task/mesh.key`). **Keep the dated backup directory intact.**
    - Restart `dialtone-task`.
@@ -441,7 +441,7 @@ Only after Gate 4 is 100% green across all 7 nodes:
 
 ### Per-Node Rollback (Restore from Dated Backup `$BK`)
 
-#### macOS (`rosie`)
+#### macOS (`node-mac`)
 ```bash
 BK="$HOME/dialtone-backup-<TS>"
 launchctl unload "$HOME/Library/LaunchAgents/earth.dialtone.agent.plist" 2>/dev/null || true
@@ -462,7 +462,7 @@ launchctl load "$HOME/Library/LaunchAgents/earth.dialtone.agent.plist"
 "$HOME/.dialtone/plugins/task/dialtone-task" status --json
 ```
 
-#### Windows PowerShell (`legion`)
+#### Windows PowerShell (`node-win`)
 ```powershell
 $bk = "$env:USERPROFILE\dialtone-backup-<TS>"
 Stop-ScheduledTask -TaskName "DialtoneAgent" -ErrorAction SilentlyContinue
@@ -484,7 +484,7 @@ Start-ScheduledTask -TaskName "DialtoneAgent"
 & "$env:USERPROFILE\.dialtone\plugins\task\dialtone-task.exe" status --json
 ```
 
-#### Linux (`build-1`, `vm-us`, `vm-eu`, `vm-asia`, `steamdeck-2`)
+#### Linux (`node-build`, `vm-us`, `vm-eu`, `vm-asia`, `node-portable`)
 ```bash
 BK="$HOME/dialtone-backup-<TS>"
 systemctl --user stop dialtone-agent.service dialtone-task.service dialtone.service 2>/dev/null || true
@@ -516,8 +516,8 @@ systemctl --user start dialtone.service dialtone-task.service dialtone-agent.ser
 |---|---|---|---|
 | **Pre-Gate** | Dual-key bridge PR/commit + proof test in `dialtone-task` | ~30-45 min (dev) | Confirm dual-key bridge test is green (or explicitly authorize a 5-min all-at-once cutover instead) |
 | **Gate 0 & 1** | Pre-flight audit + checksum-verified backups on all 7 nodes | ~10 min | Confirm all 7 nodes show identical `state_hash`, `task_count >= 41`, and verified backups |
-| **Gate 2** | Canary upgrade on `rosie` + `dialtone channel manifest init --allow task,shell,agent` | ~10 min | Confirm `rosie` canary healthy, manifest `signature_valid: true`, and `state_hash` intact |
-| **Gate 3** | Wave 2 (`legion`, `build-1`) + Wave 3 (`vm-us`, `vm-eu`, `vm-asia`, `steamdeck-2`) | ~25 min (~4 min/node) | Confirm each wave green before advancing to the next |
+| **Gate 2** | Canary upgrade on `node-mac` + `dialtone channel manifest init --allow task,shell,agent` | ~10 min | Confirm `node-mac` canary healthy, manifest `signature_valid: true`, and `state_hash` intact |
+| **Gate 3** | Wave 2 (`node-win`, `node-build`) + Wave 3 (`vm-us`, `vm-eu`, `vm-asia`, `node-portable`) | ~25 min (~4 min/node) | Confirm each wave green before advancing to the next |
 | **Gate 4** | Fleet-wide verification (7-node `state_hash`, 41+ task IDs, task RT, channel log, outsider isolation) | ~10 min | Confirm all 5 verification gates pass |
 | **Gate 5** | Close dual-key window, remove active legacy `mesh.key` (keep backups) | ~10 min | Explicit OK to permanently retire legacy `mesh.key` topic |
 

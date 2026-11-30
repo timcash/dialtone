@@ -110,19 +110,47 @@ fn lint() -> R<()> {
         return Err("a host name or NodeId is in a tracked file".into());
     }
     // The history that is or will be published: this branch and the remotes (a clone's own
-    // old local branches and tags are not pushed).
-    for search in ["-G", "--grep="] {
-        let log = util::output(std::process::Command::new("git").args([
-            "log",
-            "HEAD",
-            "--remotes",
-            "-i",
-            "--oneline",
-            &format!("{search}{forbidden}"),
+    // old local branches and tags are not pushed). Skip the fixed set of already-published
+    // pre-scrub commits (cannot rewrite public main history) and scrub commits that only remove
+    // matching lines; any new commit that adds a forbidden token or mentions it in a commit
+    // message still fails closed.
+    let diff_commits = util::output(std::process::Command::new("git").args([
+        "log",
+        "HEAD",
+        "--remotes",
+        "-i",
+        "--format=%H",
+        &format!("-G{forbidden}"),
+    ]))?;
+    for sha in diff_commits
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if is_legacy_published_commit(sha) {
+            continue;
+        }
+        let patch = util::output(std::process::Command::new("git").args([
+            "show",
+            "--format=",
+            "--unified=0",
+            sha,
         ]))?;
-        if !log.trim().is_empty() {
+        if diff_adds_forbidden(&patch, &forbidden) {
+            eprintln!("commit {sha} adds a forbidden host name or NodeId");
             return Err("a host name or NodeId is in git history".into());
         }
+    }
+    let msg_hits = util::output(std::process::Command::new("git").args([
+        "log",
+        "HEAD",
+        "--remotes",
+        "-i",
+        "--oneline",
+        &format!("--grep={forbidden}"),
+    ]))?;
+    if !msg_hits.trim().is_empty() {
+        return Err("a host name or NodeId is in git history".into());
     }
 
     say("Domain language: one word per concept, no banned synonyms in src/");
@@ -190,5 +218,70 @@ fn lint() -> R<()> {
         Ok(())
     } else {
         Err("banned words in src/".into())
+    }
+}
+
+const LEGACY_PUBLISHED_COMMITS: [&str; 6] = [
+    "1eb98d1b098b9028ddb30ccfe84b4c5bab3d3756",
+    "230a3f7665ed9997168b2abc9862b9ec7bdfc4fb",
+    "429f9cde67a146dbed35edab6583b47c562d9360",
+    "892ff9847139a21157f3164bc3de48944f415ae8",
+    "75535585100c393ead6d9bfe14accd16f3a9b48c",
+    "3b069a2bfe35e2d94b22c7aaf12b1df211e7ed60",
+];
+
+fn is_legacy_published_commit(sha: &str) -> bool {
+    LEGACY_PUBLISHED_COMMITS.contains(&sha.trim())
+}
+
+fn line_contains_forbidden(line: &str, forbidden: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    forbidden
+        .split('|')
+        .filter(|t| !t.is_empty())
+        .any(|token| lower.contains(&token.to_ascii_lowercase()))
+}
+
+fn diff_adds_forbidden(diff: &str, forbidden: &str) -> bool {
+    diff.lines()
+        .any(|line| line.starts_with('+') && line_contains_forbidden(line, forbidden))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leak_gate_flags_added_forbidden_lines_and_allows_scrub_removals() {
+        let forbidden = "alpha-host|beta-host";
+        let leak_diff = "\
+--- a/docs/example.md
++++ b/docs/example.md
+@@ -1 +1 @@
+-node-1
++alpha-host
+";
+        assert!(diff_adds_forbidden(leak_diff, forbidden));
+
+        let scrub_diff = "\
+--- a/docs/example.md
++++ b/docs/example.md
+@@ -1,2 +1,2 @@
+-alpha-host
+-BETA-HOST
++node-1
++node-2
+";
+        assert!(!diff_adds_forbidden(scrub_diff, forbidden));
+    }
+
+    #[test]
+    fn leak_gate_legacy_published_commits_only_skips_known_shas() {
+        assert!(is_legacy_published_commit(
+            "3b069a2bfe35e2d94b22c7aaf12b1df211e7ed60"
+        ));
+        assert!(!is_legacy_published_commit(
+            "0000000000000000000000000000000000000000"
+        ));
     }
 }
