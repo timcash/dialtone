@@ -226,6 +226,9 @@ pub fn install_plugin_from_bytes(
         installed_at_unix: now_unix(),
     };
     write_manifest(plugins_dir, &manifest)?;
+    if manifest.kind == "blob-binary" {
+        stage_plugin_binary_bytes(plugins_dir, &manifest, bytes)?;
+    }
     Ok(manifest)
 }
 
@@ -250,22 +253,53 @@ pub fn install_plugin_from_file_with_repo(
         Some(r) => Some(validate_plugin_repo(r)?),
         None => None,
     };
-    let bytes = fs::read(file_path)
+    let meta = fs::metadata(file_path)
         .map_err(|e| format!("read plugin file {}: {e}", file_path.display()))?;
-    let (kind, description, protocols) = inspect_bundle_metadata(&canonical, &bytes);
-    let mut manifest = install_plugin_from_bytes(
-        blobs,
-        plugins_dir,
-        &canonical,
-        &kind,
-        &description,
+    let size = meta.len();
+    if size == 0 || size > MAX_PLUGIN_BYTES as u64 {
+        return Err(format!(
+            "plugin '{canonical}' blob size {size} bytes is out of bounds (1..={MAX_PLUGIN_BYTES})"
+        ));
+    }
+    let mut header = Vec::new();
+    {
+        let mut f = fs::File::open(file_path)
+            .map_err(|e| format!("read plugin file {}: {e}", file_path.display()))?;
+        f.by_ref()
+            .take(64 * 1024)
+            .read_to_end(&mut header)
+            .map_err(|e| format!("read plugin file {}: {e}", file_path.display()))?;
+    }
+    let (kind, description, protocols) = inspect_bundle_metadata(&canonical, &header);
+    let (digest, hash, stored_bytes) = {
+        let blobs = blobs.clone();
+        let path = file_path.to_path_buf();
+        if tokio::runtime::Handle::try_current().is_ok() {
+            std::thread::spawn(move || futures_lite::future::block_on(blobs.put_file(&path, None)))
+                .join()
+                .map_err(|_| "plugin blob import thread panicked".to_string())??
+        } else {
+            futures_lite::future::block_on(blobs.put_file(&path, None))?
+        }
+    };
+    let manifest = PluginManifest {
+        schema: PLUGIN_MANIFEST_SCHEMA.to_string(),
+        name: canonical,
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        kind,
+        description,
         protocols,
-        &bytes,
-        None,
-    )?;
-    if validated_repo.is_some() {
-        manifest.source_repo = validated_repo;
-        write_manifest(plugins_dir, &manifest)?;
+        blob_digest: digest,
+        blake3_hash: hash.to_string(),
+        bytes: stored_bytes,
+        entrypoint: None,
+        ticket_uri: None,
+        source_repo: validated_repo,
+        installed_at_unix: now_unix(),
+    };
+    write_manifest(plugins_dir, &manifest)?;
+    if manifest.kind == "blob-binary" {
+        stage_plugin_binary_file(plugins_dir, &manifest, file_path)?;
     }
     Ok(manifest)
 }
@@ -410,6 +444,73 @@ pub fn install_plugin_from_repo(
     res
 }
 
+fn staged_plugin_binary_path(plugins_dir: &Path, manifest: &PluginManifest) -> (PathBuf, PathBuf) {
+    let short_hex = manifest
+        .blob_digest
+        .strip_prefix("sha256:")
+        .unwrap_or(&manifest.blob_digest);
+    let short = &short_hex[..short_hex.len().min(12)];
+    let ext = if cfg!(windows) { ".exe" } else { "" };
+    let bin_dir = plugins_dir.join(&manifest.name).join("bin");
+    let bin_path = bin_dir.join(format!("dialtone-{}-{short}{ext}", manifest.name));
+    (bin_dir, bin_path)
+}
+
+fn finalize_staged_binary(tmp: &Path, bin_path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(tmp, fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("chmod staged plugin {}: {e}", tmp.display()))?;
+    }
+    fs::rename(tmp, bin_path).map_err(|e| {
+        let _ = fs::remove_file(tmp);
+        format!("install staged plugin {}: {e}", bin_path.display())
+    })
+}
+
+fn stage_plugin_binary_bytes(
+    plugins_dir: &Path,
+    manifest: &PluginManifest,
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
+    let (bin_dir, bin_path) = staged_plugin_binary_path(plugins_dir, manifest);
+    fs::create_dir_all(&bin_dir)
+        .map_err(|e| format!("create plugin bin dir {}: {e}", bin_dir.display()))?;
+    if !bin_path.is_file()
+        || sha256_file_with_len(&bin_path)
+            .map(|(d, _)| d != manifest.blob_digest)
+            .unwrap_or(true)
+    {
+        let tmp = bin_dir.join(format!(".stage-{}-{}.tmp", std::process::id(), now_unix()));
+        fs::write(&tmp, bytes)
+            .map_err(|e| format!("stage plugin binary {}: {e}", tmp.display()))?;
+        finalize_staged_binary(&tmp, &bin_path)?;
+    }
+    Ok(bin_path)
+}
+
+fn stage_plugin_binary_file(
+    plugins_dir: &Path,
+    manifest: &PluginManifest,
+    src_path: &Path,
+) -> Result<PathBuf, String> {
+    let (bin_dir, bin_path) = staged_plugin_binary_path(plugins_dir, manifest);
+    fs::create_dir_all(&bin_dir)
+        .map_err(|e| format!("create plugin bin dir {}: {e}", bin_dir.display()))?;
+    if !bin_path.is_file()
+        || sha256_file_with_len(&bin_path)
+            .map(|(d, _)| d != manifest.blob_digest)
+            .unwrap_or(true)
+    {
+        let tmp = bin_dir.join(format!(".stage-{}-{}.tmp", std::process::id(), now_unix()));
+        fs::copy(src_path, &tmp)
+            .map_err(|e| format!("stage plugin binary {}: {e}", tmp.display()))?;
+        finalize_staged_binary(&tmp, &bin_path)?;
+    }
+    Ok(bin_path)
+}
+
 /// Verify an installed `blob-binary` plugin against the `iroh-blobs` store and stage its
 /// executable file under `<plugins_dir>/<name>/bin/`. Returns `Ok(None)` for non-binary plugins.
 pub fn stage_plugin_binary(
@@ -422,35 +523,7 @@ pub fn stage_plugin_binary(
         return Ok(None);
     }
     let bytes = blobs.get_blocking(&manifest.blob_digest)?;
-    let short_hex = manifest
-        .blob_digest
-        .strip_prefix("sha256:")
-        .unwrap_or(&manifest.blob_digest);
-    let short = &short_hex[..short_hex.len().min(12)];
-    let ext = if cfg!(windows) { ".exe" } else { "" };
-    let bin_dir = plugins_dir.join(&manifest.name).join("bin");
-    fs::create_dir_all(&bin_dir)
-        .map_err(|e| format!("create plugin bin dir {}: {e}", bin_dir.display()))?;
-    let bin_path = bin_dir.join(format!("dialtone-{}-{short}{ext}", manifest.name));
-    if !bin_path.is_file()
-        || fs::read(&bin_path)
-            .map(|b| digest_of(&b) != manifest.blob_digest)
-            .unwrap_or(true)
-    {
-        let tmp = bin_dir.join(format!(".stage-{}-{}.tmp", std::process::id(), now_unix()));
-        fs::write(&tmp, &bytes)
-            .map_err(|e| format!("stage plugin binary {}: {e}", tmp.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))
-                .map_err(|e| format!("chmod staged plugin {}: {e}", tmp.display()))?;
-        }
-        fs::rename(&tmp, &bin_path).map_err(|e| {
-            let _ = fs::remove_file(&tmp);
-            format!("install staged plugin {}: {e}", bin_path.display())
-        })?;
-    }
+    let bin_path = stage_plugin_binary_bytes(plugins_dir, &manifest, &bytes)?;
     Ok(Some((manifest.blob_digest, bin_path)))
 }
 
@@ -481,6 +554,9 @@ pub fn install_plugin_from_ticket(
         installed_at_unix: now_unix(),
     };
     write_manifest(plugins_dir, &manifest)?;
+    if manifest.kind == "blob-binary" {
+        stage_plugin_binary_bytes(plugins_dir, &manifest, &bytes)?;
+    }
     Ok(manifest)
 }
 
@@ -564,7 +640,18 @@ pub fn verify_installed_plugin(
 ) -> Result<PluginManifest, String> {
     let manifest = load_plugin_manifest(plugins_dir, name)?;
     let expected = normalize_digest(&manifest.blob_digest)?;
-    let bytes = blobs.get_blocking(&expected).map_err(|e| {
+    let bytes = {
+        let blobs = blobs.clone();
+        let expected_owned = expected.clone();
+        if tokio::runtime::Handle::try_current().is_ok() {
+            std::thread::spawn(move || blobs.get_blocking(&expected_owned))
+                .join()
+                .map_err(|_| "plugin blob verify thread panicked".to_string())?
+        } else {
+            blobs.get_blocking(&expected_owned)
+        }
+    }
+    .map_err(|e| {
         format!(
             "plugin '{}' blob {} missing from store: {e}",
             manifest.name, expected

@@ -17,7 +17,7 @@ import (
 	rt "github.com/timcash/dialtone/cli/internal/runtime"
 )
 
-const usageText = `dialtone CLI (template3 Go wrapper for the Rust dialtone runtime)
+const usageText = `dialtone CLI (Go wrapper for the Rust dialtone runtime)
 
 Usage:
   dialtone [--repo <dir>] <command> [flags]

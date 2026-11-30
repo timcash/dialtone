@@ -277,18 +277,29 @@ func CopyFileWithSHA256(src, dst string) (string, int64, error) {
 	if info, err := in.Stat(); err == nil {
 		mode = info.Mode()
 	}
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	tmp, err := os.CreateTemp(filepath.Dir(dst), ".copy-*.tmp")
 	if err != nil {
-		return "", 0, fmt.Errorf("create %s: %w", dst, err)
+		return "", 0, fmt.Errorf("create temp for %s: %w", dst, err)
 	}
+	tmpPath := tmp.Name()
 	h := sha256.New()
-	n, copyErr := io.Copy(io.MultiWriter(out, h), in)
-	closeErr := out.Close()
+	n, copyErr := io.Copy(io.MultiWriter(tmp, h), in)
+	closeErr := tmp.Close()
 	if copyErr != nil {
+		_ = os.Remove(tmpPath)
 		return "", 0, fmt.Errorf("copy %s -> %s: %w", src, dst, copyErr)
 	}
 	if closeErr != nil {
-		return "", 0, fmt.Errorf("close %s: %w", dst, closeErr)
+		_ = os.Remove(tmpPath)
+		return "", 0, fmt.Errorf("close %s: %w", tmpPath, closeErr)
+	}
+	if err := os.Chmod(tmpPath, mode); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", 0, fmt.Errorf("chmod %s: %w", tmpPath, err)
+	}
+	if err := os.Rename(tmpPath, dst); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", 0, fmt.Errorf("rename %s -> %s: %w", tmpPath, dst, err)
 	}
 	digest := hex.EncodeToString(h.Sum(nil))
 	if err := WriteSHA256File(dst, digest); err != nil {
