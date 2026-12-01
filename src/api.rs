@@ -1734,11 +1734,20 @@ fn route_request(
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
             let timeout_secs = parsed.get("timeout_secs").and_then(Value::as_u64);
+            let admin = parsed
+                .get("admin")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let admin_lease: Option<crate::admin_lease::AdminLease> = parsed
+                .get("admin_lease")
+                .and_then(|v| serde_json::from_value(v.clone()).ok());
             let req = crate::exec::ExecRequest {
                 shell,
                 command,
                 cwd,
                 timeout_secs,
+                admin,
+                admin_lease,
             };
 
             let target = str_field("node").trim().to_string();

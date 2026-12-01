@@ -62,6 +62,10 @@ pub struct ExecRequest {
     pub cwd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub admin: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_lease: Option<crate::admin_lease::AdminLease>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -220,6 +224,17 @@ pub fn run_local_sync(node_name: &str, req: &ExecRequest) -> Result<ExecResponse
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if req.admin {
+        if let Some(ref lease) = req.admin_lease {
+            cmd.env("DIALTONE_ADMIN_GRANTED", "1")
+                .env("DIALTONE_ADMIN_MODE", &lease.mode)
+                .env("DIALTONE_ADMIN_EXPIRES", lease.expires_at_unix.to_string());
+        }
+    } else {
+        cmd.env_remove("DIALTONE_ADMIN_GRANTED")
+            .env_remove("DIALTONE_ADMIN_MODE")
+            .env_remove("DIALTONE_ADMIN_EXPIRES");
+    }
     crate::harden_child_stdio(&mut cmd);
     if let Some(cwd) = &req.cwd {
         cmd.current_dir(cwd);
@@ -289,14 +304,28 @@ pub async fn run_local(node_name: &str, req: &ExecRequest) -> Result<ExecRespons
 #[derive(Clone, Debug)]
 pub struct ExecHandler {
     node: String,
+    verifier: crate::admin_lease::AdminLeaseVerifier,
 }
 
 impl ExecHandler {
     pub fn new(node: impl Into<String>) -> Self {
-        Self { node: node.into() }
+        Self {
+            node: node.into(),
+            verifier: crate::admin_lease::AdminLeaseVerifier::from_state_dir(None),
+        }
     }
 
-    async fn handle(&self, raw: &[u8]) -> Vec<u8> {
+    pub fn with_verifier(
+        node: impl Into<String>,
+        verifier: crate::admin_lease::AdminLeaseVerifier,
+    ) -> Self {
+        Self {
+            node: node.into(),
+            verifier,
+        }
+    }
+
+    async fn handle(&self, raw: &[u8], remote_id: &str) -> Vec<u8> {
         let req: ExecRequest = match serde_json::from_slice(raw) {
             Ok(req) => req,
             Err(e) => {
@@ -306,6 +335,27 @@ impl ExecHandler {
                 .unwrap_or_default();
             }
         };
+        if req.admin {
+            let Some(ref lease) = req.admin_lease else {
+                return serde_json::to_vec(&serde_json::json!({
+                    "error": "admin exec requires an Ed25519-signed email approval lease (--admin)"
+                }))
+                .unwrap_or_default();
+            };
+            if let Err(err) = self.verifier.verify_and_consume(
+                lease,
+                remote_id,
+                &self.node,
+                "exec",
+                &req.command,
+                crate::now_unix(),
+            ) {
+                return serde_json::to_vec(&serde_json::json!({
+                    "error": format!("admin approval rejected: {err}")
+                }))
+                .unwrap_or_default();
+            }
+        }
         match run_local(&self.node, &req).await {
             Ok(resp) => serde_json::to_vec(&resp).unwrap_or_default(),
             Err(err) => {
@@ -317,12 +367,13 @@ impl ExecHandler {
 
 impl ProtocolHandler for ExecHandler {
     async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        let remote_id = connection.remote_id().to_string();
         while let Ok((mut send, mut recv)) = connection.accept_bi().await {
             let raw = recv
                 .read_to_end(MAX_REQUEST_BYTES)
                 .await
                 .map_err(AcceptError::from_err)?;
-            let body = self.handle(&raw).await;
+            let body = self.handle(&raw, &remote_id).await;
             send.write_all(&body).await.map_err(AcceptError::from_err)?;
             send.finish().map_err(AcceptError::from_err)?;
         }
@@ -395,6 +446,8 @@ mod tests {
             command: "echo hello-dialtone".to_string(),
             cwd: None,
             timeout_secs: Some(10),
+            admin: false,
+            admin_lease: None,
         };
         let resp = run_local("self-node", &req).await.unwrap();
         assert_eq!(resp.node, "self-node");
@@ -407,6 +460,8 @@ mod tests {
             command: "exit 7".to_string(),
             cwd: None,
             timeout_secs: Some(10),
+            admin: false,
+            admin_lease: None,
         };
         let fail = run_local("self-node", &fail_req).await.unwrap();
         assert_eq!(fail.exit_code, 7);
@@ -440,12 +495,100 @@ mod tests {
             command: "echo quic-exec-ok".to_string(),
             cwd: None,
             timeout_secs: Some(15),
+            admin: false,
+            admin_lease: None,
         };
         let resp = remote(&client_ep, server_ep.id(), &req).await.unwrap();
         assert_eq!(resp.node, "remote-peer");
         assert_eq!(resp.exit_code, 0);
         assert!(!resp.timed_out);
         assert!(resp.stdout.contains("quic-exec-ok"));
+
+        client_ep.close().await;
+        let _ = router.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn quic_admin_exec_enforces_ed25519_lease_and_blocks_replay() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine as _;
+
+        let approver_sk = SecretKey::generate();
+        let verifier = crate::admin_lease::AdminLeaseVerifier::new(approver_sk.public());
+        let cfg = IrohTransportConfig::default();
+
+        let server_ep = build_endpoint_builder(&cfg)
+            .unwrap()
+            .secret_key(SecretKey::generate())
+            .bind()
+            .await
+            .unwrap();
+        let router = Router::builder(server_ep.clone())
+            .accept(ALPN, ExecHandler::with_verifier("remote-peer", verifier))
+            .spawn();
+        let lookup = MemoryLookup::new();
+        lookup.add_endpoint_info(server_ep.addr());
+        let client_ep = build_endpoint_builder(&cfg)
+            .unwrap()
+            .secret_key(SecretKey::generate())
+            .address_lookup(lookup)
+            .bind()
+            .await
+            .unwrap();
+
+        let cmd = if cfg!(windows) {
+            "Write-Output $env:DIALTONE_ADMIN_GRANTED"
+        } else {
+            "echo $DIALTONE_ADMIN_GRANTED"
+        };
+
+        // 1) Admin request WITHOUT a lease must fail closed.
+        let no_lease = ExecRequest {
+            shell: Shell::Auto,
+            command: cmd.to_string(),
+            cwd: None,
+            timeout_secs: Some(10),
+            admin: true,
+            admin_lease: None,
+        };
+        assert!(remote(&client_ep, server_ep.id(), &no_lease).await.is_err());
+
+        // 2) Signed one-shot lease bound to client_ep.id() and exact command succeeds ONCE.
+        let now = crate::now_unix();
+        let mut lease = crate::admin_lease::AdminLease {
+            schema: crate::admin_lease::ADMIN_LEASE_SCHEMA.to_string(),
+            nonce: "test-once-nonce-1".to_string(),
+            caller_id: client_ep.id().to_string(),
+            target: "remote-peer".to_string(),
+            action: "exec".to_string(),
+            mode: "once".to_string(),
+            cmd_sha256: crate::admin_lease::command_sha256_hex(cmd),
+            issued_at_unix: now,
+            expires_at_unix: now + 180,
+            signature: String::new(),
+            approver_pubkey: None,
+        };
+        let sig = approver_sk.sign(lease.canonical_string().as_bytes());
+        lease.signature = URL_SAFE_NO_PAD.encode(sig.to_bytes());
+
+        let with_lease = ExecRequest {
+            shell: Shell::Auto,
+            command: cmd.to_string(),
+            cwd: None,
+            timeout_secs: Some(15),
+            admin: true,
+            admin_lease: Some(lease),
+        };
+        let resp = remote(&client_ep, server_ep.id(), &with_lease).await.unwrap();
+        assert_eq!(resp.exit_code, 0);
+        assert!(
+            resp.stdout.trim().contains('1'),
+            "expected DIALTONE_ADMIN_GRANTED=1, got {:?}",
+            resp.stdout
+        );
+
+        // 3) Replaying the same one-shot lease MUST fail.
+        assert!(remote(&client_ep, server_ep.id(), &with_lease).await.is_err());
 
         client_ep.close().await;
         let _ = router.shutdown().await;

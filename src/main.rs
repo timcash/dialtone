@@ -133,6 +133,8 @@ struct CliOptions {
     exec_cwd: Option<String>,
     exec_timeout_secs: u64,
     exec_command: Vec<String>,
+    exec_admin: bool,
+    exec_reason: Option<String>,
     plugin_subcmd: String,
     plugin_name: Option<String>,
     plugin_args: Vec<String>,
@@ -216,6 +218,8 @@ fn parse_cli(args: Vec<String>) -> Result<CliOptions, String> {
         exec_cwd: None,
         exec_timeout_secs: dialtone::exec::DEFAULT_TIMEOUT_SECS,
         exec_command: Vec::new(),
+        exec_admin: false,
+        exec_reason: None,
         plugin_subcmd: "list".to_string(),
         plugin_name: None,
         plugin_args: Vec::new(),
@@ -468,6 +472,14 @@ fn parse_cli(args: Vec<String>) -> Result<CliOptions, String> {
                 idx += 1;
                 let raw = args.get(idx).ok_or("missing --timeout value")?;
                 opts.exec_timeout_secs = parse_duration_secs(raw)?;
+            }
+            "--admin" => {
+                opts.exec_admin = true;
+            }
+            "--reason" => {
+                idx += 1;
+                let raw = args.get(idx).ok_or("missing --reason value")?;
+                opts.exec_reason = Some(raw.clone());
             }
             "--" if opts.action == "exec" => {
                 opts.exec_command.extend(args[idx + 1..].iter().cloned());
@@ -1768,6 +1780,57 @@ async fn shutdown_signal() -> &'static str {
     }
 }
 
+fn request_admin_lease_via_auth(
+    target: &str,
+    action: &str,
+    command: &str,
+    caller_id: &str,
+    reason: Option<&str>,
+) -> Result<dialtone::admin_lease::AdminLease, String> {
+    let auth_bin = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|h| {
+            let p = PathBuf::from(h).join(".local").join("bin").join(if cfg!(windows) {
+                "auth.exe"
+            } else {
+                "auth"
+            });
+            if p.is_file() {
+                p.to_string_lossy().to_string()
+            } else {
+                "auth".to_string()
+            }
+        })
+        .unwrap_or_else(|| "auth".to_string());
+
+    let mut cmd = std::process::Command::new(&auth_bin);
+    cmd.args(["admin", "request", "--target", target, "--action", action, "--json"]);
+    if !command.is_empty() {
+        cmd.args(["--command", command]);
+    }
+    if !caller_id.is_empty() {
+        cmd.args(["--caller-id", caller_id]);
+    }
+    if let Some(r) = reason {
+        if !r.trim().is_empty() {
+            cmd.args(["--reason", r]);
+        }
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed to run `{auth_bin} admin request`: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("admin approval failed (exit {:?})", out.status.code())
+        } else {
+            stderr
+        });
+    }
+    serde_json::from_slice(&out.stdout)
+        .map_err(|e| format!("parse admin lease from `{auth_bin}`: {e}"))
+}
+
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -2107,12 +2170,34 @@ async fn main() {
             } else {
                 String::new()
             };
+            let admin_lease = if opts.exec_admin {
+                let effective_target = if target_node.is_empty() {
+                    cfg.node_name.clone().unwrap_or_else(|| opts.node.clone())
+                } else {
+                    target_node.clone()
+                };
+                let caller_id = local_daemon_http_json(&listen, "GET", "/api/status", None, &api_token, 5)
+                    .ok()
+                    .and_then(|v| v.get("diagnostics").and_then(|d| d.get("node_id")).and_then(|s| s.as_str()).map(str::to_string))
+                    .unwrap_or_default();
+                Some(request_admin_lease_via_auth(
+                    &effective_target,
+                    "exec",
+                    &command,
+                    &caller_id,
+                    opts.exec_reason.as_deref(),
+                )?)
+            } else {
+                None
+            };
             let body = json!({
                 "node": target_node,
                 "shell": opts.exec_shell.as_str(),
                 "command": command,
                 "cwd": opts.exec_cwd,
                 "timeout_secs": opts.exec_timeout_secs,
+                "admin": opts.exec_admin,
+                "admin_lease": admin_lease,
             });
             let http_timeout = opts.exec_timeout_secs.saturating_add(15);
             let resp = local_daemon_http_json(
@@ -2430,10 +2515,32 @@ async fn main() {
                         .shell_name
                         .clone()
                         .ok_or("usage: dialtone shell new <name> [--node <peer>] [--shell auto|bash|powershell] [--cwd <dir>]")?;
+                    let admin_lease = if opts.exec_admin {
+                        let effective_target = if target_node.is_empty() {
+                            cfg.node_name.clone().unwrap_or_else(|| opts.node.clone())
+                        } else {
+                            target_node.clone()
+                        };
+                        let caller_id = local_daemon_http_json(&listen, "GET", "/api/status", None, &api_token, 5)
+                            .ok()
+                            .and_then(|v| v.get("diagnostics").and_then(|d| d.get("node_id")).and_then(|s| s.as_str()).map(str::to_string))
+                            .unwrap_or_default();
+                        Some(request_admin_lease_via_auth(
+                            &effective_target,
+                            "shell",
+                            "",
+                            &caller_id,
+                            opts.exec_reason.as_deref(),
+                        )?)
+                    } else {
+                        None
+                    };
                     let req = dialtone::shell::ShellRequest::New {
                         name,
                         shell: opts.exec_shell,
                         cwd: opts.exec_cwd.clone(),
+                        admin: opts.exec_admin,
+                        admin_lease,
                     };
                     let resp = call_shell(&req, 20)?;
                     if opts.json {
@@ -2465,10 +2572,32 @@ async fn main() {
                                 .to_string(),
                         );
                     }
+                    let admin_lease = if opts.exec_admin {
+                        let effective_target = if target_node.is_empty() {
+                            cfg.node_name.clone().unwrap_or_else(|| opts.node.clone())
+                        } else {
+                            target_node.clone()
+                        };
+                        let caller_id = local_daemon_http_json(&listen, "GET", "/api/status", None, &api_token, 5)
+                            .ok()
+                            .and_then(|v| v.get("diagnostics").and_then(|d| d.get("node_id")).and_then(|s| s.as_str()).map(str::to_string))
+                            .unwrap_or_default();
+                        Some(request_admin_lease_via_auth(
+                            &effective_target,
+                            "shell",
+                            &command,
+                            &caller_id,
+                            opts.exec_reason.as_deref(),
+                        )?)
+                    } else {
+                        None
+                    };
                     let req = dialtone::shell::ShellRequest::Send {
                         name,
                         command,
                         timeout_secs: Some(opts.exec_timeout_secs),
+                        admin: opts.exec_admin,
+                        admin_lease,
                     };
                     let resp = call_shell(&req, opts.exec_timeout_secs.saturating_add(15))?;
                     if opts.json {
@@ -2634,6 +2763,8 @@ async fn main() {
                                         name: name.clone(),
                                         command: trimmed.to_string(),
                                         timeout_secs: Some(opts.exec_timeout_secs),
+                                        admin: false,
+                                        admin_lease: None,
                                     },
                                     opts.exec_timeout_secs.saturating_add(15),
                                 )?;

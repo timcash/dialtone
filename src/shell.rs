@@ -45,12 +45,20 @@ pub enum ShellRequest {
         shell: Shell,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cwd: Option<String>,
+        #[serde(default)]
+        admin: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        admin_lease: Option<crate::admin_lease::AdminLease>,
     },
     Send {
         name: String,
         command: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_secs: Option<u64>,
+        #[serde(default)]
+        admin: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        admin_lease: Option<crate::admin_lease::AdminLease>,
     },
     Capture {
         name: String,
@@ -945,16 +953,17 @@ impl ShellManager {
 
     pub fn handle_request(&self, req: ShellRequest) -> ShellResponse {
         match req {
-            ShellRequest::New { name, shell, cwd } => {
-                match self.create_session(&name, shell, cwd.as_deref()) {
-                    Ok(session) => ShellResponse::Created { session },
-                    Err(error) => ShellResponse::Error { error },
-                }
-            }
+            ShellRequest::New {
+                name, shell, cwd, ..
+            } => match self.create_session(&name, shell, cwd.as_deref()) {
+                Ok(session) => ShellResponse::Created { session },
+                Err(error) => ShellResponse::Error { error },
+            },
             ShellRequest::Send {
                 name,
                 command,
                 timeout_secs,
+                ..
             } => match self.send_command(&name, &command, timeout_secs) {
                 Ok(result) => ShellResponse::Sent { result },
                 Err(error) => ShellResponse::Error { error },
@@ -1067,6 +1076,7 @@ pub struct ShellHandler {
     blobs: Blobs,
     plugins_dir: PathBuf,
     policy: Option<crate::channel_manifest::ChannelPolicyGuard>,
+    verifier: crate::admin_lease::AdminLeaseVerifier,
 }
 
 impl ShellHandler {
@@ -1076,7 +1086,13 @@ impl ShellHandler {
             blobs,
             plugins_dir,
             policy: None,
+            verifier: crate::admin_lease::AdminLeaseVerifier::from_state_dir(None),
         }
+    }
+
+    pub fn with_verifier(mut self, verifier: crate::admin_lease::AdminLeaseVerifier) -> Self {
+        self.verifier = verifier;
+        self
     }
 
     pub fn with_policy(mut self, policy: crate::channel_manifest::ChannelPolicyGuard) -> Self {
@@ -1084,7 +1100,40 @@ impl ShellHandler {
         self
     }
 
+    fn verify_admin_if_requested(&self, req: &ShellRequest, remote_id: &str) -> Option<String> {
+        let (admin, lease_opt, cmd) = match req {
+            ShellRequest::New {
+                admin, admin_lease, ..
+            } => (*admin, admin_lease.as_ref(), ""),
+            ShellRequest::Send {
+                admin,
+                admin_lease,
+                command,
+                ..
+            } => (*admin, admin_lease.as_ref(), command.as_str()),
+            _ => return None,
+        };
+        if !admin {
+            return None;
+        }
+        let Some(lease) = lease_opt else {
+            return Some("admin shell requires an Ed25519-signed email approval lease (--admin)".to_string());
+        };
+        if let Err(err) = self.verifier.verify_and_consume(
+            lease,
+            remote_id,
+            &self.manager.node_name,
+            "shell",
+            cmd,
+            crate::now_unix(),
+        ) {
+            return Some(format!("admin shell approval rejected: {err}"));
+        }
+        None
+    }
+
     async fn serve(&self, conn: Connection) -> Result<(), String> {
+        let remote_id = conn.remote_id().to_string();
         while let Ok((mut send, mut recv)) = conn.accept_bi().await {
             let raw = recv
                 .read_to_end(MAX_REQUEST_BYTES)
@@ -1102,6 +1151,14 @@ impl ShellHandler {
                     continue;
                 }
             };
+
+            if let Some(err) = self.verify_admin_if_requested(&req, &remote_id) {
+                let payload =
+                    serde_json::to_vec(&ShellResponse::Error { error: err }).unwrap_or_default();
+                let _ = send.write_all(&payload).await;
+                let _ = send.finish();
+                continue;
+            }
 
             if let Some(ref guard) = self.policy {
                 if let Err(error) = guard.check_and_log(SHELL_PLUGIN_NAME, None, None) {
@@ -1477,6 +1534,8 @@ mod tests {
                     name: "main".to_string(),
                     shell: Shell::Auto,
                     cwd: None,
+                    admin: false,
+                    admin_lease: None,
                 },
             )
             .await
@@ -1532,6 +1591,8 @@ mod tests {
                     name: "ops".to_string(),
                     shell: Shell::Auto,
                     cwd: None,
+                    admin: false,
+                    admin_lease: None,
                 },
             )
             .await
@@ -1557,6 +1618,8 @@ mod tests {
                     name: "ops".to_string(),
                     command: set_cmd.to_string(),
                     timeout_secs: Some(15),
+                    admin: false,
+                    admin_lease: None,
                 },
             )
             .await
@@ -1570,6 +1633,8 @@ mod tests {
                     name: "ops".to_string(),
                     command: get_cmd.to_string(),
                     timeout_secs: Some(15),
+                    admin: false,
+                    admin_lease: None,
                 },
             )
             .await

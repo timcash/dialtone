@@ -215,6 +215,8 @@ fn exec_child_does_not_inherit_extra_open_log_fd() {
         command: format!("if echo leak >&{fd} 2>/dev/null; then echo LEAKED; else echo CLOSED; fi"),
         cwd: None,
         timeout_secs: Some(10),
+        admin: false,
+        admin_lease: None,
     };
     let resp = dialtone::exec::run_local_sync("test-node", &req).expect("run_local_sync");
     assert_eq!(resp.exit_code, 0, "stderr={}", resp.stderr);

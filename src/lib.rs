@@ -1,3 +1,4 @@
+pub mod admin_lease;
 pub mod api;
 pub mod blob;
 pub mod channel_log;
