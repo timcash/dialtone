@@ -34,6 +34,7 @@ Commands:
   api        Query a local loopback dialtone node HTTP API
   doctor     Diagnose local or remote node health and stuck updates
   repair     Repair a stuck node self-update (log holders, supervisor restart, app relaunch)
+  logs       Read redacted recent logs of desktop apps and CLI agents locally or via --node
   runtime    Invoke the built Rust dialtone binary directly
   version    Print CLI, runtime, and protocol versions from dialtone.json
   help       Show this help text
@@ -79,6 +80,19 @@ dispatch:
 	switch cmd {
 	case "help", "-h", "--help":
 		_, _ = io.WriteString(stdout, usageText)
+		return 0
+	case "logs":
+		if runErr := runLogs(rest, stdout, stderr); runErr != nil {
+			var codeErr *exitCodeError
+			if errors.As(runErr, &codeErr) {
+				if codeErr.err != nil {
+					_, _ = fmt.Fprintf(stderr, "error: %v\n", codeErr.err)
+				}
+				return codeErr.code
+			}
+			_, _ = fmt.Fprintf(stderr, "error: %v\n", runErr)
+			return 1
+		}
 		return 0
 	}
 

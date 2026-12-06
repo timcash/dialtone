@@ -26,7 +26,7 @@ See [`docs/install.md`](docs/install.md) for supported platforms, version pinnin
 
 Every capability below corresponds directly to code in `src/` and `cli/`:
 
-- **Go developer CLI (`cli/` + `dialtone.json`):** Wraps the Rust runtime, `xtask`, and Python installer fixture tests via `build`, `test`, `dev`, `serve`, `deploy` (dry-run only), `auth`, `code`, `git`, `api`, `doctor`, `repair`, `runtime`, `version`, and `help`, staging SHA-256 verified builds in `dist/` and structured run logs in `logs/`.
+- **Go developer CLI (`cli/` + `dialtone.json`):** Wraps the Rust runtime, `xtask`, and Python installer fixture tests via `build`, `test`, `dev`, `serve`, `deploy` (dry-run only), `auth`, `code`, `git`, `api`, `doctor`, `repair`, `logs`, `runtime`, `version`, and `help`, staging SHA-256 verified builds in `dist/` and structured run logs in `logs/`.
 - **Encrypted Iroh 1.5 QUIC mesh (`src/node.rs`, `src/mesh.rs`, `src/actors.rs`, `src/wire.rs`, `src/fetch.rs`):** Persistent Ed25519 node identity (`~/.dialtone/iroh-secret-key`), Argon2id + XChaCha20-Poly1305 encrypted gossip envelopes, compact postcard beats, on-demand peer detail fetch (`dialtone/fetch/1`), allowlist management (`dialtone allowlist`), expiring join invites (`dialtone/join/1`, `dialtone invite` / `dialtone join`), LAN-first mDNS (`--lan`), private mesh (`--private-mesh`), relay-only (`--relay-only`), custom relays (`--relay-url`), and optional tailnet addresses (`--allow-tailnet`).
 - **Channels & signed channel manifests (`src/channel_manifest.rs`, `docs/api-channels.md`):** Per-channel directories under `~/.dialtone/channels/<channel_id>/` governed by creator-signed Ed25519 policy manifests (`dialtone.channel.manifest.v1`, monotonic `seq`, `allowed_plugins`). Manifests propagate over gossip and are enforced fail-closed across `dialtone install`, call-time plugin dispatch, `ShellHandler`, and daemon-managed plugins, exposed via `dialtone channel create`, `dialtone channel manifest`, `GET /api/channels`, and `GET`/`POST /api/channel/manifest`.
 - **Encrypted channel log (`src/channel_log.rs`):** Built-in channel-scoped append-only CRDT log (`dialtone log`, `GET`/`POST /api/channel/log`). Entries are signed with the author's Ed25519 key, encrypted with an HKDF-SHA256 channel log key (`dialtone/channel-log/v1`) using XChaCha20-Poly1305, redacted for secrets and tokens before storage, and synced over a dedicated channel log gossip topic.
@@ -68,6 +68,7 @@ Commands:
   api        Query a local loopback dialtone node HTTP API
   doctor     Diagnose local or remote node health and stuck updates
   repair     Repair a stuck node self-update (log holders, supervisor restart, app relaunch)
+  logs       Read redacted recent logs of desktop apps and CLI agents locally or via --node
   runtime    Invoke the built Rust dialtone binary directly
   version    Print CLI, runtime, and protocol versions from dialtone.json
   help       Show this help text
@@ -86,6 +87,7 @@ Commands:
 | `dialtone api [--addr http://127.0.0.1:8788] [--path /api/boot-status] [--timeout 5s]` | Queries a local loopback Dialtone node HTTP API. |
 | `dialtone doctor [--node <name>] [--json]` | Checks node process, update state, and peer visibility locally or over `dialtone exec`, suggesting `dialtone repair update` when an update is stuck. |
 | `dialtone repair update [--node <name>] [--dry-run] [--json]` | Detects a stuck self-update, finds processes holding the supervisor log, stops only those log holders (protecting `dialtone-task`, `dialtone-agent`, browsers, apps not holding the log, and the supervisor), verifies the restarted node and peers, and relaunches long-running apps detached without inherited handles. |
+| `dialtone logs <app> [-n 50] [--follow] [--file <name>] [--node <name>]` | Reads recent redacted logs for desktop apps (`claude`, `antigravity`, `chatgpt`/`codex`, `grok-bot`) and CLI agents (`claude-code`, `codex-cli`, `agy`, `gemini-cli`, `dialtone-agent`, `dialtone-task`, `dialtone-node`), or lists resolved paths with `--list`. Built as the standalone `dialtone-logs` plugin (`cli/cmd/dialtone-logs`). |
 | `dialtone runtime -- <args...>` | Invokes the built Rust `dialtone` runtime binary directly (from `dist/` or `target/`). |
 | `dialtone version [--json]` | Prints CLI, runtime, and protocol versions from `dialtone.json`. |
 | `dialtone help` | Prints Go CLI usage text. |
