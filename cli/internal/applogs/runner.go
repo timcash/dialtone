@@ -18,6 +18,7 @@ const DefaultLines = 50
 
 // Options holds parsed arguments for dialtone logs.
 type Options struct {
+	Command     string // "", "capture", "query", "fetch", "index"
 	App         string
 	Lines       int
 	Follow      bool
@@ -26,21 +27,47 @@ type Options struct {
 	List        bool
 	Help        bool
 	Timeout     time.Duration
+	Capture     CaptureOptions
+	Query       QueryOptions
+	Fetch       FetchOptions
+	Index       IndexOptions
+	IndexDir    string
+	HostName    string
 	DialtoneBin string
+	BlobClient  BlobClient
+	NowFunc     func() time.Time
 	ExecRunner  func(ctx context.Context, dialtoneBin string, args []string, stdout, stderr io.Writer) error
 }
 
 const logsUsageText = `Usage:
   dialtone logs <app> [-n 50] [--follow] [--timeout <secs>] [--file <name>] [--node <name>]
   dialtone logs --list [--node <name>]
+  dialtone logs capture [--apps all|a,b] [-n 200] [--dry-run] [--every 15m] [--json]
+  dialtone logs query [--host h] [--provider p] [--model m] [--app a] [--since 2h|RFC3339] [--sort time|host|app|provider|model] [--desc] [--limit N] [--json]
+  dialtone logs fetch <sha256-or-ticket>
+  dialtone logs index publish [--json]
+  dialtone logs index import <ticket> [--json]
+  dialtone logs index sync --node <peer> [--json]
 
 Options:
-  -n, --lines <N>     Number of recent lines to print (default: 50)
+  -n, --lines <N>     Number of recent lines to print (default: 50; capture default: 200)
   -f, --follow        Stream newly appended lines until interrupted or --timeout
   --timeout <secs>    Stop --follow after N seconds (or Go duration like 5s)
   --file <name>       Read a specific log file by base name (or task id for dialtone-agent)
   --node <name>       Run dialtone logs on a remote mesh node via dialtone exec
   --list              List all supported apps, candidate paths, and newest log file
+  --apps <list>       (capture) Comma-separated apps or "all" (default: all)
+  --dry-run           (capture) Snapshot and redact without writing files or sharing blobs
+  --every <duration>  (capture) Run capture repeatedly on an interval (e.g. 15m)
+  --host <name>       (query/capture/index) Filter by or override host/node name
+  --provider <name>   (query) Filter by provider (anthropic, openai, x, google, dialtone)
+  --model <name>      (query) Filter by model substring
+  --app <name>        (query) Filter by app name or alias
+  --since <when>      (query) Filter chunks newer than duration (e.g. 2h) or RFC3339
+  --sort <field>      (query) Sort by time, host, app, provider, or model (default: time)
+  --desc              (query) Reverse sort order (descending)
+  --limit <N>         (query) Maximum number of rows to print
+  --json              (capture/query/index) Emit machine-readable JSON output
   -h, --help          Show this help text
 `
 
@@ -48,6 +75,19 @@ Options:
 func ParseArgs(args []string) (Options, error) {
 	opts := Options{
 		Lines: DefaultLines,
+	}
+
+	if len(args) > 0 {
+		switch strings.ToLower(strings.TrimSpace(args[0])) {
+		case "capture":
+			return parseCaptureArgs(args[1:])
+		case "query":
+			return parseQueryArgs(args[1:])
+		case "fetch":
+			return parseFetchArgs(args[1:])
+		case "index":
+			return parseIndexArgs(args[1:])
+		}
 	}
 
 	for i := 0; i < len(args); i++ {
@@ -126,6 +166,275 @@ func ParseArgs(args []string) (Options, error) {
 	return opts, nil
 }
 
+func parseCaptureArgs(args []string) (Options, error) {
+	opts := Options{
+		Command: "capture",
+		Capture: CaptureOptions{
+			Apps:  "all",
+			Lines: DefaultCaptureLines,
+		},
+	}
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "-h" || arg == "--help" || arg == "help":
+			opts.Help = true
+		case arg == "--dry-run":
+			opts.Capture.DryRun = true
+		case arg == "--json":
+			opts.Capture.JSON = true
+		case arg == "--apps":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("flag --apps requires a value")
+			}
+			i++
+			opts.Capture.Apps = strings.TrimSpace(args[i])
+		case strings.HasPrefix(arg, "--apps="):
+			opts.Capture.Apps = strings.TrimSpace(strings.TrimPrefix(arg, "--apps="))
+		case arg == "-n" || arg == "--lines":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("flag %s requires a value", arg)
+			}
+			i++
+			n, err := parsePositiveInt(args[i], arg)
+			if err != nil {
+				return opts, err
+			}
+			opts.Capture.Lines = n
+		case strings.HasPrefix(arg, "-n="):
+			n, err := parsePositiveInt(strings.TrimPrefix(arg, "-n="), "-n")
+			if err != nil {
+				return opts, err
+			}
+			opts.Capture.Lines = n
+		case strings.HasPrefix(arg, "--lines="):
+			n, err := parsePositiveInt(strings.TrimPrefix(arg, "--lines="), "--lines")
+			if err != nil {
+				return opts, err
+			}
+			opts.Capture.Lines = n
+		case arg == "--every":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("flag --every requires a duration (e.g. 15m)")
+			}
+			i++
+			d, err := parsePositiveDuration(args[i], "--every")
+			if err != nil {
+				return opts, err
+			}
+			opts.Capture.Every = d
+		case strings.HasPrefix(arg, "--every="):
+			d, err := parsePositiveDuration(strings.TrimPrefix(arg, "--every="), "--every")
+			if err != nil {
+				return opts, err
+			}
+			opts.Capture.Every = d
+		case arg == "--host":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("flag --host requires a value")
+			}
+			i++
+			opts.HostName = strings.TrimSpace(args[i])
+		case strings.HasPrefix(arg, "--host="):
+			opts.HostName = strings.TrimSpace(strings.TrimPrefix(arg, "--host="))
+		case arg == "--index-dir":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("flag --index-dir requires a value")
+			}
+			i++
+			opts.IndexDir = strings.TrimSpace(args[i])
+		case strings.HasPrefix(arg, "--index-dir="):
+			opts.IndexDir = strings.TrimSpace(strings.TrimPrefix(arg, "--index-dir="))
+		default:
+			return opts, fmt.Errorf("unknown capture argument %q", arg)
+		}
+	}
+	return opts, nil
+}
+
+func parseQueryArgs(args []string) (Options, error) {
+	opts := Options{
+		Command: "query",
+		Query: QueryOptions{
+			Sort: "time",
+		},
+	}
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "-h" || arg == "--help" || arg == "help":
+			opts.Help = true
+		case arg == "--desc":
+			opts.Query.Desc = true
+		case arg == "--json":
+			opts.Query.JSON = true
+		case arg == "--host":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("flag --host requires a value")
+			}
+			i++
+			opts.Query.Host = strings.TrimSpace(args[i])
+		case strings.HasPrefix(arg, "--host="):
+			opts.Query.Host = strings.TrimSpace(strings.TrimPrefix(arg, "--host="))
+		case arg == "--provider":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("flag --provider requires a value")
+			}
+			i++
+			opts.Query.Provider = strings.TrimSpace(args[i])
+		case strings.HasPrefix(arg, "--provider="):
+			opts.Query.Provider = strings.TrimSpace(strings.TrimPrefix(arg, "--provider="))
+		case arg == "--model":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("flag --model requires a value")
+			}
+			i++
+			opts.Query.Model = strings.TrimSpace(args[i])
+		case strings.HasPrefix(arg, "--model="):
+			opts.Query.Model = strings.TrimSpace(strings.TrimPrefix(arg, "--model="))
+		case arg == "--app":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("flag --app requires a value")
+			}
+			i++
+			opts.Query.App = strings.TrimSpace(args[i])
+		case strings.HasPrefix(arg, "--app="):
+			opts.Query.App = strings.TrimSpace(strings.TrimPrefix(arg, "--app="))
+		case arg == "--since":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("flag --since requires a value")
+			}
+			i++
+			opts.Query.Since = strings.TrimSpace(args[i])
+		case strings.HasPrefix(arg, "--since="):
+			opts.Query.Since = strings.TrimSpace(strings.TrimPrefix(arg, "--since="))
+		case arg == "--sort":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("flag --sort requires a value")
+			}
+			i++
+			opts.Query.Sort = strings.TrimSpace(args[i])
+		case strings.HasPrefix(arg, "--sort="):
+			opts.Query.Sort = strings.TrimSpace(strings.TrimPrefix(arg, "--sort="))
+		case arg == "--limit":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("flag --limit requires a value")
+			}
+			i++
+			n, err := parsePositiveInt(args[i], "--limit")
+			if err != nil {
+				return opts, err
+			}
+			opts.Query.Limit = n
+		case strings.HasPrefix(arg, "--limit="):
+			n, err := parsePositiveInt(strings.TrimPrefix(arg, "--limit="), "--limit")
+			if err != nil {
+				return opts, err
+			}
+			opts.Query.Limit = n
+		case arg == "--index-dir":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("flag --index-dir requires a value")
+			}
+			i++
+			opts.IndexDir = strings.TrimSpace(args[i])
+		case strings.HasPrefix(arg, "--index-dir="):
+			opts.IndexDir = strings.TrimSpace(strings.TrimPrefix(arg, "--index-dir="))
+		default:
+			return opts, fmt.Errorf("unknown query argument %q", arg)
+		}
+	}
+	return opts, nil
+}
+
+func parseFetchArgs(args []string) (Options, error) {
+	opts := Options{
+		Command: "fetch",
+	}
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "-h" || arg == "--help" || arg == "help":
+			opts.Help = true
+		case arg == "--index-dir":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("flag --index-dir requires a value")
+			}
+			i++
+			opts.IndexDir = strings.TrimSpace(args[i])
+		case strings.HasPrefix(arg, "--index-dir="):
+			opts.IndexDir = strings.TrimSpace(strings.TrimPrefix(arg, "--index-dir="))
+		case strings.HasPrefix(arg, "-"):
+			return opts, fmt.Errorf("unknown fetch flag %q", arg)
+		default:
+			if opts.Fetch.Target != "" {
+				return opts, fmt.Errorf("unexpected extra fetch argument %q", arg)
+			}
+			opts.Fetch.Target = strings.TrimSpace(arg)
+		}
+	}
+	return opts, nil
+}
+
+func parseIndexArgs(args []string) (Options, error) {
+	opts := Options{
+		Command: "index",
+	}
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "-h" || arg == "--help" || arg == "help":
+			opts.Help = true
+		case arg == "--json":
+			opts.Index.JSON = true
+		case arg == "--node":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("flag --node requires a value")
+			}
+			i++
+			opts.Index.Node = strings.TrimSpace(args[i])
+		case strings.HasPrefix(arg, "--node="):
+			opts.Index.Node = strings.TrimSpace(strings.TrimPrefix(arg, "--node="))
+		case arg == "--host":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("flag --host requires a value")
+			}
+			i++
+			opts.HostName = strings.TrimSpace(args[i])
+		case strings.HasPrefix(arg, "--host="):
+			opts.HostName = strings.TrimSpace(strings.TrimPrefix(arg, "--host="))
+		case arg == "--index-dir":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("flag --index-dir requires a value")
+			}
+			i++
+			opts.IndexDir = strings.TrimSpace(args[i])
+		case strings.HasPrefix(arg, "--index-dir="):
+			opts.IndexDir = strings.TrimSpace(strings.TrimPrefix(arg, "--index-dir="))
+		case strings.HasPrefix(arg, "-"):
+			return opts, fmt.Errorf("unknown index flag %q", arg)
+		default:
+			if opts.Index.Action == "" {
+				opts.Index.Action = strings.ToLower(strings.TrimSpace(arg))
+			} else if opts.Index.Action == "import" && opts.Index.Ticket == "" {
+				opts.Index.Ticket = strings.TrimSpace(arg)
+			} else {
+				return opts, fmt.Errorf("unexpected extra index argument %q", arg)
+			}
+		}
+	}
+	return opts, nil
+}
+
+func parsePositiveDuration(raw, flagName string) (time.Duration, error) {
+	s := strings.TrimSpace(raw)
+	d, err := time.ParseDuration(s)
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("invalid %s %q (use Go duration like 15m or 30s)", flagName, raw)
+	}
+	return d, nil
+}
+
 func parsePositiveInt(raw, flagName string) (int, error) {
 	n, err := strconv.Atoi(strings.TrimSpace(raw))
 	if err != nil || n <= 0 {
@@ -162,6 +471,17 @@ func Run(ctx context.Context, env Env, opts Options, stdout, stderr io.Writer) i
 		_, _ = io.WriteString(stdout, logsUsageText)
 		_, _ = fmt.Fprintf(stdout, "\nApps:\n  %s\n", strings.Join(ValidAppNames(), ", "))
 		return 0
+	}
+
+	switch opts.Command {
+	case "capture":
+		return runCapture(ctx, env, opts, stdout, stderr)
+	case "query":
+		return runQuery(env, opts, stdout, stderr)
+	case "fetch":
+		return runFetch(ctx, env, opts, stdout, stderr)
+	case "index":
+		return runIndex(ctx, env, opts, stdout, stderr)
 	}
 
 	if opts.Node != "" {
