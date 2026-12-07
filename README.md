@@ -67,7 +67,7 @@ Commands:
   code       Package or serve the repository source tree for /code
   git        Read-only repository git status, branch, and recent commits
   api        Query a local loopback dialtone node HTTP API
-  doctor     Diagnose local or remote node health and stuck updates
+  doctor     Diagnose local or remote node health, stuck updates, or tool PATH (doctor path)
   repair     Repair a stuck node self-update (log holders, supervisor restart, app relaunch)
   logs       Read redacted recent logs of desktop apps and CLI agents locally or via --node
   runtime    Invoke the built Rust dialtone binary directly
@@ -88,6 +88,7 @@ Commands:
 | `dialtone git [status\|branch\|log\|diff]` | Read-only repository git inspection. |
 | `dialtone api [--addr http://127.0.0.1:8788] [--path /api/boot-status] [--timeout 5s]` | Queries a local loopback Dialtone node HTTP API. |
 | `dialtone doctor [--node <name>] [--json]` | Checks node process, update state, and peer visibility locally or over `dialtone exec`, suggesting `dialtone repair update` when an update is stuck. |
+| `dialtone doctor path [--fix] [--dry-run] [--json]` | Reports known tool folders that exist on disk but are missing from User PATH and process PATH; on Windows, `--fix` backs up `HKCU\Environment` `Path` and appends missing folders as `REG_EXPAND_SZ` (`--dry-run` previews without changing anything). |
 | `dialtone repair update [--node <name>] [--dry-run] [--json]` | Detects a stuck self-update, finds processes holding the supervisor log, stops only those log holders (protecting `dialtone-task`, `dialtone-agent`, browsers, apps not holding the log, and the supervisor), verifies the restarted node and peers, and relaunches long-running apps detached without inherited handles. |
 | `dialtone logs <app> [-n 50] [--follow] [--file <name>] [--node <name>]` | Reads recent redacted logs for desktop apps (`claude`, `antigravity`, `chatgpt`/`codex`, `grok-bot`) and CLI agents (`claude-code`, `codex-cli`, `agy`, `gemini-cli`, `dialtone-agent`, `dialtone-task`, `dialtone-node`), or lists resolved paths with `--list`. Built as the standalone `dialtone-logs` plugin (`cli/cmd/dialtone-logs`). |
 | `dialtone runtime -- <args...>` | Invokes the built Rust `dialtone` runtime binary directly (from `dist/` or `target/`). |
