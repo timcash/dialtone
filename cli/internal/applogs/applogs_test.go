@@ -25,6 +25,9 @@ func TestAppRegistryHasSeparateMacOSAndWindowsEntries(t *testing.T) {
 		"dialtone-agent",
 		"dialtone-task",
 		"dialtone-node",
+		"adb",
+		"sim-serve",
+		"metaquest-robot",
 	}
 	for _, name := range requiredApps {
 		spec, ok := ResolveApp(name)
@@ -45,6 +48,9 @@ func TestAppRegistryHasSeparateMacOSAndWindowsEntries(t *testing.T) {
 	}
 	if spec, ok := ResolveApp("antigravity-cli"); !ok || spec.Name != "agy" {
 		t.Fatalf("expected alias antigravity-cli -> agy, got ok=%v spec=%+v", ok, spec)
+	}
+	if spec, ok := ResolveApp("logcat"); !ok || spec.Name != "adb" {
+		t.Fatalf("expected alias logcat -> adb, got ok=%v spec=%+v", ok, spec)
 	}
 }
 
@@ -327,7 +333,7 @@ func TestNotInstalledAndUnknownAppMessages(t *testing.T) {
 		t.Fatalf("expected non-zero exit for unknown app")
 	}
 	combined := out.String() + errBuf.String()
-	for _, valid := range []string{"claude", "claude-code", "antigravity", "chatgpt", "dialtone-agent"} {
+	for _, valid := range []string{"claude", "claude-code", "antigravity", "chatgpt", "dialtone-agent", "adb", "sim-serve", "metaquest-robot", "logcat -> adb"} {
 		if !strings.Contains(combined, valid) {
 			t.Fatalf("expected valid app name %q in unknown-app output: %q", valid, combined)
 		}
@@ -614,6 +620,194 @@ func TestInstalledNoLogsAndAppScoping(t *testing.T) {
 	code = Run(context.Background(), env, Options{App: "gemini-cli", Lines: 10}, &out, &errBuf)
 	if code != 0 || !strings.Contains(out.String(), "not installed") {
 		t.Fatalf("expected not installed for gemini-cli, code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+}
+
+func TestAdbSimServeAndMetaquestRobotLogs(t *testing.T) {
+	for _, goos := range []string{"windows", "darwin", "linux"} {
+		t.Run(goos, func(t *testing.T) {
+			home := t.TempDir()
+			env := Env{
+				GOOS:         goos,
+				HomeDir:      home,
+				LocalAppData: filepath.Join(home, "AppData", "Local"),
+				AppData:      filepath.Join(home, "AppData", "Roaming"),
+			}
+
+			job1 := filepath.Join(home, "agy-jobs", "gb124-quest-app")
+			job2 := filepath.Join(home, "agy-jobs", "gb200-generic-job")
+			robotLogs1 := filepath.Join(job1, "metaquest-robot", "logs")
+			robotLogs2 := filepath.Join(job2, "metaquest-robot", "logs")
+			for _, d := range []string{robotLogs1, robotLogs2} {
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			now := time.Now()
+
+			// Unrelated files in job folders must never match adb or sim-serve.
+			promptFile := filepath.Join(job2, "prompt.txt")
+			if err := os.WriteFile(promptFile, []byte("UNRELATED_PROMPT_FILE\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			_ = os.Chtimes(promptFile, now.Add(time.Hour), now.Add(time.Hour))
+
+			// adb / logcat files (.txt)
+			logcatOld := filepath.Join(job1, "logcat.txt")
+			logcatPid := filepath.Join(job1, "logcat-pid.txt")
+			logcatNew := filepath.Join(job2, "logcat-all.txt")
+			if err := os.WriteFile(logcatOld, []byte("--------- beginning of main\n12-07 11:00:00.001 I/MetaquestRobot( 7352): old-logcat-line\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(logcatPid, []byte("--------- beginning of main\n12-07 11:10:00.002 I/MetaquestRobot( 7352): pid-specific-line\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			logcatNewBody := strings.Join([]string{
+				"--------- beginning of main",
+				"12-07 11:21:17.383 I/MetaquestRobot( 7352): line-1",
+				"12-07 11:21:18.000 I/MetaquestRobot( 7352): Authorization: Bearer quest_secret_bearer_987654321",
+				"12-07 11:21:19.123 I/MetaquestRobot( 7352): newest-logcat-tail api_key=sk-quest-1234567890abcdef12345678",
+			}, "\n") + "\n"
+			if err := os.WriteFile(logcatNew, []byte(logcatNewBody), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			_ = os.Chtimes(logcatOld, now.Add(-30*time.Minute), now.Add(-30*time.Minute))
+			_ = os.Chtimes(logcatPid, now.Add(-15*time.Minute), now.Add(-15*time.Minute))
+			_ = os.Chtimes(logcatNew, now.Add(-1*time.Minute), now.Add(-1*time.Minute))
+
+			// sim-serve files (.out.log, .err.log)
+			simOut := filepath.Join(job1, "sim-serve.out.log")
+			simErr := filepath.Join(job1, "sim-serve.err.log")
+			if err := os.WriteFile(simOut, []byte("sim-serve stdout ready on :8080\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			simErrBody := strings.Join([]string{
+				"sim-serve err line 1",
+				"sim-serve auth failed token=sim_secret_tok_abcdef123456",
+				"sim-serve newest err tail",
+			}, "\n") + "\n"
+			if err := os.WriteFile(simErr, []byte(simErrBody), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			_ = os.Chtimes(simOut, now.Add(-20*time.Minute), now.Add(-20*time.Minute))
+			_ = os.Chtimes(simErr, now.Add(-2*time.Minute), now.Add(-2*time.Minute))
+
+			// metaquest-robot per-run hashed logs
+			robotOld := filepath.Join(robotLogs1, "3a9f1c2e.log")
+			robotNew := filepath.Join(robotLogs2, "9b8e7d6c.log")
+			if err := os.WriteFile(robotOld, []byte("metaquest-robot old run\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			robotNewBody := strings.Join([]string{
+				"metaquest-robot run boot",
+				"connecting db_password=robot_super_secret_pw",
+				"metaquest-robot newest run tail",
+			}, "\n") + "\n"
+			if err := os.WriteFile(robotNew, []byte(robotNewBody), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			_ = os.Chtimes(robotOld, now.Add(-25*time.Minute), now.Add(-25*time.Minute))
+			_ = os.Chtimes(robotNew, now.Add(-3*time.Minute), now.Add(-3*time.Minute))
+
+			// 1. Assert newest file resolution for each app
+			adbSpec, _ := ResolveApp("adb")
+			gotAdb, err := FindNewestLog(env, adbSpec)
+			if err != nil || gotAdb != logcatNew {
+				t.Fatalf("adb FindNewestLog got=%q err=%v want=%q", gotAdb, err, logcatNew)
+			}
+			simSpec, _ := ResolveApp("sim-serve")
+			gotSim, err := FindNewestLog(env, simSpec)
+			if err != nil || gotSim != simErr {
+				t.Fatalf("sim-serve FindNewestLog got=%q err=%v want=%q", gotSim, err, simErr)
+			}
+			robotSpec, _ := ResolveApp("metaquest-robot")
+			gotRobot, err := FindNewestLog(env, robotSpec)
+			if err != nil || gotRobot != robotNew {
+				t.Fatalf("metaquest-robot FindNewestLog got=%q err=%v want=%q", gotRobot, err, robotNew)
+			}
+
+			// 2. Assert Run prints tail and applies redaction for adb and alias logcat
+			for _, appArg := range []string{"adb", "logcat"} {
+				var out, errBuf bytes.Buffer
+				code := Run(context.Background(), env, Options{App: appArg, Lines: 2}, &out, &errBuf)
+				if code != 0 {
+					t.Fatalf("Run(%q) exit=%d stderr=%q", appArg, code, errBuf.String())
+				}
+				text := out.String()
+				if !strings.Contains(text, "newest-logcat-tail") || strings.Contains(text, "beginning of main") {
+					t.Fatalf("Run(%q) expected 2-line tail, got:\n%s", appArg, text)
+				}
+				if strings.Contains(text, "UNRELATED_PROMPT_FILE") {
+					t.Fatalf("Run(%q) matched unrelated prompt.txt:\n%s", appArg, text)
+				}
+				if strings.Contains(text, "quest_secret_bearer_987654321") || strings.Contains(text, "sk-quest-1234567890abcdef12345678") {
+					t.Fatalf("Run(%q) leaked secret:\n%s", appArg, text)
+				}
+				if !strings.Contains(text, "[redacted]") {
+					t.Fatalf("Run(%q) missing [redacted] marker:\n%s", appArg, text)
+				}
+			}
+
+			// 3. Assert --file selects specific logcat file
+			{
+				var out, errBuf bytes.Buffer
+				code := Run(context.Background(), env, Options{App: "adb", File: "logcat-pid.txt", Lines: 10}, &out, &errBuf)
+				if code != 0 || !strings.Contains(out.String(), "pid-specific-line") {
+					t.Fatalf("adb --file logcat-pid.txt exit=%d out=%q err=%q", code, out.String(), errBuf.String())
+				}
+			}
+
+			// 4. Assert sim-serve Run prints tail and redacts secrets
+			{
+				var out, errBuf bytes.Buffer
+				code := Run(context.Background(), env, Options{App: "sim-serve", Lines: 2}, &out, &errBuf)
+				if code != 0 {
+					t.Fatalf("Run(sim-serve) exit=%d stderr=%q", code, errBuf.String())
+				}
+				text := out.String()
+				if !strings.Contains(text, "sim-serve newest err tail") || strings.Contains(text, "sim-serve err line 1") {
+					t.Fatalf("Run(sim-serve) expected 2-line tail, got:\n%s", text)
+				}
+				if strings.Contains(text, "sim_secret_tok_abcdef123456") || !strings.Contains(text, "[redacted]") {
+					t.Fatalf("Run(sim-serve) redaction failed:\n%s", text)
+				}
+			}
+
+			// 5. Assert metaquest-robot Run prints tail and redacts secrets
+			{
+				var out, errBuf bytes.Buffer
+				code := Run(context.Background(), env, Options{App: "metaquest-robot", Lines: 2}, &out, &errBuf)
+				if code != 0 {
+					t.Fatalf("Run(metaquest-robot) exit=%d stderr=%q", code, errBuf.String())
+				}
+				text := out.String()
+				if !strings.Contains(text, "metaquest-robot newest run tail") || strings.Contains(text, "metaquest-robot run boot") {
+					t.Fatalf("Run(metaquest-robot) expected 2-line tail, got:\n%s", text)
+				}
+				if strings.Contains(text, "robot_super_secret_pw") || !strings.Contains(text, "[redacted]") {
+					t.Fatalf("Run(metaquest-robot) redaction failed:\n%s", text)
+				}
+			}
+
+			// 6. Assert --list shows new apps and resolved newest logs without reading contents
+			{
+				var out, errBuf bytes.Buffer
+				code := Run(context.Background(), env, Options{List: true}, &out, &errBuf)
+				if code != 0 {
+					t.Fatalf("--list exit=%d stderr=%q", code, errBuf.String())
+				}
+				text := out.String()
+				for _, want := range []string{"adb (aliases: logcat)", "sim-serve", "metaquest-robot", logcatNew, simErr, robotNew} {
+					if !strings.Contains(text, want) {
+						t.Fatalf("--list missing %q:\n%s", want, text)
+					}
+				}
+				if strings.Contains(text, "newest-logcat-tail") || strings.Contains(text, "sim-serve newest err tail") {
+					t.Fatalf("--list must not read file contents")
+				}
+			}
+		})
 	}
 }
 
