@@ -26,7 +26,7 @@ See [`docs/install.md`](docs/install.md) for supported platforms, version pinnin
 
 Every capability below corresponds directly to code in `src/` and `cli/`:
 
-- **Go developer CLI (`cli/` + `dialtone.json`):** Wraps the Rust runtime, `xtask`, and Python installer fixture tests via `build`, `test`, `dev`, `serve`, `deploy` (dry-run only), `auth`, `code`, `git`, `api`, `doctor`, `repair`, `logs`, `runtime`, `version`, and `help`, staging SHA-256 verified builds in `dist/` and structured run logs in `logs/`.
+- **Go developer CLI (`cli/` + `dialtone.json`):** Wraps the Rust runtime, `xtask`, and Python installer fixture tests via `build`, `tag`, `test`, `dev`, `serve`, `deploy` (dry-run only), `auth`, `code`, `git`, `api`, `doctor`, `repair`, `logs`, `runtime`, `version`, and `help`, staging SHA-256 verified builds in `dist/` and structured run logs in `logs/`.
 - **Encrypted Iroh 1.5 QUIC mesh (`src/node.rs`, `src/mesh.rs`, `src/actors.rs`, `src/wire.rs`, `src/fetch.rs`):** Persistent Ed25519 node identity (`~/.dialtone/iroh-secret-key`), Argon2id + XChaCha20-Poly1305 encrypted gossip envelopes, compact postcard beats, on-demand peer detail fetch (`dialtone/fetch/1`), allowlist management (`dialtone allowlist`), expiring join invites (`dialtone/join/1`, `dialtone invite` / `dialtone join`), LAN-first mDNS (`--lan`), private mesh (`--private-mesh`), relay-only (`--relay-only`), custom relays (`--relay-url`), and optional tailnet addresses (`--allow-tailnet`).
 - **Channels & signed channel manifests (`src/channel_manifest.rs`, `docs/api-channels.md`):** Per-channel directories under `~/.dialtone/channels/<channel_id>/` governed by creator-signed Ed25519 policy manifests (`dialtone.channel.manifest.v1`, monotonic `seq`, `allowed_plugins`). Manifests propagate over gossip and are enforced fail-closed across `dialtone install`, call-time plugin dispatch, `ShellHandler`, and daemon-managed plugins, exposed via `dialtone channel create`, `dialtone channel manifest`, `GET /api/channels`, and `GET`/`POST /api/channel/manifest`.
 - **Encrypted channel log (`src/channel_log.rs`):** Built-in channel-scoped append-only CRDT log (`dialtone log`, `GET`/`POST /api/channel/log`). Entries are signed with the author's Ed25519 key, encrypted with an HKDF-SHA256 channel log key (`dialtone/channel-log/v1`) using XChaCha20-Poly1305, redacted for secrets and tokens before storage, and synced over a dedicated channel log gossip topic.
@@ -57,7 +57,8 @@ Usage:
   dialtone [--repo <dir>] <command> [flags]
 
 Commands:
-  build      Build the Rust runtime with cargo and stage outputs + .sha256 in dist/
+  build      Build host binaries for dialtone, logs, dialtone-agent (or Rust runtime) into dist/
+  tag        Tag a release, cross-build all targets + SHA-256 checksums, and upload to GitHub
   test       Run xtask/Rust suite, Python installer tests, and Go CLI tests; log to logs/
   dev        Start the local Rust dialtone node on a loopback port and stop cleanly
   serve      Alias for dev
@@ -77,7 +78,8 @@ Commands:
 | Command | Description |
 | --- | --- |
 | `dialtone auth [--strict] [--json]` | Checks required toolchains (`go`, `cargo`, `rustc`, `git`, and optional `python3` via `PATH`, `~/.cargo/bin`, `%USERPROFILE%\.cargo\bin`, and `/usr/local/go/bin`), validates `dialtone.json`, and readies `dist/` and `logs/` without using `gh` or `uv`. |
-| `dialtone build [--profile release\|debug\|dist] [--json]` | Builds the Rust `dialtone` runtime with `cargo`, copies outputs into `dist/` atomically, and writes `.sha256` checksum files plus `dist/build-manifest.json`. |
+| `dialtone build [all\|dialtone\|logs\|dialtone-agent\|runtime] [--out <dir>] [--agent-dir <dir>] [--agent-ref <ref>] [--profile release\|debug\|dist] [--json]` | Compiles host-platform (`GOOS`/`GOARCH`) Go binaries for `dialtone` (`dist/dialtone-cli-<goos>-<goarch>`), `logs` (`dist/dialtone-logs-<goos>-<goarch>`), and `dialtone-agent` (`dist/dialtone-agent-<goos>-<goarch>`) with `.sha256` files and `dist/build-manifest.json`. Pass `runtime` (or `--profile`) to build the Rust runtime with `cargo`. |
+| `dialtone tag <version> [--dry-run] [--targets <list>] [--platforms <list>] [--out <dir>] [--github-repo <owner/repo>] [--agent-dir <dir>] [--agent-ref <ref>] [--json]` | Creates (or reuses) the git tag, cross-builds `dialtone`, `logs`, and `dialtone-agent` for `linux/amd64`, `linux/arm64`, `darwin/arm64`, and `darwin/amd64`, writes per-asset `.sha256` files and `checksums.txt`, and uploads all assets to the GitHub Release using `GITHUB_TOKEN` (never printed). Pass `--dry-run` to build and list assets locally without tagging or uploading. |
 | `dialtone test [--only xtask,rust,installers,go,lint] [--json]` | Runs the `xtask` + Rust workspace suite (`cargo test --workspace`), Python installer fixture tests (`tests/installers.py`), and Go CLI tests (`go test ./...`), writing per-step logs and `state.json` under `logs/`. |
 | `dialtone dev [--listen 127.0.0.1:0] [--state-dir <dir>] [--duration <dur>] [--once] [--no-build]` | Starts the Rust `dialtone` runtime locally on a loopback port with an isolated `DIALTONE_STATE_DIR` and live HUD reload (`DIALTONE_HUD_DIR=src/hud`), stopping cleanly on `SIGINT`/`SIGTERM`. |
 | `dialtone serve [flags]` | Alias for `dialtone dev`. |
@@ -97,9 +99,39 @@ Typical local build and verification flow:
 ```sh
 ./dist/dialtone-cli auth
 ./dist/dialtone-cli build
+./dist/dialtone-cli build runtime
 ./dist/dialtone-cli version
 ./dist/dialtone-cli deploy
 ./dist/dialtone-cli test
+```
+
+### Building and tagging releases (`build` and `tag`)
+
+The Go CLI builds three host or cross-compiled Go targets with `CGO_ENABLED=0` and stages deterministic binaries plus `.sha256` checksums under `dist/`:
+
+- `dialtone` (`cli/cmd/dialtone`) -> `dialtone-cli-<goos>-<goarch>[.exe]` (named `dialtone-cli-*` so it never collides with the Rust runtime `dialtone-*` release assets)
+- `logs` (`cli/cmd/dialtone-logs`) -> `dialtone-logs-<goos>-<goarch>[.exe]`
+- `dialtone-agent` (`https://github.com/timcash/dialtone-agent.git`) -> `dialtone-agent-<goos>-<goarch>[.exe]`
+
+Because `dialtone-agent` lives in the separate `timcash/dialtone-agent` repository, `build` and `tag` fetch it via `git` into `dist/.cache/dialtone-agent` at a pinned default commit SHA (`149d7dc7fb06c8a43d2172a0eabd67ecd0f5c8cc` on `main`). Override the source with `--agent-ref` (`DIALTONE_AGENT_REF`), `--agent-repo` (`DIALTONE_AGENT_REPO`), or a local checkout via `--agent-dir` (`DIALTONE_AGENT_DIR`).
+
+```sh
+# Build all three Go targets for the current host platform into dist/
+./dist/dialtone-cli build
+
+# Build a single named target (dialtone, logs, or dialtone-agent)
+./dist/dialtone-cli build logs
+./dist/dialtone-cli build dialtone-agent --agent-ref main
+
+# Build the Rust mesh runtime into dist/dialtone
+./dist/dialtone-cli build runtime --profile release
+
+# Preview a full cross-platform release build without tagging or uploading
+./dist/dialtone-cli tag vX.Y.Z --dry-run
+
+# Tag, cross-build (linux/amd64, linux/arm64, darwin/arm64, darwin/amd64),
+# generate SHA-256 checksums, and upload all assets to the GitHub Release
+GITHUB_TOKEN=... ./dist/dialtone-cli tag vX.Y.Z
 ```
 
 ### Repairing a stuck update

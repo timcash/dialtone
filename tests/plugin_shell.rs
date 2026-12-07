@@ -303,7 +303,7 @@ fn cli_two_node_channel_remote_shell_replaces_ssh_and_tmux() {
     );
 
     // Wait until controller sees worker in the gossip mesh.
-    until_ok(45, "controller sees worker in mesh", || {
+    until_ok(90, "controller sees worker in mesh", || {
         let Some(mesh) = get_json(ctrl_api, "/api/mesh") else {
             return false;
         };

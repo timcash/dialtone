@@ -454,19 +454,19 @@ func TestListPrintsCandidatesWithoutReadingContent(t *testing.T) {
 }
 
 func TestParseArgsFlexibleOrder(t *testing.T) {
-	opts, err := ParseArgs([]string{"claude", "-n", "20", "--node", "rosie"})
+	opts, err := ParseArgs([]string{"claude", "-n", "20", "--node", "node-alpha"})
 	if err != nil {
 		t.Fatalf("ParseArgs failed: %v", err)
 	}
-	if opts.App != "claude" || opts.Lines != 20 || opts.Node != "rosie" {
+	if opts.App != "claude" || opts.Lines != 20 || opts.Node != "node-alpha" {
 		t.Fatalf("unexpected opts: %+v", opts)
 	}
 
-	opts2, err := ParseArgs([]string{"--list", "--node", "legion"})
+	opts2, err := ParseArgs([]string{"--list", "--node", "node-beta"})
 	if err != nil {
 		t.Fatalf("ParseArgs --list failed: %v", err)
 	}
-	if !opts2.List || opts2.Node != "legion" || opts2.Lines != DefaultLines {
+	if !opts2.List || opts2.Node != "node-beta" || opts2.Lines != DefaultLines {
 		t.Fatalf("unexpected opts2: %+v", opts2)
 	}
 
@@ -484,7 +484,7 @@ func TestRemoteNodeForwardingAndUnreachableError(t *testing.T) {
 	opts := Options{
 		App:   "claude",
 		Lines: 5,
-		Node:  "rosie",
+		Node:  "node-alpha",
 		ExecRunner: func(_ context.Context, _ string, args []string, stdout, _ io.Writer) error {
 			capturedArgs = append([]string{}, args...)
 			_, _ = fmt.Fprintln(stdout, "remote-log-line-1")
@@ -500,7 +500,7 @@ func TestRemoteNodeForwardingAndUnreachableError(t *testing.T) {
 		t.Fatalf("expected streamed remote output, got %q", out.String())
 	}
 	joined := strings.Join(capturedArgs, " ")
-	if !strings.Contains(joined, "exec --node rosie -- dialtone logs claude -n 5") {
+	if !strings.Contains(joined, "exec --node node-alpha -- dialtone logs claude -n 5") {
 		t.Fatalf("unexpected exec args: %q", joined)
 	}
 

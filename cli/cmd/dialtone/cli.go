@@ -23,7 +23,8 @@ Usage:
   dialtone [--repo <dir>] <command> [flags]
 
 Commands:
-  build      Build the Rust runtime with cargo and stage outputs + .sha256 in dist/
+  build      Build host binaries for dialtone, logs, dialtone-agent (or Rust runtime) into dist/
+  tag        Tag a release, cross-build all targets + SHA-256 checksums, and upload to GitHub
   test       Run xtask/Rust suite, Python installer tests, and Go CLI tests; log to logs/
   dev        Start the local Rust dialtone node on a loopback port and stop cleanly
   serve      Alias for dev
@@ -106,6 +107,8 @@ dispatch:
 	switch cmd {
 	case "build":
 		runErr = runBuild(cfg, rest, stdout, stderr)
+	case "tag":
+		runErr = runTag(cfg, rest, stdout, stderr)
 	case "test":
 		runErr = runTest(cfg, rest, stdout, stderr)
 	case "dev", "serve":
