@@ -1,5 +1,7 @@
 # Channel HTTP API Contract (`GET /api/channels`, `/api/channel/manifest`, `/api/channel/log`)
 
+> **Note (Dec 6 2026):** The `dialtone-task` plugin (`task`) was deprecated and disabled on all nodes on Dec 6 2026. Any `task` entries in the JSON examples below are historical/illustrative plugin names.
+
 This document specifies the local daemon HTTP routes exposed by `dialtone` (`v0.6.0+`) on `http://127.0.0.1:8788` for inspecting joined channels, signed channel policy manifests (`dialtone.channel.manifest.v1`), and encrypted channel-scoped logs.
 
 All `GET` routes follow the daemon's standard local HTTP rules (read-only). All `POST` routes require `Authorization: Bearer <token>` from `~/.dialtone/api-token` (`0600`).
@@ -145,7 +147,7 @@ The daemon redacts secrets/tokens/tickets/invites, clamps message length, stamps
 
 ## 4. Daemon-Managed Plugins (`MeshConfig.managed_plugins`)
 
-By default, `managed_plugins` in `~/.dialtone/config.json` is empty (off) so existing standalone OS services are unaffected during upgrades. When configured (for example `"managed_plugins": ["task", "agent"]`), the daemon starts each listed plugin per joined channel with:
+By default, `managed_plugins` in `~/.dialtone/config.json` is empty (off) so existing standalone OS services are unaffected during upgrades. When configured (for example `"managed_plugins": ["agent"]`; `"task"` was deprecated Dec 6 2026), the daemon starts each listed plugin per joined channel with:
 
 - `DIALTONE_CHANNEL_ID`: channel fingerprint (`ch-...`)
 - `DIALTONE_CHANNEL_PLUGIN_KEY`: HKDF-SHA256 derived 32-byte key (`dialtone/plugin-key/v1/<plugin>`)

@@ -30,7 +30,7 @@ Every capability below corresponds directly to code in `src/` and `cli/`:
 - **Encrypted Iroh 1.5 QUIC mesh (`src/node.rs`, `src/mesh.rs`, `src/actors.rs`, `src/wire.rs`, `src/fetch.rs`):** Persistent Ed25519 node identity (`~/.dialtone/iroh-secret-key`), Argon2id + XChaCha20-Poly1305 encrypted gossip envelopes, compact postcard beats, on-demand peer detail fetch (`dialtone/fetch/1`), allowlist management (`dialtone allowlist`), expiring join invites (`dialtone/join/1`, `dialtone invite` / `dialtone join`), LAN-first mDNS (`--lan`), private mesh (`--private-mesh`), relay-only (`--relay-only`), custom relays (`--relay-url`), and optional tailnet addresses (`--allow-tailnet`).
 - **Channels & signed channel manifests (`src/channel_manifest.rs`, `docs/api-channels.md`):** Per-channel directories under `~/.dialtone/channels/<channel_id>/` governed by creator-signed Ed25519 policy manifests (`dialtone.channel.manifest.v1`, monotonic `seq`, `allowed_plugins`). Manifests propagate over gossip and are enforced fail-closed across `dialtone install`, call-time plugin dispatch, `ShellHandler`, and daemon-managed plugins, exposed via `dialtone channel create`, `dialtone channel manifest`, `GET /api/channels`, and `GET`/`POST /api/channel/manifest`.
 - **Encrypted channel log (`src/channel_log.rs`):** Built-in channel-scoped append-only CRDT log (`dialtone log`, `GET`/`POST /api/channel/log`). Entries are signed with the author's Ed25519 key, encrypted with an HKDF-SHA256 channel log key (`dialtone/channel-log/v1`) using XChaCha20-Poly1305, redacted for secrets and tokens before storage, and synced over a dedicated channel log gossip topic.
-- **Plugins: `shell`, `task`, and `agent` (`src/plugin.rs`, `src/shell.rs`):** Zero-restart `builtin-protocol` plugins (`shell` over `dialtone/shell/1`, providing persistent cross-OS `bash` and `powershell` sessions that replace SSH + `tmux`) and standalone `blob-binary` plugins (`task` over `dialtone/task/1` and `agent`). Call-time CLI dispatch (`dialtone <plugin> [args...]`) verifies SHA-256 digests before exec, strips raw node secrets, injects per-channel HKDF-SHA256 derived keys (`dialtone/plugin-key/v1/<plugin>`), and supports optional per-channel daemon supervision via `managed_plugins` in `~/.dialtone/config.json`.
+- **Plugins (`src/plugin.rs`, `src/shell.rs`):** Zero-restart `builtin-protocol` plugins (`shell` over `dialtone/shell/1`, providing persistent cross-OS `bash` and `powershell` sessions that replace SSH + `tmux`) and standalone `blob-binary` plugins (such as `logs` and `agent`; the former `task` / `dialtone-task` plugin over `dialtone/task/1` was deprecated and disabled on all nodes on Dec 6 2026). Call-time CLI dispatch (`dialtone <plugin> [args...]`) verifies SHA-256 digests before exec, strips raw node secrets, injects per-channel HKDF-SHA256 derived keys (`dialtone/plugin-key/v1/<plugin>`), and supports optional per-channel daemon supervision via `managed_plugins` in `~/.dialtone/config.json`.
 - **Channel-scoped blob store & large-file streaming (`src/blob.rs`):** Content-addressed `iroh-blobs` store (`dialtone blob share|pull`) protected by `ChannelBlobsProtocol` membership ACLs, with streamed file import/pull supporting multi-megabyte (>= 8 MB) binaries without JSON buffering limits.
 - **Direct QUIC links, remote exec, hardware devices, probes & OS daemon (`src/link.rs`, `src/exec.rs`, `src/devices.rs`, `src/probe.rs`, `src/supervisor.rs`, `src/deploy.rs`, `src/service.rs`):** Direct peer-to-peer UDP/TCP tunnels (`dialtone/link/1`, `dialtone link export|import|list|close`), remote bash/PowerShell command execution (`dialtone/exec/1`, `dialtone exec`), OS hardware inventory (`dialtone devices`), periodic 30s self-testing probes (`MSH`, `NBR`, `BEAT`; `dialtone probe --all` adds `STO`, `PUL`, `PRC`, `SEC`), supervised blob processes, and OS login service registration (`dialtone daemon install|status` for `launchd`, `systemd --user`, and Windows Scheduled Task).
 - **Local HUD, HTTP API & read-only gateway listener (`src/api.rs`, `src/hud.rs`, `src/hud/`):** Minimal zero-dependency local status HUD and HTTP API on `--listen` (default `127.0.0.1:8788`), requiring Bearer auth (`~/.dialtone/api-token` or `--api-token`) on all mutating `POST` routes. The optional `--gateway-listen` origin listener (authenticated with `--gateway-token` / `DIALTONE_GATEWAY_TOKEN` / `MESH_ORIGIN_TOKEN`, minimum 16 characters) serves read-only `GET`/`HEAD` requests across a fixed 10-route allowlist (`/api/mesh`, `/api/state`, `/api/details`, `/api/plugins`, `/api/shell/sessions`, `/api/blob`, `/api/processes`, `/api/probe`, `/api/net`, `/api/links`) with a sanitized `/api/state` projection that strips `mesh_config`.
@@ -88,8 +88,8 @@ Commands:
 | `dialtone git [status\|branch\|log\|diff]` | Read-only repository git inspection. |
 | `dialtone api [--addr http://127.0.0.1:8788] [--path /api/boot-status] [--timeout 5s]` | Queries a local loopback Dialtone node HTTP API. |
 | `dialtone doctor [--node <name>] [--json]` | Checks node process, update state, and peer visibility locally or over `dialtone exec`, suggesting `dialtone repair update` when an update is stuck. |
-| `dialtone repair update [--node <name>] [--dry-run] [--json]` | Detects a stuck self-update, finds processes holding the supervisor log, stops only those log holders (protecting `dialtone-task`, `dialtone-agent`, browsers, apps not holding the log, and the supervisor), verifies the restarted node and peers, and relaunches long-running apps detached without inherited handles. |
-| `dialtone logs <app> [-n 50] [--follow] [--file <name>] [--node <name>]` | Reads recent redacted logs for desktop apps (`claude`, `antigravity`, `chatgpt`/`codex`, `grok-bot`) and CLI agents (`claude-code`, `codex-cli`, `agy`, `gemini-cli`, `dialtone-agent`, `dialtone-task`, `dialtone-node`), or lists resolved paths with `--list`. Built as the standalone `dialtone-logs` plugin (`cli/cmd/dialtone-logs`). |
+| `dialtone repair update [--node <name>] [--dry-run] [--json]` | Detects a stuck self-update, finds processes holding the supervisor log, stops only those log holders (protecting legacy `dialtone-task`, `dialtone-agent`, browsers, apps not holding the log, and the supervisor), verifies the restarted node and peers, and relaunches long-running apps detached without inherited handles. |
+| `dialtone logs <app> [-n 50] [--follow] [--file <name>] [--node <name>]` | Reads recent redacted logs for desktop apps (`claude`, `antigravity`, `chatgpt`/`codex`, `grok-bot`), CLI/device tools (`claude-code`, `codex-cli`, `agy`, `gemini-cli`, `dialtone-agent`, `dialtone-node`, `adb`/`logcat`, `sim-serve`, `metaquest-robot`), and historical logs for deprecated `dialtone-task`, or lists resolved paths with `--list`. Built as the standalone `dialtone-logs` plugin (`cli/cmd/dialtone-logs`). |
 | `dialtone runtime -- <args...>` | Invokes the built Rust `dialtone` runtime binary directly (from `dist/` or `target/`). |
 | `dialtone version [--json]` | Prints CLI, runtime, and protocol versions from `dialtone.json`. |
 | `dialtone help` | Prints Go CLI usage text. |
@@ -144,7 +144,7 @@ dialtone repair update --node <name> --dry-run
 dialtone repair update --node <name>
 ```
 
-When `<name>` is a remote peer, the command runs on the target via `dialtone exec`. It uses Windows Restart Manager (`RmGetList`) on Windows and `/proc` or `lsof` on Linux/macOS to stop only the exact log-holding processes (never `dialtone-task`, `dialtone-agent`, or the supervisor loop), waits for the supervisor or installed service to restart `dialtone`, verifies the version and peer visibility, and relaunches stopped long-running apps detached without handle inheritance while skipping one-shot helpers. Exit codes: `0` healthy or repaired, `1` repair failed, `2` stuck update detected during `--dry-run`.
+When `<name>` is a remote peer, the command runs on the target via `dialtone exec`. It uses Windows Restart Manager (`RmGetList`) on Windows and `/proc` or `lsof` on Linux/macOS to stop only the exact log-holding processes (never legacy `dialtone-task`, `dialtone-agent`, or the supervisor loop), waits for the supervisor or installed service to restart `dialtone`, verifies the version and peer visibility, and relaunches stopped long-running apps detached without handle inheritance while skipping one-shot helpers. Exit codes: `0` healthy or repaired, `1` repair failed, `2` stuck update detected during `--dry-run`.
 
 ## 4. Rust Runtime CLI (`dialtone runtime -- --help`)
 
@@ -231,7 +231,7 @@ Every node starts with a persistent Ed25519 identity (`~/.dialtone/iroh-secret-k
 
 ```sh
 # 1. Create a channel with a signed seq=1 manifest allowing plugins
-dialtone channel create ops --allow shell,task,agent --json
+dialtone channel create ops --allow shell,agent --json
 dialtone channel manifest show --json
 
 # 2. Boot the local node (HUD on http://127.0.0.1:8788, optional read-only gateway on 127.0.0.1:8790)
@@ -357,7 +357,7 @@ go -C cli build -o ../dist/dialtone-cli ./cmd/dialtone
 ./dist/dialtone-cli build
 
 # 2. Authorize the plugin in a channel manifest and install it
-./dist/dialtone-cli runtime -- channel create ops --allow shell,task,agent --json
+./dist/dialtone-cli runtime -- channel create ops --allow shell,agent --json
 ./dist/dialtone-cli runtime -- install shell --json
 ./dist/dialtone-cli runtime -- plugin list --json
 
@@ -385,9 +385,11 @@ go -C cli build -o ../dist/dialtone-cli ./cmd/dialtone
 ./dist/dialtone-cli runtime -- shell kill work --node node-beta
 ```
 
-### Example 2: Standalone executable plugin (`task`)
+### Example 2: Standalone executable plugin (`task`, deprecated Dec 6 2026)
 
-Standalone plugins such as `task` (`timcash/dialtone-task`, protocol `dialtone/task/1`) compile to their own executable binary (`dialtone-task` / `dialtone-task.exe`) and plug into Dialtone via call-time CLI dispatch, SHA-256 verification, and per-channel derived keys.
+> **Deprecated (Dec 6 2026):** The `dialtone-task` plugin (`timcash/dialtone-task`, protocol `dialtone/task/1`) and old task-runner workflow were deprecated and disabled on all nodes on Dec 6 2026. The layout and manifest format below are retained as a historical reference for standalone `blob-binary` plugins (active standalone plugins include `dialtone-logs` and `dialtone-agent`).
+
+Standalone `blob-binary` plugins compile to their own executable binary (`dialtone-<name>` / `dialtone-<name>.exe`) and plug into Dialtone via call-time CLI dispatch, SHA-256 verification, and per-channel derived keys. Historically, `task` (`timcash/dialtone-task`, protocol `dialtone/task/1`) used the following layout:
 
 **Directory layout**
 
@@ -488,8 +490,8 @@ Plugins that run as long-lived background workers, such as `agent` (`timcash/dia
 **How `agent` joins a channel and coordinates with the daemon**
 
 - `dialtone` injects `DIALTONE_CHANNEL_ID`, `DIALTONE_CHANNEL_PLUGIN_KEY` (derived via HKDF-SHA256 `dialtone/plugin-key/v1/agent`), and `DIALTONE_CHANNEL_DATA_DIR`.
-- The plugin queries `GET $DIALTONE_API/api/channels` (see [`docs/api-channels.md`](docs/api-channels.md)) to inspect joined channels, verify `manifest.signature_valid`, and locate the channel's `task` RPC address (`plugins.task.rpc_addr`).
-- To have the `dialtone up` daemon supervise plugins per joined channel automatically, add `"managed_plugins": ["task", "agent"]` to `~/.dialtone/config.json`. Start and supervision are enforced fail-closed against `manifest.json`: if a higher-`seq` signed manifest denies `agent`, the daemon stops it immediately.
+- The plugin queries `GET $DIALTONE_API/api/channels` (see [`docs/api-channels.md`](docs/api-channels.md)) to inspect joined channels and verify `manifest.signature_valid` (historically also reading `plugins.task.rpc_addr` before `dialtone-task` was deprecated on Dec 6 2026).
+- To have the `dialtone up` daemon supervise plugins per joined channel automatically, add `"managed_plugins": ["agent"]` to `~/.dialtone/config.json` (`task` was deprecated and disabled on all nodes on Dec 6 2026). Start and supervision are enforced fail-closed against `manifest.json`: if a higher-`seq` signed manifest denies `agent`, the daemon stops it immediately.
 
 ## 7. Architecture & Domain Language
 
@@ -517,4 +519,4 @@ Every concept in Dialtone has **one word** across CLI, code, API, HUD, and docs 
 - [`docs/plugins.md`](docs/plugins.md) - Blob-backed plugins and cross-OS persistent terminal sessions (`dialtone shell`)
 - [`docs/plugins-hot-load.md`](docs/plugins-hot-load.md) - Call-time CLI plugin dispatch, `dialtone.plugin.v1` manifest schema, and zero-restart hot updates
 - [`docs/api-channels.md`](docs/api-channels.md) - Channel HTTP API contract (`GET /api/channels`, `/api/channel/manifest`, `/api/channel/log`, `managed_plugins`)
-- [`docs/MIGRATION-metal-channel-scope.md`](docs/MIGRATION-metal-channel-scope.md) - Channel-scoped plugin migration runbook and verification gates
+- [`docs/MIGRATION-metal-channel-scope.md`](docs/MIGRATION-metal-channel-scope.md) - Historical channel-scoped plugin migration runbook (pre-dates the Dec 6 2026 deprecation of `dialtone-task`)

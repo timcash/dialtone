@@ -1,5 +1,7 @@
 # Channel-Scoped Plugins, Blobs, Agent Workers, and Logs: Architecture Review and Design
 
+> **HISTORICAL REVIEW (Dec 6 2026):** The `dialtone-task` plugin and old task-runner system described in this review were deprecated and disabled on all nodes on Dec 6 2026. Sections covering `dialtone-task` are retained for historical context only; channel manifests, encrypted channel logs, `ChannelBlobsProtocol`, and per-channel plugin key derivation remain current.
+
 - Task ID: `t-1a21a7ada23-434d905d`
 - Owner: Tim | Orchestrator: Grok Bot
 - Requested agent spec: provider `openai`, model `astra`, effort `high`, node `node-win`

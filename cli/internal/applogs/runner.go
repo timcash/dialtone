@@ -499,7 +499,7 @@ func Run(ctx context.Context, env Env, opts Options, stdout, stderr io.Writer) i
 
 	spec, ok := ResolveApp(opts.App)
 	if !ok {
-		_, _ = fmt.Fprintf(stderr, "dialtone logs: unknown app %q\nValid apps: %s (aliases: codex -> chatgpt, antigravity-cli -> agy)\n", opts.App, strings.Join(ValidAppNames(), ", "))
+		_, _ = fmt.Fprintf(stderr, "dialtone logs: unknown app %q\nValid apps: %s (aliases: %s)\n", opts.App, strings.Join(ValidAppNames(), ", "), strings.Join(ValidAppAliases(), ", "))
 		return 2
 	}
 
@@ -602,7 +602,7 @@ func runRemoteNode(ctx context.Context, opts Options, stdout, stderr io.Writer) 
 			return 2
 		}
 		if _, ok := ResolveApp(opts.App); !ok {
-			_, _ = fmt.Fprintf(stderr, "dialtone logs: unknown app %q\nValid apps: %s\n", opts.App, strings.Join(ValidAppNames(), ", "))
+			_, _ = fmt.Fprintf(stderr, "dialtone logs: unknown app %q\nValid apps: %s (aliases: %s)\n", opts.App, strings.Join(ValidAppNames(), ", "), strings.Join(ValidAppAliases(), ", "))
 			return 2
 		}
 	}

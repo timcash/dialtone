@@ -251,7 +251,7 @@ var Apps = []AppSpec{
 	{
 		Name:        "dialtone-task",
 		Category:    "cli",
-		Description: "Dialtone task server logs",
+		Description: "Dialtone task server logs (deprecated Dec 6 2026; retained for reading historical logs)",
 		Format:      FormatPlain,
 		DarwinPaths: []PathRule{
 			{Template: "~/.dialtone/plugins/task", Recursive: false, Extensions: logOnlyExts},
@@ -284,6 +284,93 @@ var Apps = []AppSpec{
 		WindowsInstalledDirs: []string{`%USERPROFILE%\.dialtone`},
 		LinuxInstalledDirs:   []string{"~/.dialtone"},
 	},
+	{
+		Name:        "adb",
+		Aliases:     []string{"logcat"},
+		Category:    "cli",
+		Description: "Android / Quest adb logcat capture logs",
+		Format:      FormatPlain,
+		DarwinPaths: []PathRule{
+			{Template: "~/agy-jobs/*/logcat*.txt", Recursive: false, Extensions: logAndTxtExts},
+			{Template: "~/agy-jobs/*/logcat*.log", Recursive: false, Extensions: logAndTxtExts},
+			{Template: "~/agy-jobs/*/adb*.txt", Recursive: false, Extensions: logAndTxtExts},
+			{Template: "~/agy-jobs/*/adb*.log", Recursive: false, Extensions: logAndTxtExts},
+			{Template: "~/agy-jobs/*/logs/logcat*.txt", Recursive: false, Extensions: logAndTxtExts},
+			{Template: "~/agy-jobs/*/logs/logcat*.log", Recursive: false, Extensions: logAndTxtExts},
+			{Template: "~/.dialtone/logs/adb", Recursive: false, Extensions: logAndTxtExts},
+		},
+		WindowsPaths: []PathRule{
+			{Template: `%USERPROFILE%\agy-jobs\*\logcat*.txt`, Recursive: false, Extensions: logAndTxtExts},
+			{Template: `%USERPROFILE%\agy-jobs\*\logcat*.log`, Recursive: false, Extensions: logAndTxtExts},
+			{Template: `%USERPROFILE%\agy-jobs\*\adb*.txt`, Recursive: false, Extensions: logAndTxtExts},
+			{Template: `%USERPROFILE%\agy-jobs\*\adb*.log`, Recursive: false, Extensions: logAndTxtExts},
+			{Template: `%USERPROFILE%\agy-jobs\*\logs\logcat*.txt`, Recursive: false, Extensions: logAndTxtExts},
+			{Template: `%USERPROFILE%\agy-jobs\*\logs\logcat*.log`, Recursive: false, Extensions: logAndTxtExts},
+			{Template: `%USERPROFILE%\.dialtone\logs\adb`, Recursive: false, Extensions: logAndTxtExts},
+		},
+		LinuxPaths: []PathRule{
+			{Template: "~/agy-jobs/*/logcat*.txt", Recursive: false, Extensions: logAndTxtExts},
+			{Template: "~/agy-jobs/*/logcat*.log", Recursive: false, Extensions: logAndTxtExts},
+			{Template: "~/agy-jobs/*/adb*.txt", Recursive: false, Extensions: logAndTxtExts},
+			{Template: "~/agy-jobs/*/adb*.log", Recursive: false, Extensions: logAndTxtExts},
+			{Template: "~/agy-jobs/*/logs/logcat*.txt", Recursive: false, Extensions: logAndTxtExts},
+			{Template: "~/agy-jobs/*/logs/logcat*.log", Recursive: false, Extensions: logAndTxtExts},
+			{Template: "~/.dialtone/logs/adb", Recursive: false, Extensions: logAndTxtExts},
+		},
+		DarwinInstalledDirs:  []string{"~/agy-jobs/*/logcat*.txt", "~/agy-jobs/*/logcat*.log", "~/agy-jobs/*/adb*.txt", "~/agy-jobs/*/adb*.log", "~/.dialtone/logs/adb"},
+		WindowsInstalledDirs: []string{`%USERPROFILE%\agy-jobs\*\logcat*.txt`, `%USERPROFILE%\agy-jobs\*\logcat*.log`, `%USERPROFILE%\agy-jobs\*\adb*.txt`, `%USERPROFILE%\agy-jobs\*\adb*.log`, `%USERPROFILE%\.dialtone\logs\adb`},
+		LinuxInstalledDirs:   []string{"~/agy-jobs/*/logcat*.txt", "~/agy-jobs/*/logcat*.log", "~/agy-jobs/*/adb*.txt", "~/agy-jobs/*/adb*.log", "~/.dialtone/logs/adb"},
+	},
+	{
+		Name:        "sim-serve",
+		Category:    "cli",
+		Description: "metaquest-robot sim-serve stdout/stderr logs",
+		Format:      FormatPlain,
+		DarwinPaths: []PathRule{
+			{Template: "~/agy-jobs/*/sim-serve*.log", Recursive: false, Extensions: logAndTxtExts},
+			{Template: "~/agy-jobs/*/sim-serve*.txt", Recursive: false, Extensions: logAndTxtExts},
+			{Template: "~/agy-jobs/*/logs/sim-serve*.log", Recursive: false, Extensions: logAndTxtExts},
+			{Template: "~/.dialtone/logs/sim-serve", Recursive: false, Extensions: logAndTxtExts},
+		},
+		WindowsPaths: []PathRule{
+			{Template: `%USERPROFILE%\agy-jobs\*\sim-serve*.log`, Recursive: false, Extensions: logAndTxtExts},
+			{Template: `%USERPROFILE%\agy-jobs\*\sim-serve*.txt`, Recursive: false, Extensions: logAndTxtExts},
+			{Template: `%USERPROFILE%\agy-jobs\*\logs\sim-serve*.log`, Recursive: false, Extensions: logAndTxtExts},
+			{Template: `%USERPROFILE%\.dialtone\logs\sim-serve`, Recursive: false, Extensions: logAndTxtExts},
+		},
+		LinuxPaths: []PathRule{
+			{Template: "~/agy-jobs/*/sim-serve*.log", Recursive: false, Extensions: logAndTxtExts},
+			{Template: "~/agy-jobs/*/sim-serve*.txt", Recursive: false, Extensions: logAndTxtExts},
+			{Template: "~/agy-jobs/*/logs/sim-serve*.log", Recursive: false, Extensions: logAndTxtExts},
+			{Template: "~/.dialtone/logs/sim-serve", Recursive: false, Extensions: logAndTxtExts},
+		},
+		DarwinInstalledDirs:  []string{"~/agy-jobs/*/sim-serve*.log", "~/agy-jobs/*/sim-serve*.txt", "~/.dialtone/logs/sim-serve"},
+		WindowsInstalledDirs: []string{`%USERPROFILE%\agy-jobs\*\sim-serve*.log`, `%USERPROFILE%\agy-jobs\*\sim-serve*.txt`, `%USERPROFILE%\.dialtone\logs\sim-serve`},
+		LinuxInstalledDirs:   []string{"~/agy-jobs/*/sim-serve*.log", "~/agy-jobs/*/sim-serve*.txt", "~/.dialtone/logs/sim-serve"},
+	},
+	{
+		Name:        "metaquest-robot",
+		Category:    "cli",
+		Description: "metaquest-robot per-run logs",
+		Format:      FormatPlain,
+		DarwinPaths: []PathRule{
+			{Template: "~/agy-jobs/*/metaquest-robot/logs", Recursive: true, Extensions: logAndTxtExts},
+			{Template: "~/metaquest-robot/logs", Recursive: true, Extensions: logAndTxtExts},
+		},
+		WindowsPaths: []PathRule{
+			{Template: `%USERPROFILE%\agy-jobs\*\metaquest-robot\logs`, Recursive: true, Extensions: logAndTxtExts},
+			{Template: `%USERPROFILE%\metaquest-robot\logs`, Recursive: true, Extensions: logAndTxtExts},
+			{Template: `%LOCALAPPDATA%\metaquest-robot\logs`, Recursive: true, Extensions: logAndTxtExts},
+		},
+		LinuxPaths: []PathRule{
+			{Template: "~/agy-jobs/*/metaquest-robot/logs", Recursive: true, Extensions: logAndTxtExts},
+			{Template: "~/metaquest-robot/logs", Recursive: true, Extensions: logAndTxtExts},
+			{Template: "~/.local/share/metaquest-robot/logs", Recursive: true, Extensions: logAndTxtExts},
+		},
+		DarwinInstalledDirs:  []string{"~/agy-jobs/*/metaquest-robot", "~/metaquest-robot"},
+		WindowsInstalledDirs: []string{`%USERPROFILE%\agy-jobs\*\metaquest-robot`, `%USERPROFILE%\metaquest-robot`, `%LOCALAPPDATA%\metaquest-robot`},
+		LinuxInstalledDirs:   []string{"~/agy-jobs/*/metaquest-robot", "~/metaquest-robot", "~/.local/share/metaquest-robot"},
+	},
 }
 
 // ResolveApp looks up an AppSpec by canonical name or alias (case-insensitive).
@@ -302,11 +389,22 @@ func ResolveApp(name string) (*AppSpec, bool) {
 	return nil, false
 }
 
-// ValidAppNames returns all canonical app names (with aliases noted if requested).
+// ValidAppNames returns all canonical app names.
 func ValidAppNames() []string {
 	out := make([]string, 0, len(Apps))
 	for _, a := range Apps {
 		out = append(out, a.Name)
+	}
+	return out
+}
+
+// ValidAppAliases returns human-readable "alias -> canonical" entries for all registered aliases.
+func ValidAppAliases() []string {
+	var out []string
+	for _, a := range Apps {
+		for _, alias := range a.Aliases {
+			out = append(out, alias+" -> "+a.Name)
+		}
 	}
 	return out
 }
