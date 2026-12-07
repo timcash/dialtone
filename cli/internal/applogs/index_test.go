@@ -251,7 +251,7 @@ func TestCaptureMetadataProviderModelAndTimestamps(t *testing.T) {
 	blobs := newFakeBlobStore()
 	indexDir := filepath.Join(home, ".dialtone", "logs-index")
 
-	opts, err := ParseArgs([]string{"capture", "--apps", "all", "-n", "200", "--host", "legion", "--index-dir", indexDir})
+	opts, err := ParseArgs([]string{"capture", "--apps", "all", "-n", "200", "--host", "node-a", "--index-dir", indexDir})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -275,8 +275,8 @@ func TestCaptureMetadataProviderModelAndTimestamps(t *testing.T) {
 	byApp := map[string]ChunkRecord{}
 	for _, r := range recs {
 		byApp[r.App] = r
-		if r.Host != "legion" {
-			t.Fatalf("expected host legion, got %q", r.Host)
+		if r.Host != "node-a" {
+			t.Fatalf("expected host node-a, got %q", r.Host)
 		}
 		if r.SHA256 == "" || len(r.SHA256) != 64 {
 			t.Fatalf("invalid sha256 for %s: %q", r.App, r.SHA256)
@@ -378,20 +378,20 @@ func TestCaptureDryRunAndLoopMode(t *testing.T) {
 func TestIndexPublishImportSyncQueryAndFetch(t *testing.T) {
 	sharedBlobs := newFakeBlobStore()
 
-	// Node A (legion) captures claude-code and agy
+	// Node A captures claude-code and agy
 	homeA := t.TempDir()
 	ccDir := filepath.Join(homeA, ".claude", "projects", "p1")
 	agyDir := filepath.Join(homeA, ".gemini", "antigravity-cli")
 	_ = os.MkdirAll(ccDir, 0o755)
 	_ = os.MkdirAll(agyDir, 0o755)
-	_ = os.WriteFile(filepath.Join(ccDir, "s1.jsonl"), []byte(`{"timestamp":"2026-12-06T22:00:00Z","type":"assistant","message":{"model":"claude-sonnet-4-6","content":[{"type":"text","text":"legion claude ok"}]}}`+"\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(agyDir, "cli.log"), []byte("2026-12-06T23:00:00Z model=gemini-4-neon-high legion agy ok\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(ccDir, "s1.jsonl"), []byte(`{"timestamp":"2026-12-06T22:00:00Z","type":"assistant","message":{"model":"claude-sonnet-4-6","content":[{"type":"text","text":"node-a claude ok"}]}}`+"\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(agyDir, "cli.log"), []byte("2026-12-06T23:00:00Z model=gemini-4-neon-high node-a agy ok\n"), 0o644)
 
 	envA := Env{GOOS: "linux", HomeDir: homeA}
 	indexA := filepath.Join(homeA, ".dialtone", "logs-index")
 	now := time.Date(2026, 12, 6, 23, 30, 0, 0, time.UTC)
 
-	capOptsA, _ := ParseArgs([]string{"capture", "--apps", "claude-code,agy", "--host", "legion", "--index-dir", indexA})
+	capOptsA, _ := ParseArgs([]string{"capture", "--apps", "claude-code,agy", "--host", "node-a", "--index-dir", indexA})
 	capOptsA.BlobClient = sharedBlobs
 	capOptsA.NowFunc = func() time.Time { return now }
 	var out, errBuf bytes.Buffer
@@ -400,7 +400,7 @@ func TestIndexPublishImportSyncQueryAndFetch(t *testing.T) {
 	}
 
 	// Node A publishes manifest ticket
-	pubOpts, _ := ParseArgs([]string{"index", "publish", "--host", "legion", "--index-dir", indexA})
+	pubOpts, _ := ParseArgs([]string{"index", "publish", "--host", "node-a", "--index-dir", indexA})
 	pubOpts.BlobClient = sharedBlobs
 	pubOpts.NowFunc = func() time.Time { return now }
 	out.Reset()
@@ -413,15 +413,15 @@ func TestIndexPublishImportSyncQueryAndFetch(t *testing.T) {
 		t.Fatalf("unexpected manifest ticket: %q", manifestTicket)
 	}
 
-	// Node B (rosie) captures its own codex-cli log and imports legion's manifest
+	// Node B captures its own codex-cli log and imports node-a's manifest
 	homeB := t.TempDir()
 	codexDir := filepath.Join(homeB, ".codex", "log")
 	_ = os.MkdirAll(codexDir, 0o755)
-	_ = os.WriteFile(filepath.Join(codexDir, "codex.log"), []byte("2026-12-06T18:00:00Z INFO model=gpt-5 rosie codex ok\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(codexDir, "codex.log"), []byte("2026-12-06T18:00:00Z INFO model=gpt-5 node-b codex ok\n"), 0o644)
 	envB := Env{GOOS: "darwin", HomeDir: homeB}
 	indexB := filepath.Join(homeB, ".dialtone", "logs-index")
 
-	capOptsB, _ := ParseArgs([]string{"capture", "--apps", "codex-cli", "--host", "rosie", "--index-dir", indexB})
+	capOptsB, _ := ParseArgs([]string{"capture", "--apps", "codex-cli", "--host", "node-b", "--index-dir", indexB})
 	capOptsB.BlobClient = sharedBlobs
 	capOptsB.NowFunc = func() time.Time { return now }
 	out.Reset()
@@ -452,14 +452,14 @@ func TestIndexPublishImportSyncQueryAndFetch(t *testing.T) {
 		t.Fatalf("expected deduplication on re-import, got: %q", out.String())
 	}
 
-	// Test index sync --node legion on Node C
+	// Test index sync --node node-a on Node C
 	homeC := t.TempDir()
 	envC := Env{GOOS: "linux", HomeDir: homeC}
 	indexC := filepath.Join(homeC, ".dialtone", "logs-index")
-	syncOpts, _ := ParseArgs([]string{"index", "sync", "--node", "legion", "--index-dir", indexC})
+	syncOpts, _ := ParseArgs([]string{"index", "sync", "--node", "node-a", "--index-dir", indexC})
 	syncOpts.BlobClient = sharedBlobs
 	syncOpts.ExecRunner = func(_ context.Context, _ string, args []string, stdout, _ io.Writer) error {
-		if !strings.Contains(strings.Join(args, " "), "exec --node legion -- dialtone logs index publish") {
+		if !strings.Contains(strings.Join(args, " "), "exec --node node-a -- dialtone logs index publish") {
 			return fmt.Errorf("unexpected sync exec args: %v", args)
 		}
 		_, _ = fmt.Fprintln(stdout, manifestTicket)
@@ -495,18 +495,18 @@ func TestIndexPublishImportSyncQueryAndFetch(t *testing.T) {
 	}
 
 	// Query by provider + host + limit + sort
-	qOpts2, _ := ParseArgs([]string{"query", "--host", "legion", "--provider", "google", "--model", "neon", "--sort", "provider", "--limit", "1", "--index-dir", indexB})
+	qOpts2, _ := ParseArgs([]string{"query", "--host", "node-a", "--provider", "google", "--model", "neon", "--sort", "provider", "--limit", "1", "--index-dir", indexB})
 	qOpts2.NowFunc = func() time.Time { return now }
 	out.Reset()
 	errBuf.Reset()
 	if code := Run(context.Background(), envB, qOpts2, &out, &errBuf); code != 0 {
 		t.Fatalf("query table failed: %d %s", code, errBuf.String())
 	}
-	if !strings.Contains(out.String(), "gemini-4-neon-high") || !strings.Contains(out.String(), "legion") {
+	if !strings.Contains(out.String(), "gemini-4-neon-high") || !strings.Contains(out.String(), "node-a") {
 		t.Fatalf("query table missing expected row:\n%s", out.String())
 	}
 
-	// Fetch from Node B using 12-char sha256 prefix of legion's agy chunk
+	// Fetch from Node B using 12-char sha256 prefix of node-a's agy chunk
 	agySHA := gotRecs[0].SHA256
 	fetchOpts, _ := ParseArgs([]string{"fetch", agySHA[:12], "--index-dir", indexB})
 	fetchOpts.BlobClient = sharedBlobs
@@ -515,7 +515,7 @@ func TestIndexPublishImportSyncQueryAndFetch(t *testing.T) {
 	if code := Run(context.Background(), envB, fetchOpts, &out, &errBuf); code != 0 {
 		t.Fatalf("fetch by prefix failed: %d %s", code, errBuf.String())
 	}
-	if !strings.Contains(out.String(), "legion agy ok") {
+	if !strings.Contains(out.String(), "node-a agy ok") {
 		t.Fatalf("fetch content mismatch: %q", out.String())
 	}
 
@@ -527,7 +527,7 @@ func TestIndexPublishImportSyncQueryAndFetch(t *testing.T) {
 	if code := Run(context.Background(), envB, fetchTicketOpts, &out, &errBuf); code != 0 {
 		t.Fatalf("fetch by ticket failed: %d %s", code, errBuf.String())
 	}
-	if !strings.Contains(out.String(), "legion claude ok") {
+	if !strings.Contains(out.String(), "node-a claude ok") {
 		t.Fatalf("fetch by ticket content mismatch: %q", out.String())
 	}
 }
