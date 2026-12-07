@@ -331,7 +331,14 @@ fn resolve_shell(
                     "C:\\Program Files\\Git\\usr\\bin\\bash.exe",
                 ]
             } else {
-                &["bash", "/bin/bash", "/usr/bin/bash", "sh", "/bin/sh"]
+                &[
+                    "bash",
+                    "/bin/bash",
+                    "/usr/bin/bash",
+                    "sh",
+                    "/bin/sh",
+                    "/system/bin/sh",
+                ]
             };
             let exe = find_executable(candidates, path_override)
                 .ok_or_else(|| "bash executable not found on this host".to_string())?;
