@@ -579,7 +579,9 @@ mod tests {
             admin: true,
             admin_lease: Some(lease),
         };
-        let resp = remote(&client_ep, server_ep.id(), &with_lease).await.unwrap();
+        let resp = remote(&client_ep, server_ep.id(), &with_lease)
+            .await
+            .unwrap();
         assert_eq!(resp.exit_code, 0);
         assert!(
             resp.stdout.trim().contains('1'),
@@ -588,7 +590,9 @@ mod tests {
         );
 
         // 3) Replaying the same one-shot lease MUST fail.
-        assert!(remote(&client_ep, server_ep.id(), &with_lease).await.is_err());
+        assert!(remote(&client_ep, server_ep.id(), &with_lease)
+            .await
+            .is_err());
 
         client_ep.close().await;
         let _ = router.shutdown().await;

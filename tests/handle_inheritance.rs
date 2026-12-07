@@ -3,52 +3,50 @@
 mod common;
 
 use std::fs;
+#[cfg(windows)]
 use std::net::TcpListener;
+#[cfg(windows)]
 use std::process::{Command, Stdio};
+#[cfg(windows)]
 use std::time::{Duration, Instant};
 
-use common::{TempDir, BIN};
+use common::TempDir;
+#[cfg(windows)]
+use common::BIN;
 
+#[cfg(windows)]
 struct PidGuard {
     pid: Option<u32>,
 }
 
+#[cfg(windows)]
 impl PidGuard {
     fn new(pid: u32) -> Self {
         Self { pid: Some(pid) }
     }
 }
 
+#[cfg(windows)]
 impl Drop for PidGuard {
     fn drop(&mut self) {
         if let Some(pid) = self.pid.take() {
-            #[cfg(windows)]
-            {
-                let _ = Command::new("taskkill")
-                    .args(["/F", "/T", "/PID", &pid.to_string()])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .output();
-            }
-            #[cfg(unix)]
-            {
-                let _ = Command::new("kill")
-                    .args(["-9", &pid.to_string()])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .output();
-            }
+            let _ = Command::new("taskkill")
+                .args(["/F", "/T", "/PID", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .output();
         }
     }
 }
 
+#[cfg(windows)]
 fn free_loopback_addr() -> String {
     let ln = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
     ln.local_addr().unwrap().to_string()
 }
 
+#[cfg(windows)]
 fn wait_for_pid_file(path: &std::path::Path, timeout: Duration) -> u32 {
     let start = Instant::now();
     while start.elapsed() < timeout {
@@ -64,6 +62,7 @@ fn wait_for_pid_file(path: &std::path::Path, timeout: Duration) -> u32 {
     panic!("timed out waiting for child pid file {}", path.display());
 }
 
+#[cfg(windows)]
 fn wait_for_http(addr: &str, timeout: Duration) {
     let start = Instant::now();
     while start.elapsed() < timeout {

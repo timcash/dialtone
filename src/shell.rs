@@ -1117,7 +1117,9 @@ impl ShellHandler {
             return None;
         }
         let Some(lease) = lease_opt else {
-            return Some("admin shell requires an Ed25519-signed email approval lease (--admin)".to_string());
+            return Some(
+                "admin shell requires an Ed25519-signed email approval lease (--admin)".to_string(),
+            );
         };
         if let Err(err) = self.verifier.verify_and_consume(
             lease,

@@ -1790,11 +1790,10 @@ fn request_admin_lease_via_auth(
     let auth_bin = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(|h| {
-            let p = PathBuf::from(h).join(".local").join("bin").join(if cfg!(windows) {
-                "auth.exe"
-            } else {
-                "auth"
-            });
+            let p = PathBuf::from(h)
+                .join(".local")
+                .join("bin")
+                .join(if cfg!(windows) { "auth.exe" } else { "auth" });
             if p.is_file() {
                 p.to_string_lossy().to_string()
             } else {
@@ -1804,7 +1803,9 @@ fn request_admin_lease_via_auth(
         .unwrap_or_else(|| "auth".to_string());
 
     let mut cmd = std::process::Command::new(&auth_bin);
-    cmd.args(["admin", "request", "--target", target, "--action", action, "--json"]);
+    cmd.args([
+        "admin", "request", "--target", target, "--action", action, "--json",
+    ]);
     if !command.is_empty() {
         cmd.args(["--command", command]);
     }

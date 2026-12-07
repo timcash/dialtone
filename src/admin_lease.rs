@@ -41,7 +41,7 @@ pub struct AdminLease {
 }
 
 impl AdminLease {
-    /// Deterministic canonical payload signed by Ed25519 across Worker, Go `auth`, and Rust `dialtone`.
+    /// Deterministic canonical payload signed by Ed25519 across the approver service, Go `auth`, and Rust `dialtone`.
     pub fn canonical_string(&self) -> String {
         format!(
             "{}|{}|{}|{}|{}|{}|{}|{}|{}",
@@ -106,8 +106,9 @@ impl AdminLeaseVerifier {
     }
 
     pub fn from_state_dir(state_dir: Option<&Path>) -> Self {
-        let key = load_approver_pubkey(state_dir)
-            .unwrap_or_else(|_| parse_approver_pubkey(DEFAULT_APPROVER_PUBKEY_HEX).expect("valid default pubkey"));
+        let key = load_approver_pubkey(state_dir).unwrap_or_else(|_| {
+            parse_approver_pubkey(DEFAULT_APPROVER_PUBKEY_HEX).expect("valid default pubkey")
+        });
         Self::new(key)
     }
 
@@ -178,7 +179,10 @@ impl AdminLeaseVerifier {
             .map_err(|_| "admin lease signature must be 64 bytes".to_string())?;
         let canonical = lease.canonical_string();
         self.approver_pubkey
-            .verify(canonical.as_bytes(), &iroh::Signature::from_bytes(&sig_bytes))
+            .verify(
+                canonical.as_bytes(),
+                &iroh::Signature::from_bytes(&sig_bytes),
+            )
             .map_err(|_| "admin lease Ed25519 signature verification failed".to_string())?;
 
         if lease.mode == "once" {
@@ -257,7 +261,7 @@ mod tests {
                 schema: ADMIN_LEASE_SCHEMA.to_string(),
                 nonce: "nonce-win".to_string(),
                 caller_id: "peer-abc".to_string(),
-                target: "rosie".to_string(),
+                target: "node-alpha".to_string(),
                 action: "any".to_string(),
                 mode: "window".to_string(),
                 cmd_sha256: String::new(),
@@ -268,13 +272,20 @@ mod tests {
             },
         );
         assert!(verifier
-            .verify_and_consume(&lease, "peer-abc", "rosie", "exec", "whoami", now + 10)
+            .verify_and_consume(&lease, "peer-abc", "node-alpha", "exec", "whoami", now + 10)
             .is_ok());
         assert!(verifier
-            .verify_and_consume(&lease, "peer-abc", "rosie", "shell", "", now + 20)
+            .verify_and_consume(&lease, "peer-abc", "node-alpha", "shell", "", now + 20)
             .is_ok());
         assert!(verifier
-            .verify_and_consume(&lease, "peer-abc", "rosie", "exec", "whoami", now + 901)
+            .verify_and_consume(
+                &lease,
+                "peer-abc",
+                "node-alpha",
+                "exec",
+                "whoami",
+                now + 901
+            )
             .is_err());
     }
 }
