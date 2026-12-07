@@ -11,8 +11,28 @@ import (
 	"time"
 
 	"github.com/timcash/dialtone/cli/internal/config"
+	"github.com/timcash/dialtone/cli/internal/pathdoctor"
 	"github.com/timcash/dialtone/cli/internal/repair"
 )
+
+var newPathDoctorStore = pathdoctor.NewOSStore
+
+const doctorUsageText = `Usage:
+  dialtone doctor [--node <name>] [--json]
+  dialtone doctor path [--fix] [--dry-run] [--json]
+
+Subcommands:
+  path       Check known tool folders against User PATH and process PATH (Windows --fix appends missing folders to HKCU\Environment)
+`
+
+const doctorPathUsageText = `Usage:
+  dialtone doctor path [--fix] [--dry-run] [--json]
+
+Flags:
+  --fix      On Windows, back up HKCU\Environment Path and append missing existing tool folders as REG_EXPAND_SZ
+  --dry-run  Print the planned User PATH change without writing a backup or modifying the registry
+  --json     Output structured JSON report
+`
 
 type doctorCheck struct {
 	Name       string `json:"name"`
@@ -32,7 +52,14 @@ type doctorReport struct {
 	Suggestion string        `json:"suggestion,omitempty"`
 }
 
-func runDoctor(cfg *config.Config, args []string, stdout, _ io.Writer) error {
+func runDoctor(cfg *config.Config, args []string, stdout, stderr io.Writer) error {
+	if len(args) > 0 && args[0] == "path" {
+		return runDoctorPath(args[1:], stdout, stderr)
+	}
+	if isHelpArg(args) {
+		_, _ = io.WriteString(stdout, doctorUsageText)
+		return nil
+	}
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	node := fs.String("node", "", "target node name (defaults to local node)")
@@ -154,5 +181,38 @@ func runDoctor(cfg *config.Config, args []string, stdout, _ io.Writer) error {
 	if !healthy {
 		return &exitCodeError{code: 1}
 	}
+	return nil
+}
+
+func runDoctorPath(args []string, stdout, _ io.Writer) error {
+	if isHelpArg(args) {
+		_, _ = io.WriteString(stdout, doctorPathUsageText)
+		return nil
+	}
+	fs := flag.NewFlagSet("doctor path", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fix := fs.Bool("fix", false, "append missing existing tool folders to Windows User PATH (HKCU\\Environment)")
+	dryRun := fs.Bool("dry-run", false, "print planned User PATH changes without modifying anything")
+	asJSON := fs.Bool("json", false, "output structured JSON report")
+	if err := parseFlexibleFlags(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected arguments for 'doctor path': %s", strings.Join(fs.Args(), " "))
+	}
+
+	rep, err := pathdoctor.Run(newPathDoctorStore(), pathdoctor.Options{
+		Fix:    *fix,
+		DryRun: *dryRun,
+	})
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(rep)
+	}
+	pathdoctor.FormatReport(stdout, rep)
 	return nil
 }

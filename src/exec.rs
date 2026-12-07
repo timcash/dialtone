@@ -5,6 +5,8 @@
 //! admits only allowlisted peers (or channel members on an open channel), and the QUIC
 //! handshake cryptographically authenticates the remote NodeId.
 
+use std::collections::HashSet;
+use std::ffi::OsString;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -87,7 +89,218 @@ fn clamp_timeout(timeout_secs: Option<u64>) -> Duration {
     Duration::from_secs(secs)
 }
 
-fn resolve_shell(shell: Shell) -> Result<(&'static str, String, Vec<&'static str>), String> {
+/// Source of Machine and User PATH strings from the Windows registry.
+/// Injectable so tests can verify PATH refresh logic without touching the real registry.
+pub trait WindowsPathSource {
+    fn machine_path(&self) -> Option<String>;
+    fn user_path(&self) -> Option<String>;
+}
+
+fn normalize_windows_path_entry(entry: &str) -> String {
+    let mut s = entry.trim();
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        s = s[1..s.len() - 1].trim();
+    }
+    if s.is_empty() {
+        return String::new();
+    }
+    let mut normalized = s.replace('/', "\\");
+    let is_unc = normalized.starts_with("\\\\");
+    while normalized.contains("\\\\") {
+        normalized = normalized.replace("\\\\", "\\");
+    }
+    if is_unc {
+        normalized.insert(0, '\\');
+    }
+    while normalized.len() > 1 && normalized.ends_with('\\') {
+        let bytes = normalized.as_bytes();
+        if bytes.len() == 3 && bytes[1] == b':' {
+            break;
+        }
+        normalized.pop();
+    }
+    normalized.to_ascii_lowercase()
+}
+
+/// Merge the daemon's PATH with Machine and User registry PATH values on Windows.
+/// Keeps daemon entries first, preserves order, drops empty entries, and deduplicates
+/// case-insensitively with normalized separators and trailing backslashes.
+pub fn merge_windows_paths(
+    daemon_path: &str,
+    machine_path: Option<&str>,
+    user_path: Option<&str>,
+) -> String {
+    let mut seen = HashSet::new();
+    let mut merged = Vec::new();
+    for raw in [Some(daemon_path), machine_path, user_path]
+        .into_iter()
+        .flatten()
+    {
+        for part in raw.split(';') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() || trimmed == "\"\"" {
+                continue;
+            }
+            let key = normalize_windows_path_entry(trimmed);
+            if key.is_empty() || !seen.insert(key) {
+                continue;
+            }
+            merged.push(trimmed);
+        }
+    }
+    merged.join(";")
+}
+
+/// Build the refreshed child PATH on Windows by merging daemon PATH with registry PATH values.
+pub fn build_refreshed_windows_path(daemon_path: &str, source: &dyn WindowsPathSource) -> String {
+    let machine = source.machine_path();
+    let user = source.user_path();
+    merge_windows_paths(daemon_path, machine.as_deref(), user.as_deref())
+}
+
+#[cfg(windows)]
+mod win_path {
+    use super::{build_refreshed_windows_path, WindowsPathSource};
+    use std::ptr;
+    use windows_sys::Win32::System::Environment::ExpandEnvironmentStringsW;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
+        KEY_READ, REG_EXPAND_SZ, REG_SZ,
+    };
+
+    const MACHINE_ENV_SUBKEY: &str =
+        "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment";
+    const USER_ENV_SUBKEY: &str = "Environment";
+    const PATH_VALUE_NAME: &str = "Path";
+
+    struct RegKeyGuard(HKEY);
+
+    impl Drop for RegKeyGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: self.0 is a valid HKEY opened by RegOpenKeyExW.
+                unsafe {
+                    let _ = RegCloseKey(self.0);
+                }
+            }
+        }
+    }
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn expand_environment_strings(raw: &str) -> String {
+        let wide = to_wide_null(raw);
+        // SAFETY: Query required output length with null destination pointer.
+        let needed = unsafe { ExpandEnvironmentStringsW(wide.as_ptr(), ptr::null_mut(), 0) };
+        if needed == 0 {
+            return raw.to_string();
+        }
+        let mut buf = vec![0u16; needed as usize];
+        // SAFETY: buf has room for `needed` UTF-16 code units.
+        let written = unsafe { ExpandEnvironmentStringsW(wide.as_ptr(), buf.as_mut_ptr(), needed) };
+        if written == 0 || written > needed {
+            return raw.to_string();
+        }
+        let len = (written as usize).saturating_sub(1);
+        while buf.len() > len {
+            buf.pop();
+        }
+        while buf.last() == Some(&0) {
+            buf.pop();
+        }
+        String::from_utf16_lossy(&buf)
+    }
+
+    fn read_registry_path(root: HKEY, subkey: &str, value_name: &str) -> Option<String> {
+        let subkey_w = to_wide_null(subkey);
+        let value_w = to_wide_null(value_name);
+        let mut hkey: HKEY = ptr::null_mut();
+        // SAFETY: Valid pointers and output handle slot for Win32 RegOpenKeyExW.
+        let open_rc = unsafe { RegOpenKeyExW(root, subkey_w.as_ptr(), 0, KEY_READ, &mut hkey) };
+        if open_rc != 0 || hkey.is_null() {
+            return None;
+        }
+        let _guard = RegKeyGuard(hkey);
+
+        let mut val_type: u32 = 0;
+        let mut byte_len: u32 = 0;
+        // SAFETY: Probe value type and byte length with null data buffer.
+        let probe_rc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                value_w.as_ptr(),
+                ptr::null(),
+                &mut val_type,
+                ptr::null_mut(),
+                &mut byte_len,
+            )
+        };
+        if probe_rc != 0 || byte_len == 0 {
+            return None;
+        }
+        if val_type != REG_SZ && val_type != REG_EXPAND_SZ {
+            return None;
+        }
+
+        let u16_len = (byte_len as usize).div_ceil(2);
+        let mut buf = vec![0u16; u16_len];
+        let mut actual_len = (buf.len() * 2) as u32;
+        // SAFETY: buf holds `actual_len` writable bytes for RegQueryValueExW.
+        let read_rc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                value_w.as_ptr(),
+                ptr::null(),
+                &mut val_type,
+                buf.as_mut_ptr().cast::<u8>(),
+                &mut actual_len,
+            )
+        };
+        if read_rc != 0 {
+            return None;
+        }
+        let read_u16 = (actual_len as usize / 2).min(buf.len());
+        buf.truncate(read_u16);
+        while buf.last() == Some(&0) {
+            buf.pop();
+        }
+        let value = String::from_utf16_lossy(&buf);
+        if val_type == REG_EXPAND_SZ {
+            Some(expand_environment_strings(&value))
+        } else {
+            Some(value)
+        }
+    }
+
+    struct LiveWindowsRegistryPathSource;
+
+    impl WindowsPathSource for LiveWindowsRegistryPathSource {
+        fn machine_path(&self) -> Option<String> {
+            read_registry_path(HKEY_LOCAL_MACHINE, MACHINE_ENV_SUBKEY, PATH_VALUE_NAME)
+        }
+
+        fn user_path(&self) -> Option<String> {
+            read_registry_path(HKEY_CURRENT_USER, USER_ENV_SUBKEY, PATH_VALUE_NAME)
+        }
+    }
+
+    pub fn refreshed_exec_path() -> Option<String> {
+        let daemon_path = std::env::var("PATH").unwrap_or_default();
+        let merged = build_refreshed_windows_path(&daemon_path, &LiveWindowsRegistryPathSource);
+        if merged.is_empty() {
+            None
+        } else {
+            Some(merged)
+        }
+    }
+}
+
+fn resolve_shell(
+    shell: Shell,
+    path_override: Option<&str>,
+) -> Result<(&'static str, String, Vec<&'static str>), String> {
     let effective = match shell {
         Shell::Auto => {
             if cfg!(windows) {
@@ -100,8 +313,8 @@ fn resolve_shell(shell: Shell) -> Result<(&'static str, String, Vec<&'static str
     };
     match effective {
         Shell::Powershell => {
-            let exe =
-                find_executable(&["pwsh", "powershell", "powershell.exe"]).ok_or_else(|| {
+            let exe = find_executable(&["pwsh", "powershell", "powershell.exe"], path_override)
+                .ok_or_else(|| {
                     "PowerShell executable (pwsh or powershell) not found on PATH".to_string()
                 })?;
             Ok((
@@ -120,7 +333,7 @@ fn resolve_shell(shell: Shell) -> Result<(&'static str, String, Vec<&'static str
             } else {
                 &["bash", "/bin/bash", "/usr/bin/bash", "sh", "/bin/sh"]
             };
-            let exe = find_executable(candidates)
+            let exe = find_executable(candidates, path_override)
                 .ok_or_else(|| "bash executable not found on this host".to_string())?;
             Ok(("bash", exe, vec!["-c"]))
         }
@@ -128,7 +341,7 @@ fn resolve_shell(shell: Shell) -> Result<(&'static str, String, Vec<&'static str
     }
 }
 
-fn find_executable(candidates: &[&str]) -> Option<String> {
+fn find_executable(candidates: &[&str], path_override: Option<&str>) -> Option<String> {
     for candidate in candidates {
         let p = Path::new(candidate);
         if p.is_absolute() {
@@ -137,15 +350,18 @@ fn find_executable(candidates: &[&str]) -> Option<String> {
             }
             continue;
         }
-        if let Some(found) = look_path(candidate) {
+        if let Some(found) = look_path(candidate, path_override) {
             return Some(found);
         }
     }
     None
 }
 
-fn look_path(name: &str) -> Option<String> {
-    let path_var = std::env::var_os("PATH")?;
+fn look_path(name: &str, path_override: Option<&str>) -> Option<String> {
+    let path_var: OsString = match path_override {
+        Some(raw) => OsString::from(raw),
+        None => std::env::var_os("PATH")?,
+    };
     let exts: Vec<String> = if cfg!(windows) {
         let pathext = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
         let mut list = vec![String::new()];
@@ -214,7 +430,12 @@ pub fn run_local_sync(node_name: &str, req: &ExecRequest) -> Result<ExecResponse
         }
     }
 
-    let (shell_label, exe, prefix_args) = resolve_shell(req.shell)?;
+    #[cfg(windows)]
+    let refreshed_path = win_path::refreshed_exec_path();
+    #[cfg(not(windows))]
+    let refreshed_path: Option<String> = None;
+
+    let (shell_label, exe, prefix_args) = resolve_shell(req.shell, refreshed_path.as_deref())?;
     let timeout = clamp_timeout(req.timeout_secs);
     let started = Instant::now();
 
@@ -224,6 +445,9 @@ pub fn run_local_sync(node_name: &str, req: &ExecRequest) -> Result<ExecResponse
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if let Some(ref path) = refreshed_path {
+        cmd.env("PATH", path);
+    }
     if req.admin {
         if let Some(ref lease) = req.admin_lease {
             cmd.env("DIALTONE_ADMIN_GRANTED", "1")
@@ -437,6 +661,68 @@ mod tests {
         assert_eq!(Shell::parse("pwsh").unwrap(), Shell::Powershell);
         assert_eq!(Shell::parse("ps").unwrap(), Shell::Powershell);
         assert!(Shell::parse("cmd-invalid").is_err());
+    }
+
+    #[test]
+    fn windows_path_merge_keeps_daemon_first_and_dedupes() {
+        let daemon = r#"C:\Daemon\Bin;C:\Windows\System32\;"C:\Program Files\Git\cmd""#;
+        let machine = r#"c:\windows\system32;C:\Program Files\Go\bin;;C:/Program Files/Git/cmd/"#;
+        let user = r#"C:\Users\demo\.cargo\bin;C:\Users\demo\platform-tools;c:\daemon\bin\"#;
+
+        let merged = merge_windows_paths(daemon, Some(machine), Some(user));
+        assert_eq!(
+            merged,
+            concat!(
+                r#"C:\Daemon\Bin;"#,
+                r#"C:\Windows\System32\;"#,
+                r#""C:\Program Files\Git\cmd";"#,
+                r#"C:\Program Files\Go\bin;"#,
+                r#"C:\Users\demo\.cargo\bin;"#,
+                r#"C:\Users\demo\platform-tools"#
+            )
+        );
+
+        let only_daemon = merge_windows_paths(daemon, None, None);
+        assert_eq!(only_daemon, daemon);
+    }
+
+    #[test]
+    fn build_refreshed_windows_path_uses_injectable_registry_source() {
+        struct FakeRegistryPathSource {
+            machine: Option<String>,
+            user: Option<String>,
+        }
+
+        impl WindowsPathSource for FakeRegistryPathSource {
+            fn machine_path(&self) -> Option<String> {
+                self.machine.clone()
+            }
+
+            fn user_path(&self) -> Option<String> {
+                self.user.clone()
+            }
+        }
+
+        let source = FakeRegistryPathSource {
+            machine: Some(r#"C:\Windows\System32;C:\Program Files\Go\bin"#.to_string()),
+            user: Some(
+                r#"C:\Users\demo\.local\bin;C:\Users\demo\.cargo\bin;C:\Users\demo\platform-tools"#
+                    .to_string(),
+            ),
+        };
+        let daemon = r#"C:\Windows\System32;C:\Users\demo\.dialtone\bin"#;
+        let refreshed = build_refreshed_windows_path(daemon, &source);
+        assert_eq!(
+            refreshed,
+            concat!(
+                r#"C:\Windows\System32;"#,
+                r#"C:\Users\demo\.dialtone\bin;"#,
+                r#"C:\Program Files\Go\bin;"#,
+                r#"C:\Users\demo\.local\bin;"#,
+                r#"C:\Users\demo\.cargo\bin;"#,
+                r#"C:\Users\demo\platform-tools"#
+            )
+        );
     }
 
     #[tokio::test]
