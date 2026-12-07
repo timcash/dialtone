@@ -1,6 +1,6 @@
 //! Persistent cross-OS terminal session manager over Dialtone QUIC (ALPN `dialtone/shell/1`).
 //!
-//! Installed and gated via the blob-backed `shell` plugin (`dialtone install shell`).
+//! Installed and gated via the blob-backed `shell` plugin (`dialtone plugin install shell`).
 //! Replaces SSH + tmux on macOS, Windows, and Linux/WSL by keeping named, long-running
 //! `bash` or `powershell` processes alive per session, preserving working directory (`cd`),
 //! environment/shell variables, and bounded scrollback history (`capture`).
@@ -1553,7 +1553,7 @@ mod tests {
             match resp {
                 ShellResponse::Error { error } => {
                     assert!(
-                        error.contains("dialtone install shell"),
+                        error.contains("dialtone plugin install shell"),
                         "unexpected gate error: {error}"
                     );
                 }

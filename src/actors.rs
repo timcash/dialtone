@@ -2414,7 +2414,7 @@ impl Mesh {
         }
         if !self.ctx.allowlist.admits_str(&node_id) {
             eprintln!(
-                "[gossip-allowlist-reject] dropped message from unlisted node_id={node_id} on channel '{}' (run 'dialtone allowlist add {node_id}' to authorize)",
+                "[gossip-allowlist-reject] dropped message from unlisted node_id={node_id} on channel '{}' (run 'dialtone channel allowlist add {node_id}' to authorize)",
                 self.channel
             );
             return Err(Rejected::Invalid);

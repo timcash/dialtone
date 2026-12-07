@@ -151,7 +151,7 @@ function renderPlugins(data) {
           </tr>`;
         })
         .join("")
-    : `<tr><td colspan="5" class="muted">No plugins installed (dialtone install shell).</td></tr>`;
+    : `<tr><td colspan="5" class="muted">No plugins installed (dialtone plugin install shell).</td></tr>`;
 }
 
 function renderSessions(data) {

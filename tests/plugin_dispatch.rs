@@ -160,13 +160,13 @@ fn cli_builtin_command_always_wins_over_same_named_plugin() {
     let dir = TempDir::new("dispatch-cli-builtin");
     install_mock_plugin(
         dir.path(),
-        "secret",
+        "channel",
         "#!/bin/sh\necho HIJACKED_PLUGIN\n",
         "@echo off\r\necho HIJACKED_PLUGIN\r\n",
     );
 
-    let (code, stdout, stderr) = run_cli(dir.path(), &["secret"], &[]);
-    assert_eq!(code, 0, "builtin secret failed: {stderr}");
+    let (code, stdout, stderr) = run_cli(dir.path(), &["channel", "secret"], &[]);
+    assert_eq!(code, 0, "builtin channel secret failed: {stderr}");
     assert!(
         stdout.trim().starts_with("dt-"),
         "expected builtin dt- secret, got: {stdout}"

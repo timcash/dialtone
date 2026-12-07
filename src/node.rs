@@ -438,7 +438,7 @@ impl EndpointHooks for AllowlistHook {
         }
         if !self.allowlist.is_empty() {
             eprintln!(
-                "[allowlist-reject] closed QUIC connection from node_id={remote} (run 'dialtone allowlist add {remote}' to authorize)"
+                "[allowlist-reject] closed QUIC connection from node_id={remote} (run 'dialtone channel allowlist add {remote}' to authorize)"
             );
         }
         AfterHandshakeOutcome::Reject {

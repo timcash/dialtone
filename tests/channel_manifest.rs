@@ -249,8 +249,9 @@ fn manifest_enforces_install_dispatch_and_shell_fail_closed_and_legacy_no_manife
     );
     assert!(body_inst.contains("not allowed"), "{body_inst}");
 
-    // CLI `dialtone install agent` must also refuse (never bypass daemon 403 to offline install).
-    let (cli_ok, cli_out, cli_err) = run_full(d, &["install", "agent", "--listen", &listen]);
+    // CLI `dialtone plugin install agent` must also refuse (never bypass daemon 403 to offline install).
+    let (cli_ok, cli_out, cli_err) =
+        run_full(d, &["plugin", "install", "agent", "--listen", &listen]);
     assert!(
         !cli_ok,
         "CLI install of disallowed plugin must fail: {cli_out}{cli_err}"

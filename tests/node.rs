@@ -15,7 +15,6 @@ fn one_node() {
     let dir = TempDir::new("node");
     let d = Some(dir.path());
 
-    run_ok(d, &["devices", "--json"]);
     assert!(run_ok(d, &["status", "--node", "node-alpha"])
         .contains(r#""steady_state_data_plane": "iroh-quic""#));
     let boot = run_ok(
@@ -49,7 +48,7 @@ fn one_node() {
         "the channel name was accepted as a secret"
     );
     assert!(!join("shortpass1").0, "a weak secret was accepted");
-    let secret = run_ok(None, &["secret"]).trim().to_string();
+    let secret = run_ok(None, &["channel", "secret"]).trim().to_string();
     let (ok, out) = join(&secret);
     assert!(
         ok && out.contains(r#""status": "saved_mesh_config""#),
@@ -64,10 +63,19 @@ fn one_node() {
     println!("    Secrets: weak ones rejected, only derived keys stored");
 
     let peer = "1".repeat(64);
-    let add = ["allowlist", "add", &peer, "--addr", "127.0.0.1:19440"];
+    let add = [
+        "channel",
+        "allowlist",
+        "add",
+        &peer,
+        "--addr",
+        "127.0.0.1:19440",
+    ];
     assert!(run_ok(d, &add).contains(r#""status": "allowed""#));
-    assert!(run_ok(d, &["allowlist", "list"]).contains(&peer));
-    assert!(run_ok(d, &["allowlist", "remove", &peer]).contains(r#""status": "revoked""#));
+    assert!(run_ok(d, &["channel", "allowlist", "list"]).contains(&peer));
+    assert!(
+        run_ok(d, &["channel", "allowlist", "remove", &peer]).contains(r#""status": "revoked""#)
+    );
     run_ok(d, &add);
     assert!(
         !run(d, &["invite", "--listen", "127.0.0.1:19999"]).0,

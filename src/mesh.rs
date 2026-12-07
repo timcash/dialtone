@@ -114,7 +114,7 @@ pub fn validate_secret(secret: &str) -> Result<String, String> {
     let trimmed = secret.trim();
     if trimmed.is_empty() {
         return Err(
-            "a channel secret is required to join the channel (run `dialtone secret` to generate one)"
+            "a channel secret is required to join the channel (run `dialtone channel secret` to generate one)"
                 .to_string(),
         );
     }
@@ -132,13 +132,13 @@ pub fn validate_secret(secret: &str) -> Result<String, String> {
     ];
     if FORBIDDEN_SUBSTRINGS.iter().any(|w| lower.contains(w)) {
         return Err(
-            "channel secret is too weak or contains a forbidden dictionary word (e.g. 'dialtone', 'default'); run `dialtone secret`"
+            "channel secret is too weak or contains a forbidden dictionary word (e.g. 'dialtone', 'default'); run `dialtone channel secret`"
                 .to_string(),
         );
     }
     if trimmed.len() < 16 {
         return Err(format!(
-            "channel secret must be at least 16 characters long (got {}); run `dialtone secret`",
+            "channel secret must be at least 16 characters long (got {}); run `dialtone channel secret`",
             trimmed.len()
         ));
     }
@@ -165,7 +165,7 @@ pub fn validate_secret(secret: &str) -> Result<String, String> {
         (has_lower as u8) + (has_upper as u8) + (has_digit as u8) + (has_symbol as u8);
     if unique_chars.len() < 8 || class_count < 2 {
         return Err(
-            "channel secret has insufficient entropy (must contain at least 2 character classes and 8+ unique characters); run `dialtone secret`"
+            "channel secret has insufficient entropy (must contain at least 2 character classes and 8+ unique characters); run `dialtone channel secret`"
                 .to_string(),
         );
     }

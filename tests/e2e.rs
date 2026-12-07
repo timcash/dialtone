@@ -51,7 +51,7 @@ fn three_nodes() {
                 let addr = format!("{ip}:{}", QUIC[j]);
                 run_ok(
                     Some(&dirs[i]),
-                    &["allowlist", "add", &ids[j], "--addr", &addr],
+                    &["channel", "allowlist", "add", &ids[j], "--addr", &addr],
                 );
             }
         }

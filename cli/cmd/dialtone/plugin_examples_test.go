@@ -42,6 +42,29 @@ func ensureRuntimeBinary(t *testing.T) *config.Config {
 	return cfg
 }
 
+func runRuntimeBin(t *testing.T, cfg *config.Config, args ...string) (int, string, string) {
+	t.Helper()
+	bin := rt.FindExistingBinary(cfg.RepoRoot, cfg.Manifest.RuntimeBinary)
+	if bin == "" {
+		t.Fatalf("runtime binary %q not found in %s", cfg.Manifest.RuntimeBinary, cfg.RepoRoot)
+	}
+	cmd := exec.Command(bin, args...)
+	cmd.Dir = cfg.RepoRoot
+	cmd.Env = os.Environ()
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if err == nil {
+		return 0, stdout.String(), stderr.String()
+	}
+	if exitErr, ok := err.(*exec.ExitError); ok {
+		return exitErr.ExitCode(), stdout.String(), stderr.String()
+	}
+	t.Fatalf("run runtime binary %s %v: %v", bin, args, err)
+	return 1, stdout.String(), stderr.String()
+}
+
 func TestCLIHelpAndVersionMatchRepo(t *testing.T) {
 	cfg, err := config.Load(".")
 	if err != nil {
@@ -56,7 +79,7 @@ func TestCLIHelpAndVersionMatchRepo(t *testing.T) {
 	if strings.Contains(strings.ToLower(helpText), "template") {
 		t.Fatalf("CLI --help must not mention template: %s", helpText)
 	}
-	for _, cmd := range []string{"build", "test", "dev", "serve", "deploy", "auth", "code", "git", "api", "runtime", "version", "help"} {
+	for _, cmd := range []string{"build", "tag", "test", "dev", "doctor", "repair", "version", "help"} {
 		if !strings.Contains(helpText, cmd) {
 			t.Fatalf("CLI --help missing command %q:\n%s", cmd, helpText)
 		}
@@ -88,20 +111,18 @@ func TestCLIHelpAndVersionMatchRepo(t *testing.T) {
 }
 
 func TestPluginExampleShellViaCLI(t *testing.T) {
-	ensureRuntimeBinary(t)
+	cfg := ensureRuntimeBinary(t)
 	stateDir := t.TempDir()
 	listen := pickUnusedLoopbackAddr(t)
 	t.Setenv("DIALTONE_STATE_DIR", stateDir)
 
-	var out, errBuf bytes.Buffer
-	if code := Execute([]string{"runtime", "--", "channel", "create", "ops", "--allow", "shell,task,agent", "--json"}, &out, &errBuf); code != 0 {
-		t.Fatalf("channel create exit=%d stdout=%s stderr=%s", code, out.String(), errBuf.String())
+	if code, outStr, errStr := runRuntimeBin(t, cfg, "channel", "create", "ops", "--allow", "shell,task,agent", "--json"); code != 0 {
+		t.Fatalf("channel create exit=%d stdout=%s stderr=%s", code, outStr, errStr)
 	}
 
-	out.Reset()
-	errBuf.Reset()
-	if code := Execute([]string{"runtime", "--", "install", "shell", "--listen", listen, "--json"}, &out, &errBuf); code != 0 {
-		t.Fatalf("install shell exit=%d stdout=%s stderr=%s", code, out.String(), errBuf.String())
+	code, outStr, errStr := runRuntimeBin(t, cfg, "plugin", "install", "shell", "--listen", listen, "--json")
+	if code != 0 {
+		t.Fatalf("plugin install shell exit=%d stdout=%s stderr=%s", code, outStr, errStr)
 	}
 	var installed struct {
 		Name       string   `json:"name"`
@@ -109,8 +130,8 @@ func TestPluginExampleShellViaCLI(t *testing.T) {
 		Protocols  []string `json:"protocols"`
 		BlobDigest string   `json:"blob_digest"`
 	}
-	if err := json.Unmarshal(out.Bytes(), &installed); err != nil {
-		t.Fatalf("parse install shell output: %v\nraw: %s", err, out.String())
+	if err := json.Unmarshal([]byte(outStr), &installed); err != nil {
+		t.Fatalf("parse plugin install shell output: %v\nraw: %s", err, outStr)
 	}
 	if installed.Name != "shell" || !strings.HasPrefix(installed.BlobDigest, "sha256:") {
 		t.Fatalf("unexpected shell install manifest: %+v", installed)
@@ -125,10 +146,9 @@ func TestPluginExampleShellViaCLI(t *testing.T) {
 		t.Fatalf("expected dialtone/shell/1 protocol, got %v", installed.Protocols)
 	}
 
-	out.Reset()
-	errBuf.Reset()
-	if code := Execute([]string{"runtime", "--", "plugin", "list", "--listen", listen, "--json"}, &out, &errBuf); code != 0 {
-		t.Fatalf("plugin list exit=%d stdout=%s stderr=%s", code, out.String(), errBuf.String())
+	code, outStr, errStr = runRuntimeBin(t, cfg, "plugin", "list", "--listen", listen, "--json")
+	if code != 0 {
+		t.Fatalf("plugin list exit=%d stdout=%s stderr=%s", code, outStr, errStr)
 	}
 	var listed struct {
 		Plugins []struct {
@@ -138,8 +158,8 @@ func TestPluginExampleShellViaCLI(t *testing.T) {
 			} `json:"manifest"`
 		} `json:"plugins"`
 	}
-	if err := json.Unmarshal(out.Bytes(), &listed); err != nil {
-		t.Fatalf("parse plugin list output: %v\nraw: %s", err, out.String())
+	if err := json.Unmarshal([]byte(outStr), &listed); err != nil {
+		t.Fatalf("parse plugin list output: %v\nraw: %s", err, outStr)
 	}
 	if len(listed.Plugins) != 1 || listed.Plugins[0].Manifest.Name != "shell" || !listed.Plugins[0].Verified {
 		t.Fatalf("expected verified shell plugin in list, got: %+v", listed)
@@ -147,7 +167,7 @@ func TestPluginExampleShellViaCLI(t *testing.T) {
 }
 
 func TestPluginExampleBinaryBuildInstallAndChannelDispatch(t *testing.T) {
-	ensureRuntimeBinary(t)
+	cfg := ensureRuntimeBinary(t)
 	goBin, err := rt.LookupTool("go")
 	if err != nil {
 		t.Fatalf("lookup go tool: %v", err)
@@ -194,52 +214,48 @@ func main() {
 	t.Setenv("DIALTONE_STATE_DIR", stateDir)
 	t.Setenv("DIALTONE_SECRET", "dt-ShouldNeverLeakToDispatchedPlugin2026!")
 
-	var out, errBuf bytes.Buffer
-	if code := Execute([]string{"runtime", "--", "channel", "create", "ops", "--allow", "task,shell,agent", "--json"}, &out, &errBuf); code != 0 {
-		t.Fatalf("channel create exit=%d stdout=%s stderr=%s", code, out.String(), errBuf.String())
+	code, outStr, errStr := runRuntimeBin(t, cfg, "channel", "create", "ops", "--allow", "task,shell,agent", "--json")
+	if code != 0 {
+		t.Fatalf("channel create exit=%d stdout=%s stderr=%s", code, outStr, errStr)
 	}
 	var created struct {
 		ChannelID string `json:"channel_id"`
 	}
-	if err := json.Unmarshal(out.Bytes(), &created); err != nil {
-		t.Fatalf("parse channel create output: %v\nraw: %s", err, out.String())
+	if err := json.Unmarshal([]byte(outStr), &created); err != nil {
+		t.Fatalf("parse channel create output: %v\nraw: %s", err, outStr)
 	}
 	if !strings.HasPrefix(created.ChannelID, "ch-") {
 		t.Fatalf("expected ch-... channel_id, got %q", created.ChannelID)
 	}
 
-	out.Reset()
-	errBuf.Reset()
-	if code := Execute([]string{"runtime", "--", "install", "task", "--file", builtPlugin, "--listen", listen, "--json"}, &out, &errBuf); code != 0 {
-		t.Fatalf("install task --file exit=%d stdout=%s stderr=%s", code, out.String(), errBuf.String())
+	code, outStr, errStr = runRuntimeBin(t, cfg, "plugin", "install", "task", "--file", builtPlugin, "--listen", listen, "--json")
+	if code != 0 {
+		t.Fatalf("plugin install task --file exit=%d stdout=%s stderr=%s", code, outStr, errStr)
 	}
 	var installed struct {
 		Name       string `json:"name"`
 		Kind       string `json:"kind"`
 		BlobDigest string `json:"blob_digest"`
 	}
-	if err := json.Unmarshal(out.Bytes(), &installed); err != nil {
-		t.Fatalf("parse install task output: %v\nraw: %s", err, out.String())
+	if err := json.Unmarshal([]byte(outStr), &installed); err != nil {
+		t.Fatalf("parse plugin install task output: %v\nraw: %s", err, outStr)
 	}
 	if installed.Name != "task" || installed.Kind != "blob-binary" || !strings.HasPrefix(installed.BlobDigest, "sha256:") {
 		t.Fatalf("unexpected task install manifest: %+v", installed)
 	}
 
-	out.Reset()
-	errBuf.Reset()
-	if code := Execute([]string{"runtime", "--", "plugin", "list", "--listen", listen, "--json"}, &out, &errBuf); code != 0 {
-		t.Fatalf("plugin list exit=%d stdout=%s stderr=%s", code, out.String(), errBuf.String())
+	code, outStr, errStr = runRuntimeBin(t, cfg, "plugin", "list", "--listen", listen, "--json")
+	if code != 0 {
+		t.Fatalf("plugin list exit=%d stdout=%s stderr=%s", code, outStr, errStr)
 	}
-	if !strings.Contains(out.String(), `"name": "task"`) || !strings.Contains(out.String(), `"verified": true`) {
-		t.Fatalf("expected verified task plugin in list:\n%s", out.String())
+	if !strings.Contains(outStr, `"name": "task"`) || !strings.Contains(outStr, `"verified": true`) {
+		t.Fatalf("expected verified task plugin in list:\n%s", outStr)
 	}
 
-	out.Reset()
-	errBuf.Reset()
-	if code := Execute([]string{"runtime", "--", "task", "status", "--json"}, &out, &errBuf); code != 0 {
-		t.Fatalf("dispatch task plugin exit=%d\nstdout:\n%s\nstderr:\n%s", code, out.String(), errBuf.String())
+	code, dispatched, errStr := runRuntimeBin(t, cfg, "task", "status", "--json")
+	if code != 0 {
+		t.Fatalf("dispatch task plugin exit=%d\nstdout:\n%s\nstderr:\n%s", code, dispatched, errStr)
 	}
-	dispatched := out.String()
 	if !strings.Contains(dispatched, "PLUGIN=task") {
 		t.Fatalf("missing DIALTONE_PLUGIN_NAME in dispatched output:\n%s", dispatched)
 	}

@@ -36,12 +36,12 @@ func TestREADMEVersionCapabilitiesAndHelpMatch(t *testing.T) {
 
 	// Rust runtime must support --version and version and report dialtone.json's runtime_version.
 	for _, flag := range []string{"--version", "version"} {
-		var vOut, vErr bytes.Buffer
-		if code := Execute([]string{"runtime", "--", flag}, &vOut, &vErr); code != 0 {
-			t.Fatalf("runtime %s exit=%d stderr=%s", flag, code, vErr.String())
+		code, vOut, vErr := runRuntimeBin(t, cfg, flag)
+		if code != 0 {
+			t.Fatalf("runtime %s exit=%d stderr=%s", flag, code, vErr)
 		}
-		if !strings.Contains(vOut.String(), cfg.Manifest.RuntimeVersion) {
-			t.Fatalf("runtime %s output %q does not contain runtime_version %q", flag, vOut.String(), cfg.Manifest.RuntimeVersion)
+		if !strings.Contains(vOut, cfg.Manifest.RuntimeVersion) {
+			t.Fatalf("runtime %s output %q does not contain runtime_version %q", flag, vOut, cfg.Manifest.RuntimeVersion)
 		}
 	}
 
@@ -52,11 +52,10 @@ func TestREADMEVersionCapabilitiesAndHelpMatch(t *testing.T) {
 	}
 	goHelp := goHelpOut.String()
 
-	var rtHelpOut, rtHelpErr bytes.Buffer
-	if code := Execute([]string{"runtime", "--", "--help"}, &rtHelpOut, &rtHelpErr); code != 0 {
-		t.Fatalf("runtime --help exit=%d stderr=%s", code, rtHelpErr.String())
+	code, rtHelp, rtHelpErr := runRuntimeBin(t, cfg, "--help")
+	if code != 0 {
+		t.Fatalf("runtime --help exit=%d stderr=%s", code, rtHelpErr)
 	}
-	rtHelp := rtHelpOut.String()
 
 	// Required capability topics that must match src/ and cli/.
 	requiredTopics := []struct {
@@ -78,7 +77,6 @@ func TestREADMEVersionCapabilitiesAndHelpMatch(t *testing.T) {
 		{"channel blob ACL", "ChannelBlobsProtocol"},
 		{"direct QUIC links", "dialtone/link/1"},
 		{"remote exec", "dialtone/exec/1"},
-		{"hardware devices", "dialtone devices"},
 		{"login daemon", "dialtone daemon"},
 		{"stuck update repair section", "Repairing a stuck update"},
 		{"repair update command", "dialtone repair update --node <name>"},
@@ -141,7 +139,7 @@ func TestREADMEVersionCapabilitiesAndHelpMatch(t *testing.T) {
 
 	// Every command shown in README fenced shell blocks using ./dist/dialtone-cli or dialtone
 	// must appear in Go CLI --help or runtime --help (or be a documented plugin dispatch).
-	allowedPlugins := map[string]bool{"task": true, "agent": true, "shell": true}
+	allowedPlugins := map[string]bool{"task": true, "agent": true, "shell": true, "logs": true, "video": true, "robot": true}
 	reGoCLI := regexp.MustCompile(`(?m)^\s*(?:\./dist/dialtone-cli|go -C cli run \./cmd/dialtone)\s+([a-z0-9-]+)`)
 	for _, m := range reGoCLI.FindAllStringSubmatch(readme, -1) {
 		cmd := m[1]

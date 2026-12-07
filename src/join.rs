@@ -79,7 +79,7 @@ impl Joins {
         let cfg = load_mesh_config(&self.config_path);
         if !cfg.allowlist.is_empty() {
             return Err(
-                "this channel uses an allowlist; ask its owner to 'dialtone allowlist add' your NodeId"
+                "this channel uses an allowlist; ask its owner to 'dialtone channel allowlist add' your NodeId"
                     .to_string(),
             );
         }

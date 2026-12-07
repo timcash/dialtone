@@ -97,7 +97,7 @@ fn cli_dialtone_install_shell_and_local_session_workflow() {
         get_json(api_port, "/api/processes").is_some()
     });
 
-    // Before `dialtone install shell`, shell commands are gated and fail cleanly.
+    // Before `dialtone plugin install shell`, shell commands are gated and fail cleanly.
     let (ok_before, out_before, err_before) = run_full(d, &["shell", "ls", "--listen", &listen]);
     let combined_before = format!("{out_before}{err_before}");
     assert!(
@@ -105,14 +105,14 @@ fn cli_dialtone_install_shell_and_local_session_workflow() {
         "shell should fail before install: {combined_before}"
     );
     assert!(
-        combined_before.contains("dialtone install shell"),
+        combined_before.contains("dialtone plugin install shell"),
         "expected install hint, got: {combined_before}"
     );
 
     // Install `shell` plugin via blob store.
     let inst_json: Value = serde_json::from_str(&run_ok(
         d,
-        &["install", "shell", "--listen", &listen, "--json"],
+        &["plugin", "install", "shell", "--listen", &listen, "--json"],
     ))
     .unwrap();
     assert_eq!(inst_json["name"].as_str(), Some("shell"));
@@ -249,6 +249,7 @@ fn cli_two_node_channel_remote_shell_replaces_ssh_and_tmux() {
     run_ok(
         Some(&ctrl_dir),
         &[
+            "channel",
             "allowlist",
             "add",
             &work_id,
@@ -259,6 +260,7 @@ fn cli_two_node_channel_remote_shell_replaces_ssh_and_tmux() {
     run_ok(
         Some(&work_dir),
         &[
+            "channel",
             "allowlist",
             "add",
             &ctrl_id,
@@ -316,7 +318,7 @@ fn cli_two_node_channel_remote_shell_replaces_ssh_and_tmux() {
     // Install `shell` plugin on `worker`.
     run_ok(
         Some(&work_dir),
-        &["install", "shell", "--listen", &work_listen],
+        &["plugin", "install", "shell", "--listen", &work_listen],
     );
 
     // From `controller`, create a persistent session on `worker`, run stateful commands,

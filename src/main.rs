@@ -45,12 +45,12 @@ fn print_usage() {
          \x20 join <invite>            Join a channel with an invite from any member (dialtone-invite-v2:...),\n\
          \x20                          install this binary and start the node at login (--once: only join)\n\
          \x20 join <secret>            Unlock (or start) a channel with its secret\n\
-         \x20 channel create <name> [--allow task,shell,agent] Create a channel and sign its seq=1 manifest\n\
+         \x20 channel create <name> [--allow shell,agent,logs] Create a channel and sign its seq=1 manifest\n\
          \x20 channel manifest [init|sign|show|allow <plugin>|deny <plugin>] Manage signed channel policy manifest\n\
-         \x20 secret                   Generate a new channel secret (dt-...)\n\
-         \x20 allowlist [list|add|remove] [<node_id>] Manage the allowlist in ~/.dialtone/config.json\n\
+         \x20 channel secret           Generate a new channel secret (dt-...)\n\
+         \x20 channel allowlist [list|add|remove] [<node_id>] Manage the peer allowlist in ~/.dialtone/config.json\n\
+         \x20 channel log [--channel <id>] [--follow] [--json] Read the encrypted channel-scoped log\n\
          \x20 blob [share|pull] <arg>  Share a file or text as a blob, or pull a blob by ticket\n\
-         \x20 log [--channel <id>] [--follow] [--json] Read the encrypted channel-scoped log\n\
          \x20 link export <name> --udp|--tcp <ip:port>    Offer a local source to peers over a direct link\n\
          \x20 link import <node>/<name> --udp|--tcp <ip:port>  Open a peer's source and deliver it here\n\
          \x20 link [list|close <id>]   Show links (path direct or relay, Rtt, packets), or close one\n\
@@ -61,8 +61,7 @@ fn print_usage() {
          \x20                          every 30s), and with --all the store, pulls, programs and security\n\
          \x20                          (STO, PUL, PRC, SEC)\n\
          \x20 exec [--node <peer>] [--shell auto|bash|powershell] [--] <cmd...>  Run a bash or PowerShell command on a node\n\
-         \x20 install <plugin> [--repo <owner/repo>] [--ticket <ticket>] [--file <path>] Install a blob-backed plugin\n\
-         \x20 plugin [list|share <name>|remove <name>] Manage installed plugins\n\
+         \x20 plugin [list|install <name>|share <name>|remove <name>] Manage and install blob-backed plugins\n\
          \x20 shell new <name> [--node <peer>] [--shell auto|bash|powershell] [--cwd <dir>] Start a persistent terminal session\n\
          \x20 shell send <name> [--node <peer>] [--timeout 30s] [--] <cmd...> Run a bash/ps1 command in a running session\n\
          \x20 shell capture <name> [--node <peer>] [--lines 100] Read scrollback output from a session\n\
@@ -70,7 +69,6 @@ fn print_usage() {
          \x20 shell attach <name> [--node <peer>] Attach interactively to a local or remote session\n\
          \x20 shell interrupt <name> [--node <peer>] Interrupt/reset a running session in place (keeps scrollback)\n\
          \x20 shell kill <name> [--node <peer>] Stop a running terminal session\n\
-         \x20 devices [--json]         List the devices connected to this machine (cameras, mics, keyboards, ...)\n\
          \x20 status                   Print this node's NodeId and transport report\n\
          \x20 <plugin> [args...]       Run an installed plugin binary from ~/.dialtone/plugins/<plugin>/\n\
          \x20 version                  Print this binary's version (--version / -V)\n\
@@ -87,15 +85,15 @@ fn print_usage() {
          \x20 --shell <shell>          Shell for 'dialtone exec' (auto, bash, powershell; aliases --bash, --powershell)\n\
          \x20 --cwd <dir>              Working directory for 'dialtone exec'\n\
          \x20 --timeout <duration>     Timeout for 'dialtone exec' / 'dialtone shell send' (e.g. 30s, 2m; default: 30s)\n\
-         \x20 --ticket <uri>           Blob ticket URI for 'dialtone install <plugin>'\n\
-         \x20 --repo <owner/repo>      GitHub plugin repo for 'dialtone install <plugin>' (e.g. timcash/dialtone-shell)\n\
-         \x20 --file <path>            Local blob path for 'dialtone install <plugin>'\n\
+         \x20 --ticket <uri>           Blob ticket URI for 'dialtone plugin install <plugin>'\n\
+         \x20 --repo <owner/repo>      GitHub plugin repo for 'dialtone plugin install <plugin>' (e.g. timcash/dialtone-shell)\n\
+         \x20 --file <path>            Local blob path for 'dialtone plugin install <plugin>'\n\
          \x20 --lines <n>              Number of scrollback lines for 'dialtone shell capture' (default: 100)\n\
-         \x20 --addr <ip:port>         Direct address for 'dialtone allowlist add' (repeatable)\n\
+         \x20 --addr <ip:port>         Direct address for 'dialtone channel allowlist add' (repeatable)\n\
          \x20 --force                  Pull over QUIC even if the blob is already in the store\n\
          \x20 --udp <ip:port>          'dialtone link': where the source sends (export) or packets go (import)\n\
          \x20 --tcp <ip:port>          'dialtone link': the service to connect to (export) or listen on (import)\n\
-         \x20 --json                   Print JSON ('devices', 'invite', 'link list', 'exec')\n\
+         \x20 --json                   Print JSON ('invite', 'link list', 'exec', 'plugin', 'channel')\n\
          \x20 --once                   'up': boot, beat once and exit; 'join': only join, start nothing\n\
          \x20 --all                    'dialtone probe': also test the store, pulls, programs and security\n\n\
          transport (the default: relays on, no public DNS or DHT, Tailscale addresses left out):\n\
@@ -262,10 +260,6 @@ fn parse_cli(args: Vec<String>) -> Result<CliOptions, String> {
                 opts.action = "version".to_string();
                 return Ok(opts);
             }
-            "secret" if !action_set => {
-                opts.action = "secret".to_string();
-                action_set = true;
-            }
             "channel" if !action_set => {
                 opts.action = "channel".to_string();
                 action_set = true;
@@ -287,6 +281,19 @@ fn parse_cli(args: Vec<String>) -> Result<CliOptions, String> {
                                 {
                                     idx += 1;
                                     opts.channel_target = Some(plug.clone());
+                                }
+                            }
+                        }
+                    } else if opts.channel_subcmd == "allowlist" {
+                        if let Some(asub) = args.get(idx + 1).filter(|s| !s.starts_with('-')) {
+                            idx += 1;
+                            opts.allowlist_subcmd = asub.clone();
+                            if matches!(opts.allowlist_subcmd.as_str(), "add" | "remove") {
+                                if let Some(target) =
+                                    args.get(idx + 1).filter(|s| !s.starts_with('-'))
+                                {
+                                    idx += 1;
+                                    opts.peer_target = Some(target.clone());
                                 }
                             }
                         }
@@ -348,44 +355,22 @@ fn parse_cli(args: Vec<String>) -> Result<CliOptions, String> {
                 idx += 1;
                 opts.link_tcp = Some(args.get(idx).ok_or("missing --tcp value")?.clone());
             }
-            "allowlist" if !action_set => {
-                opts.action = "allowlist".to_string();
-                action_set = true;
-                if let Some(sub) = args.get(idx + 1) {
-                    if !sub.starts_with('-') {
-                        idx += 1;
-                        opts.allowlist_subcmd = sub.clone();
-                        if matches!(opts.allowlist_subcmd.as_str(), "add" | "remove") {
-                            if let Some(target) = args.get(idx + 1) {
-                                if !target.starts_with('-') {
-                                    idx += 1;
-                                    opts.peer_target = Some(target.clone());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
             "invite" if !action_set => {
                 opts.action = "invite".to_string();
                 action_set = true;
             }
-            "log" if !action_set => {
-                opts.action = "log".to_string();
-                action_set = true;
-            }
-            "--follow" | "-f" if opts.action == "log" => {
+            "--follow" | "-f" if opts.action == "channel" && opts.channel_subcmd == "log" => {
                 opts.follow = true;
             }
-            "--source" if opts.action == "log" => {
+            "--source" if opts.action == "channel" && opts.channel_subcmd == "log" => {
                 idx += 1;
                 opts.log_source = Some(args.get(idx).ok_or("missing --source value")?.clone());
             }
-            "--task-id" if opts.action == "log" => {
+            "--task-id" if opts.action == "channel" && opts.channel_subcmd == "log" => {
                 idx += 1;
                 opts.log_task_id = Some(args.get(idx).ok_or("missing --task-id value")?.clone());
             }
-            "--limit" if opts.action == "log" => {
+            "--limit" if opts.action == "channel" && opts.channel_subcmd == "log" => {
                 idx += 1;
                 let raw = args.get(idx).ok_or("missing --limit value")?;
                 opts.log_limit = Some(
@@ -396,14 +381,6 @@ fn parse_cli(args: Vec<String>) -> Result<CliOptions, String> {
             "exec" if !action_set => {
                 opts.action = "exec".to_string();
                 action_set = true;
-            }
-            "install" if !action_set => {
-                opts.action = "install".to_string();
-                action_set = true;
-                if let Some(name) = args.get(idx + 1).filter(|s| !s.starts_with('-')) {
-                    idx += 1;
-                    opts.plugin_name = Some(name.clone());
-                }
             }
             "plugin" if !action_set => {
                 opts.action = "plugin".to_string();
@@ -488,10 +465,6 @@ fn parse_cli(args: Vec<String>) -> Result<CliOptions, String> {
             "--" if opts.action == "shell" => {
                 opts.shell_command.extend(args[idx + 1..].iter().cloned());
                 break;
-            }
-            "devices" if !action_set => {
-                opts.action = "devices".to_string();
-                action_set = true;
             }
 
             "up" if !action_set => {
@@ -648,7 +621,8 @@ fn parse_cli(args: Vec<String>) -> Result<CliOptions, String> {
                 }
             }
             other
-                if opts.action == "install"
+                if opts.action == "plugin"
+                    && opts.plugin_subcmd == "install"
                     && opts.plugin_name.is_none()
                     && !other.starts_with('-') =>
             {
@@ -1853,77 +1827,6 @@ async fn main() {
             println!("dialtone {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        "secret" => {
-            let pw = new_secret();
-            println!("{pw}");
-            Ok(())
-        }
-        "allowlist" => (|| -> Result<(), String> {
-            let cfg_path = default_config_path();
-            match opts.allowlist_subcmd.as_str() {
-                "list" | "ls" => {
-                    let cfg = load_mesh_config(&cfg_path);
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&json!({
-                            "schema": "dialtone.peers_allowlist.v1",
-                            "config_path": cfg_path,
-                            "default_policy": "deny_unless_listed",
-                            "allowlist": cfg.allowlist,
-                            "seeds": cfg.seeds
-                        }))
-                        .unwrap()
-                    );
-                    Ok(())
-                }
-                                "add" => {
-                    let target = opts
-                        .peer_target
-                        .as_deref()
-                        .ok_or_else(|| "usage: dialtone allowlist add <node_id> [--addr <ip:port>]".to_string())?;
-                    let relay_override = opts.transport.relay_urls.first().map(String::as_str);
-                    let updated = allow_peer_in_config_with_addrs(
-                        &cfg_path,
-                        target,
-                        relay_override,
-                        &opts.peer_addrs,
-                    )?;
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&json!({
-                            "status": "allowed",
-                            "node_id": target.trim().to_ascii_lowercase(),
-                            "allowlist": updated.allowlist,
-                            "seeds": updated.seeds,
-                            "config_path": cfg_path
-                        }))
-                        .unwrap()
-                    );
-                    Ok(())
-                }
-                                "remove" => {
-                    let target = opts
-                        .peer_target
-                        .as_deref()
-                        .ok_or_else(|| "usage: dialtone allowlist remove <node_id>".to_string())?;
-                    let updated = revoke_peer_in_config(&cfg_path, target)?;
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&json!({
-                            "status": "revoked",
-                            "node_id": target.trim().to_ascii_lowercase(),
-                            "allowlist": updated.allowlist,
-                            "config_path": cfg_path
-                        }))
-                        .unwrap()
-                    );
-                    Ok(())
-                }
-                other => Err(format!(
-                    "unknown allowlist subcommand {other:?}; use: dialtone allowlist [list|add|remove] [<node_id>]"
-                )),
-            }
-        })(),
         "blob" => (|| -> Result<(), String> {
             let api_token = opts
                 .api_token
@@ -1977,117 +1880,6 @@ async fn main() {
                     "unknown blob subcommand {other:?}; use: dialtone blob [share|pull] <arg>"
                 )),
             }
-        })(),
-        "log" => (|| -> Result<(), String> {
-            let api_token = opts
-                .api_token
-                .clone()
-                .or_else(|| load_or_create_api_token().ok())
-                .unwrap_or_default();
-            let cfg = load_mesh_config(&default_config_path());
-            let listen = match (&cfg.listen_addr, opts.listen_explicit) {
-                (Some(saved), false) => saved.clone(),
-                _ => opts.listen.clone(),
-            };
-            let target_channel = opts.log_channel.clone().unwrap_or_else(|| {
-                cfg.active_channel_keys()
-                    .map(|k| k.fingerprint())
-                    .unwrap_or_else(|| cfg.channel_fingerprint.clone())
-            });
-            let fetch_entries = |since_ms: Option<u64>| -> Result<(String, Vec<dialtone::channel_log::ChannelLogEntry>), String> {
-                let mut params: Vec<String> = Vec::new();
-                if !target_channel.is_empty() && target_channel != "unconfigured" {
-                    params.push(format!("channel={target_channel}"));
-                }
-                if let Some(ref src) = opts.log_source {
-                    params.push(format!("source={src}"));
-                }
-                if let Some(ref tid) = opts.log_task_id {
-                    params.push(format!("task_id={tid}"));
-                }
-                if let Some(ms) = since_ms {
-                    params.push(format!("since_ms={ms}"));
-                }
-                if let Some(lim) = opts.log_limit {
-                    params.push(format!("limit={lim}"));
-                }
-                let path = if params.is_empty() {
-                    "/api/channel/log".to_string()
-                } else {
-                    format!("/api/channel/log?{}", params.join("&"))
-                };
-                match local_daemon_http_json(&listen, "GET", &path, None, &api_token, 10) {
-                    Ok(resp) => {
-                        let cid = resp
-                            .get("channel_id")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or(&target_channel)
-                            .to_string();
-                        let entries: Vec<dialtone::channel_log::ChannelLogEntry> = resp
-                            .get("entries")
-                            .cloned()
-                            .and_then(|v| serde_json::from_value(v).ok())
-                            .unwrap_or_default();
-                        Ok((cid, entries))
-                    }
-                    Err(_) => {
-                        let log_path = dialtone::channel_log::channel_log_path(
-                            &dialtone::mesh::default_state_dir(),
-                            &target_channel,
-                        );
-                        let store = dialtone::channel_log::ChannelLogStore::open(
-                            &log_path,
-                            target_channel.clone(),
-                        )?;
-                        let entries = store.query(&dialtone::channel_log::ChannelLogQuery {
-                            source: opts.log_source.clone(),
-                            task_id: opts.log_task_id.clone(),
-                            since_ms,
-                            limit: opts.log_limit,
-                        });
-                        Ok((target_channel.clone(), entries))
-                    }
-                }
-            };
-            let print_entry = |e: &dialtone::channel_log::ChannelLogEntry| {
-                if opts.json {
-                    println!("{}", serde_json::to_string(e).unwrap_or_default());
-                } else {
-                    let task_part = e
-                        .task_id
-                        .as_deref()
-                        .map(|t| format!(" task={t}"))
-                        .unwrap_or_default();
-                    println!(
-                        "{} [{}] {}/{}{task_part} ({}): {}",
-                        e.hlc_ms, e.channel_id, e.source, e.kind, e.author_node, e.message
-                    );
-                }
-            };
-            let mut last_ms: Option<u64> = None;
-            loop {
-                let (cid, entries) = fetch_entries(last_ms)?;
-                if opts.json && !opts.follow {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&json!({
-                            "channel_id": cid,
-                            "entries": entries
-                        }))
-                        .unwrap_or_default()
-                    );
-                    break;
-                }
-                for e in &entries {
-                    print_entry(e);
-                    last_ms = Some(last_ms.map_or(e.hlc_ms, |m| m.max(e.hlc_ms)));
-                }
-                if !opts.follow {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(500));
-            }
-            Ok(())
         })(),
         "link" => (|| -> Result<(), String> {
             let api_token = opts
@@ -2235,125 +2027,6 @@ async fn main() {
             }
             Ok(())
         })(),
-        "install" => (async {
-            let name = opts
-                .plugin_name
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or("usage: dialtone install <plugin> [--ticket <ticket>] [--file <path>] [--force] [--json]")?;
-            let cfg = load_mesh_config(&default_config_path());
-            let listen = match (&cfg.listen_addr, opts.listen_explicit) {
-                (Some(saved), false) => saved.clone(),
-                _ => opts.listen.clone(),
-            };
-            let api_token = opts
-                .api_token
-                .clone()
-                .or_else(|| load_or_create_api_token().ok())
-                .unwrap_or_default();
-            let body = json!({
-                "name": name,
-                "ticket": opts.plugin_ticket,
-                "file": opts.plugin_file,
-                "repo": opts.plugin_repo,
-                "force": opts.force,
-            });
-            // Prefer the live daemon's HTTP API so we don't contend on store.lock;
-            // if no daemon is running and no peer ticket pull is requested, install offline directly.
-            let resp = match local_daemon_http_json(
-                &listen,
-                "POST",
-                "/api/plugins/install",
-                Some(&body),
-                &api_token,
-                60,
-            ) {
-                Ok(v) => v,
-                Err(daemon_err)
-                    if daemon_err.contains("403")
-                        || daemon_err.contains("not allowed by channel")
-                        || daemon_err.contains("manifest")
-                        || daemon_err.contains("min_version")
-                        || daemon_err.contains("pinned") =>
-                {
-                    return Err(daemon_err);
-                }
-                Err(daemon_err) if opts.plugin_ticket.is_none() => {
-                    let state_dir = dialtone::mesh::default_state_dir();
-                    let active_cid = cfg.active_channel_keys().map(|k| k.fingerprint());
-                    let decision = dialtone::channel_manifest::check_plugin_allowed(
-                        &state_dir,
-                        active_cid.as_deref(),
-                        name,
-                        None,
-                        None,
-                    )?;
-                    dialtone::channel_manifest::record_legacy_manifest_warning(
-                        &state_dir,
-                        &opts.node,
-                        None,
-                        None,
-                        None,
-                        &decision,
-                    );
-                    let store_dir = default_store_dir();
-                    let plugins_dir = dialtone::plugin::plugins_dir_for_store(&store_dir);
-                    let blobs = Blobs::open(&store_dir)
-                        .await
-                        .map_err(|e| format!("{daemon_err}; offline open failed: {e}"))?;
-                    let res = if let Some(file_path) = opts.plugin_file.as_deref() {
-                        dialtone::plugin::install_plugin_from_file_with_repo(
-                            &blobs,
-                            &plugins_dir,
-                            name,
-                            std::path::Path::new(file_path),
-                            opts.plugin_repo.as_deref(),
-                        )
-                    } else if let Some(repo_slug) = opts.plugin_repo.as_deref() {
-                        dialtone::plugin::install_plugin_from_repo(
-                            &blobs,
-                            &plugins_dir,
-                            name,
-                            repo_slug,
-                        )
-                    } else {
-                        dialtone::plugin::install_builtin_plugin(&blobs, &plugins_dir, name)
-                    };
-                    blobs.close().await;
-                    let manifest = res?;
-                    if let Err(err) = dialtone::channel_manifest::check_plugin_allowed(
-                        &state_dir,
-                        active_cid.as_deref(),
-                        &manifest.name,
-                        Some(&manifest.version),
-                        Some(&manifest.blob_digest),
-                    ) {
-                        let _ = dialtone::plugin::remove_installed_plugin(&plugins_dir, &manifest.name);
-                        return Err(err);
-                    }
-                    serde_json::to_value(&manifest).unwrap_or_default()
-                }
-                Err(err) => return Err(err),
-            };
-            if opts.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&resp).unwrap_or_default()
-                );
-            } else {
-                println!(
-                    "installed plugin '{}' ({}) digest={} bytes={}",
-                    resp.get("name").and_then(|v| v.as_str()).unwrap_or(name),
-                    resp.get("kind").and_then(|v| v.as_str()).unwrap_or(""),
-                    resp.get("blob_digest")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(""),
-                    resp.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0),
-                );
-            }
-            Ok::<(), String>(())
-        }).await,
         "plugin" => (async {
             let cfg = load_mesh_config(&default_config_path());
             let listen = match (&cfg.listen_addr, opts.listen_explicit) {
@@ -2366,6 +2039,118 @@ async fn main() {
                 .or_else(|| load_or_create_api_token().ok())
                 .unwrap_or_default();
             match opts.plugin_subcmd.as_str() {
+                "install" => {
+                    let name = opts
+                        .plugin_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or("usage: dialtone plugin install <plugin> [--ticket <ticket>] [--file <path>] [--repo <owner/repo>] [--force] [--json]")?;
+                    let body = json!({
+                        "name": name,
+                        "ticket": opts.plugin_ticket,
+                        "file": opts.plugin_file,
+                        "repo": opts.plugin_repo,
+                        "force": opts.force,
+                    });
+                    // Prefer the live daemon's HTTP API so we don't contend on store.lock;
+                    // if no daemon is running and no peer ticket pull is requested, install offline directly.
+                    let resp = match local_daemon_http_json(
+                        &listen,
+                        "POST",
+                        "/api/plugins/install",
+                        Some(&body),
+                        &api_token,
+                        60,
+                    ) {
+                        Ok(v) => v,
+                        Err(daemon_err)
+                            if daemon_err.contains("403")
+                                || daemon_err.contains("not allowed by channel")
+                                || daemon_err.contains("manifest")
+                                || daemon_err.contains("min_version")
+                                || daemon_err.contains("pinned") =>
+                        {
+                            return Err(daemon_err);
+                        }
+                        Err(daemon_err) if opts.plugin_ticket.is_none() => {
+                            let state_dir = dialtone::mesh::default_state_dir();
+                            let active_cid = cfg.active_channel_keys().map(|k| k.fingerprint());
+                            let decision = dialtone::channel_manifest::check_plugin_allowed(
+                                &state_dir,
+                                active_cid.as_deref(),
+                                name,
+                                None,
+                                None,
+                            )?;
+                            dialtone::channel_manifest::record_legacy_manifest_warning(
+                                &state_dir,
+                                &opts.node,
+                                None,
+                                None,
+                                None,
+                                &decision,
+                            );
+                            let store_dir = default_store_dir();
+                            let plugins_dir = dialtone::plugin::plugins_dir_for_store(&store_dir);
+                            let blobs = Blobs::open(&store_dir)
+                                .await
+                                .map_err(|e| format!("{daemon_err}; offline open failed: {e}"))?;
+                            let res = if let Some(file_path) = opts.plugin_file.as_deref() {
+                                dialtone::plugin::install_plugin_from_file_with_repo(
+                                    &blobs,
+                                    &plugins_dir,
+                                    name,
+                                    std::path::Path::new(file_path),
+                                    opts.plugin_repo.as_deref(),
+                                )
+                            } else if let Some(repo_slug) = opts.plugin_repo.as_deref() {
+                                dialtone::plugin::install_plugin_from_repo(
+                                    &blobs,
+                                    &plugins_dir,
+                                    name,
+                                    repo_slug,
+                                )
+                            } else {
+                                dialtone::plugin::install_builtin_plugin(&blobs, &plugins_dir, name)
+                            };
+                            blobs.close().await;
+                            let manifest = res?;
+                            if let Err(err) = dialtone::channel_manifest::check_plugin_allowed(
+                                &state_dir,
+                                active_cid.as_deref(),
+                                &manifest.name,
+                                Some(&manifest.version),
+                                Some(&manifest.blob_digest),
+                            ) {
+                                let _ = dialtone::plugin::remove_installed_plugin(
+                                    &plugins_dir,
+                                    &manifest.name,
+                                );
+                                return Err(err);
+                            }
+                            serde_json::to_value(&manifest).unwrap_or_default()
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    if opts.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&resp).unwrap_or_default()
+                        );
+                    } else {
+                        println!(
+                            "installed plugin '{}' ({}) digest={} bytes={}",
+                            resp.get("name").and_then(|v| v.as_str()).unwrap_or(name),
+                            resp.get("kind").and_then(|v| v.as_str()).unwrap_or(""),
+                            resp.get("blob_digest")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(""),
+                            resp.get("bytes").and_then(|v| v.as_u64()).unwrap_or(0),
+                        );
+                    }
+                    Ok(())
+                }
                 "list" | "ls" => {
                     let resp = match local_daemon_http_json(
                         &listen,
@@ -2472,7 +2257,7 @@ async fn main() {
                     Ok(())
                 }
                 other => Err(format!(
-                    "unknown plugin subcommand '{other}' (expected list, share, or remove)"
+                    "unknown plugin subcommand '{other}' (expected list, install, share, or remove)"
                 )),
             }
         }).await,
@@ -2788,20 +2573,6 @@ async fn main() {
                 )),
             }
         })(),
-        "devices" => dialtone::devices::list_devices().map(|devices| {
-            if opts.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&devices).unwrap_or_default()
-                );
-                return;
-            }
-            println!("{:<11} {:<12} {:<44} DETAIL", "KIND", "BUS", "NAME");
-            for d in &devices {
-                println!("{:<11} {:<12} {:<44} {}", d.kind, d.bus, d.name, d.detail);
-            }
-            println!("{} device(s)", devices.len());
-        }),
         "probe" => (|| -> Result<(), String> {
             let api_token = opts
                 .api_token
@@ -3430,8 +3201,184 @@ async fn main() {
                         )),
                     }
                 }
+                "secret" => {
+                    let pw = new_secret();
+                    println!("{pw}");
+                    Ok(())
+                }
+                "allowlist" => match opts.allowlist_subcmd.as_str() {
+                    "list" | "ls" => {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "schema": "dialtone.peers_allowlist.v1",
+                                "config_path": config_path,
+                                "default_policy": "deny_unless_listed",
+                                "allowlist": cfg.allowlist,
+                                "seeds": cfg.seeds
+                            }))
+                            .unwrap()
+                        );
+                        Ok(())
+                    }
+                    "add" => {
+                        let target = opts.peer_target.as_deref().ok_or_else(|| {
+                            "usage: dialtone channel allowlist add <node_id> [--addr <ip:port>]"
+                                .to_string()
+                        })?;
+                        let relay_override = opts.transport.relay_urls.first().map(String::as_str);
+                        let updated = allow_peer_in_config_with_addrs(
+                            &config_path,
+                            target,
+                            relay_override,
+                            &opts.peer_addrs,
+                        )?;
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "status": "allowed",
+                                "node_id": target.trim().to_ascii_lowercase(),
+                                "allowlist": updated.allowlist,
+                                "seeds": updated.seeds,
+                                "config_path": config_path
+                            }))
+                            .unwrap()
+                        );
+                        Ok(())
+                    }
+                    "remove" => {
+                        let target = opts.peer_target.as_deref().ok_or_else(|| {
+                            "usage: dialtone channel allowlist remove <node_id>".to_string()
+                        })?;
+                        let updated = revoke_peer_in_config(&config_path, target)?;
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "status": "revoked",
+                                "node_id": target.trim().to_ascii_lowercase(),
+                                "allowlist": updated.allowlist,
+                                "config_path": config_path
+                            }))
+                            .unwrap()
+                        );
+                        Ok(())
+                    }
+                    other => Err(format!(
+                        "unknown channel allowlist subcommand {other:?}; use: dialtone channel allowlist [list|add|remove] [<node_id>]"
+                    )),
+                },
+                "log" => {
+                    let target_channel = opts.log_channel.clone().unwrap_or_else(|| {
+                        cfg.active_channel_keys()
+                            .map(|k| k.fingerprint())
+                            .unwrap_or_else(|| cfg.channel_fingerprint.clone())
+                    });
+                    let fetch_entries = |since_ms: Option<u64>| -> Result<
+                        (String, Vec<dialtone::channel_log::ChannelLogEntry>),
+                        String,
+                    > {
+                        let mut params: Vec<String> = Vec::new();
+                        if !target_channel.is_empty() && target_channel != "unconfigured" {
+                            params.push(format!("channel={target_channel}"));
+                        }
+                        if let Some(ref src) = opts.log_source {
+                            params.push(format!("source={src}"));
+                        }
+                        if let Some(ref tid) = opts.log_task_id {
+                            params.push(format!("task_id={tid}"));
+                        }
+                        if let Some(ms) = since_ms {
+                            params.push(format!("since_ms={ms}"));
+                        }
+                        if let Some(lim) = opts.log_limit {
+                            params.push(format!("limit={lim}"));
+                        }
+                        let path = if params.is_empty() {
+                            "/api/channel/log".to_string()
+                        } else {
+                            format!("/api/channel/log?{}", params.join("&"))
+                        };
+                        match local_daemon_http_json(&listen, "GET", &path, None, &api_token, 10) {
+                            Ok(resp) => {
+                                let cid = resp
+                                    .get("channel_id")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or(&target_channel)
+                                    .to_string();
+                                let entries: Vec<dialtone::channel_log::ChannelLogEntry> = resp
+                                    .get("entries")
+                                    .cloned()
+                                    .and_then(|v| serde_json::from_value(v).ok())
+                                    .unwrap_or_default();
+                                Ok((cid, entries))
+                            }
+                            Err(_) => {
+                                let log_path = dialtone::channel_log::channel_log_path(
+                                    &dialtone::mesh::default_state_dir(),
+                                    &target_channel,
+                                );
+                                let store = dialtone::channel_log::ChannelLogStore::open(
+                                    &log_path,
+                                    target_channel.clone(),
+                                )?;
+                                let entries =
+                                    store.query(&dialtone::channel_log::ChannelLogQuery {
+                                        source: opts.log_source.clone(),
+                                        task_id: opts.log_task_id.clone(),
+                                        since_ms,
+                                        limit: opts.log_limit,
+                                    });
+                                Ok((target_channel.clone(), entries))
+                            }
+                        }
+                    };
+                    let print_entry = |e: &dialtone::channel_log::ChannelLogEntry| {
+                        if opts.json {
+                            println!("{}", serde_json::to_string(e).unwrap_or_default());
+                        } else {
+                            let task_part = e
+                                .task_id
+                                .as_deref()
+                                .map(|t| format!(" task={t}"))
+                                .unwrap_or_default();
+                            println!(
+                                "{} [{}] {}/{}{task_part} ({}): {}",
+                                e.hlc_ms,
+                                e.channel_id,
+                                e.source,
+                                e.kind,
+                                e.author_node,
+                                e.message
+                            );
+                        }
+                    };
+                    let mut last_ms: Option<u64> = None;
+                    loop {
+                        let (cid, entries) = fetch_entries(last_ms)?;
+                        if opts.json && !opts.follow {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&json!({
+                                    "channel_id": cid,
+                                    "entries": entries
+                                }))
+                                .unwrap_or_default()
+                            );
+                            break;
+                        }
+                        for e in &entries {
+                            print_entry(e);
+                            last_ms = Some(last_ms.map_or(e.hlc_ms, |m| m.max(e.hlc_ms)));
+                        }
+                        if !opts.follow {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
+                    Ok(())
+                }
                 other => Err(format!(
-                    "unknown channel subcommand '{other}' (expected create or manifest)"
+                    "unknown channel subcommand '{other}' (expected create, manifest, secret, allowlist, or log)"
                 )),
             }
         })(),

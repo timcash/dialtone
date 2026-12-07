@@ -1,4 +1,4 @@
-//! Blob-backed plugin registry and installer (`dialtone install <plugin>`).
+//! Blob-backed plugin registry and installer (`dialtone plugin install <plugin>`).
 //!
 //! Every installed plugin stores its canonical bundle/descriptor inside Dialtone's
 //! content-addressed `iroh-blobs` `Blobs` store (tagged by SHA-256 and verified via
@@ -23,24 +23,8 @@ pub const MAX_PLUGIN_BYTES: usize = 32 * 1024 * 1024;
 
 /// Built-in Dialtone CLI subcommands that always take precedence over installed plugins.
 pub const BUILTIN_COMMANDS: &[&str] = &[
-    "up",
-    "join",
-    "channel",
-    "secret",
-    "allowlist",
-    "blob",
-    "link",
-    "log",
-    "invite",
-    "daemon",
-    "probe",
-    "exec",
-    "install",
-    "plugin",
-    "shell",
-    "devices",
-    "status",
-    "help",
+    "up", "join", "channel", "blob", "link", "invite", "daemon", "probe", "exec", "plugin",
+    "shell", "status", "help",
 ];
 
 pub fn is_builtin_command(cmd: &str) -> bool {
@@ -620,7 +604,7 @@ pub fn load_plugin_manifest(plugins_dir: &Path, name: &str) -> Result<PluginMani
     let canonical = validate_plugin_name(name)?;
     let path = manifest_path(plugins_dir, &canonical);
     let raw = fs::read_to_string(&path).map_err(|_| {
-        format!("plugin '{canonical}' is not installed; run 'dialtone install {canonical}'")
+        format!("plugin '{canonical}' is not installed; run 'dialtone plugin install {canonical}'")
     })?;
     let manifest: PluginManifest = serde_json::from_str(&raw)
         .map_err(|e| format!("corrupt plugin manifest {}: {e}", path.display()))?;
@@ -808,7 +792,7 @@ fn unknown_command_message(plugins_dir: &Path, cmd: &str) -> String {
     let installed = list_plugin_names(plugins_dir);
     if installed.is_empty() {
         format!(
-            "unknown command '{cmd}' (no plugins installed; install one with 'dialtone install <plugin>')"
+            "unknown command '{cmd}' (no plugins installed; install one with 'dialtone plugin install <plugin>')"
         )
     } else {
         format!(
@@ -1677,7 +1661,7 @@ mod tests {
         let (root, plugins_dir, blobs) = temp_plugin_env("dispatch-builtin");
         blobs.close_blocking();
 
-        for builtin in ["status", "exec", "plugin", "install", "shell", "up", "help"] {
+        for builtin in ["status", "exec", "plugin", "channel", "shell", "up", "help"] {
             assert!(is_builtin_command(builtin), "missing builtin {builtin}");
             assert!(
                 is_builtin_command(&builtin.to_ascii_uppercase()),
