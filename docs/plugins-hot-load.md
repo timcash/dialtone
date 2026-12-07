@@ -1,5 +1,7 @@
 # Hot-Loadable Dialtone Plugins
 
+> **Note (Dec 6 2026):** The `dialtone-task` plugin (`dialtone-task serve`, `earth.dialtone.task`, `dialtone-task.service`, `DialtoneTask`) was deprecated and disabled on all nodes on Dec 6 2026. References to `task` / `dialtone-task` below are kept solely as historical examples of the generic `blob-binary` plugin manifest and service-unit schema.
+
 This document specifies how Dialtone plugins are discovered, verified, invoked, installed, updated, and removed **without restarting the running `dialtone up` daemon**.
 
 ## Background: How Dialtone Works Today
@@ -65,7 +67,7 @@ Existing `dialtone.plugin.v1` manifests (such as `task` and `shell`) remain vali
   - `stop_grace_secs`: seconds to wait after SIGTERM/stop before force-killing during an upgrade or removal.
   - `os_service`: optional per-OS external unit names (`launchd`, `systemd_user`, `windows_task`) used until a daemon-side supervisor takes ownership.
 
-Example extended manifest for `task`:
+Example extended manifest (using the historical `task` plugin, deprecated Dec 6 2026, as an illustrative `blob-binary` schema example):
 
 ```json
 {
@@ -141,7 +143,7 @@ Dispatched plugin CLIs and plugin `serve` processes can discover and talk to the
 
 ### Future Step: Daemon-Side Plugin Process Supervisor
 
-Today, long-running plugin daemons such as `dialtone-task serve` use per-OS units (`earth.dialtone.task` LaunchAgent, `dialtone-task.service` systemd user unit, `DialtoneTask` Scheduled Task). As a future step:
+Historically, long-running plugin daemons such as the deprecated `dialtone-task serve` (disabled on all nodes Dec 6 2026) used per-OS units (`earth.dialtone.task` LaunchAgent, `dialtone-task.service` systemd user unit, `DialtoneTask` Scheduled Task). As a future step:
 
 - The base daemon already has `dialtone::supervisor::Supervisor` (`src/supervisor.rs`), which manages `ProcessSpec` entries with Unix process-group isolation, stale-tree reaping, and Windows kill-on-close Job Objects, and stops/restarts a single child automatically whenever its `path` or `digest` changes.
 - Extending `POST /api/plugins/install` and `POST /api/plugins/remove` (plus a `POST /api/plugins/restart` endpoint) to reconcile `manifest.service` entries into `Supervisor` would let the base daemon supervise plugin `serve` processes uniformly across macOS, Linux, Windows, and containers without per-plugin OS units.

@@ -1,6 +1,8 @@
 # Metal Fleet Migration Runbook: Channel-Scoped Plugins, Signed Manifest, and Channel Logs (P6)
 
-**Status:** PLAN ONLY - DO NOT RUN WITHOUT TIM'S EXPLICIT APPROVAL AT EVERY GATE.
+> **DEPRECATED / HISTORICAL (Dec 6 2026):** The `dialtone-task` system (`timcash/dialtone-task` plugin and old agent task runner) was deprecated and disabled on all nodes on Dec 6 2026. This runbook is retained for historical archive reference only. Do not run `dialtone-task` migration or service-restart steps.
+
+**Status:** HISTORICAL / DEPRECATED (Dec 6 2026) - `dialtone-task` was deprecated and disabled on all nodes; archive reference only.
 **Target Channel:** `metal` (`channel_id`: `ch-b39d38af727e`)
 **Target Releases:**
 - `timcash/dialtone`: `v0.6.0` (channel plugin keys, `ChannelBlobsProtocol` ACL, streamed >= 8 MB blobs, encrypted channel logs, signed `dialtone.channel.manifest.v1`, `GET /api/channels`)
