@@ -89,6 +89,29 @@ fn sha256_tag(digest: &str) -> String {
     )
 }
 
+#[cfg(target_os = "android")]
+fn try_lock_file(file: &fs::File) -> Result<(), fs::TryLockError> {
+    use std::os::unix::io::AsRawFd;
+    // Rust std's File::try_lock() returns ErrorKind::Unsupported on Android even though
+    // bionic and the Linux kernel implement flock(2).
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::WouldBlock {
+            Err(fs::TryLockError::WouldBlock)
+        } else {
+            Err(fs::TryLockError::Error(err))
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn try_lock_file(file: &fs::File) -> Result<(), fs::TryLockError> {
+    file.try_lock()
+}
+
 /// Take the exclusive lock on `<dir>/store.lock`, retrying for up to `wait` while another
 /// process holds it. Runs once, before the store opens, so it sleeps on the calling thread.
 fn lock_store(dir: &Path, wait: Duration) -> Result<fs::File, String> {
@@ -98,7 +121,7 @@ fn lock_store(dir: &Path, wait: Duration) -> Result<fs::File, String> {
     let deadline = start + wait;
     let mut told = false;
     loop {
-        match file.try_lock() {
+        match try_lock_file(&file) {
             Ok(()) => return Ok(file),
             Err(fs::TryLockError::Error(e)) => {
                 return Err(format!("lock store {}: {e}", dir.display()))

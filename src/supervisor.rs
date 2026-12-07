@@ -170,9 +170,9 @@ mod tree {
     #[cfg(not(unix))]
     pub fn isolate(_cmd: &mut Command) {}
 
-    /// On Linux the node started by `keep_running` gets SIGTERM if the process that started it
+    /// On Linux/Android the node started by `keep_running` gets SIGTERM if the process that started it
     /// dies (on Windows its Job Object does the same).
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub fn die_with_parent(cmd: &mut Command) {
         use std::os::unix::process::CommandExt;
         // SAFETY: prctl is async-signal-safe and touches only the new process.
@@ -184,7 +184,7 @@ mod tree {
         }
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     pub fn die_with_parent(_cmd: &mut Command) {}
 
     /// Become `exe args`. Returns only if that failed.
@@ -612,7 +612,12 @@ impl Supervisor {
         let mut cmd = {
             let header = fs::read(&spec.path).unwrap_or_default();
             if header.starts_with(b":;") {
-                let mut c = Command::new("/bin/sh");
+                let sh = if Path::new("/bin/sh").is_file() {
+                    "/bin/sh"
+                } else {
+                    "/system/bin/sh"
+                };
+                let mut c = Command::new(sh);
                 c.arg(&spec.path).args(&spec.args);
                 c
             } else {

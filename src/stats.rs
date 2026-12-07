@@ -344,7 +344,7 @@ struct StatsSampler {
     prev_macos_cpu_ticks: Option<[u32; 4]>,
     #[cfg(target_os = "windows")]
     prev_win_cpu_ticks: Option<(u64, u64, u64)>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     prev_linux_cpu_ticks: Option<(u64, u64)>,
     prev_net_sample: Option<(u64, u64, Instant)>,
     #[cfg(target_os = "windows")]
@@ -360,7 +360,7 @@ fn sampler_state() -> &'static Mutex<StatsSampler> {
             prev_macos_cpu_ticks: None,
             #[cfg(target_os = "windows")]
             prev_win_cpu_ticks: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             prev_linux_cpu_ticks: None,
             prev_net_sample: None,
             #[cfg(target_os = "windows")]
@@ -820,7 +820,7 @@ fn sample_windows_network(state: &mut StatsSampler, bound_ip: Option<&str>) -> N
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn read_linux_cpu_ticks() -> Option<(u64, u64)> {
     let raw = std::fs::read_to_string("/proc/stat").ok()?;
     let line = raw.lines().next()?;
@@ -845,7 +845,7 @@ fn read_linux_cpu_ticks() -> Option<(u64, u64)> {
     Some((busy, total))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn sample_linux_cpu_percent(state: &mut StatsSampler) -> Option<f64> {
     let first = read_linux_cpu_ticks()?;
     let prev = match state.prev_linux_cpu_ticks {
@@ -874,7 +874,7 @@ fn sample_linux_cpu_percent(state: &mut StatsSampler) -> Option<f64> {
     Some(round_tenth(((d_busy as f64) / (d_total as f64)) * 100.0))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn sample_linux_memory() -> Option<(u64, u64, f64)> {
     if let Ok(raw) = std::fs::read_to_string("/proc/meminfo") {
         let mut total_kb = 0u64;
@@ -903,7 +903,7 @@ fn sample_linux_memory() -> Option<(u64, u64, f64)> {
     None
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn sample_linux_network(state: &mut StatsSampler, bound_ip: Option<&str>) -> NetStats {
     let mut best_name = "eth0".to_string();
     let mut best_rx = 0u64;
@@ -1006,7 +1006,7 @@ pub fn sample_stats(node: &str, bound_ip: Option<&str>, _counter: u64) -> Stats 
             (cpu, mem, disk, net)
         };
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let (cpu_percent, mem, disk, nic) = {
             let cpu = sample_linux_cpu_percent(&mut guard);
             let mem = sample_linux_memory();

@@ -80,7 +80,7 @@ struct WireProbe {
     checks: Vec<(String, bool, String)>,
 }
 
-const OS_NAMES: [&str; 4] = ["", "macos", "linux", "windows"];
+const OS_NAMES: [&str; 5] = ["", "macos", "linux", "windows", "android"];
 
 fn pct(v: Option<f64>) -> u8 {
     v.map(|p| p.round().clamp(0.0, 100.0) as u8)

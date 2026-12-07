@@ -202,7 +202,14 @@ fn resolve_persistent_shell(
                     "bash",
                 ]
             } else {
-                &["bash", "/bin/bash", "/usr/bin/bash", "sh", "/bin/sh"]
+                &[
+                    "bash",
+                    "/bin/bash",
+                    "/usr/bin/bash",
+                    "sh",
+                    "/bin/sh",
+                    "/system/bin/sh",
+                ]
             };
             let exe = find_executable(candidates)
                 .ok_or_else(|| "bash executable not found on this host".to_string())?;
