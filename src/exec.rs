@@ -22,8 +22,6 @@ pub const ALPN: &[u8] = b"dialtone/exec/1";
 const MAX_REQUEST_BYTES: usize = 64 << 10;
 const MAX_RESPONSE_BYTES: usize = 4 << 20;
 const MAX_STREAM_CAPTURE_BYTES: usize = 1 << 20;
-pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
-pub const MAX_TIMEOUT_SECS: u64 = 600;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -82,11 +80,10 @@ pub struct ExecResponse {
     pub elapsed_ms: u64,
 }
 
-fn clamp_timeout(timeout_secs: Option<u64>) -> Duration {
-    let secs = timeout_secs
-        .unwrap_or(DEFAULT_TIMEOUT_SECS)
-        .clamp(1, MAX_TIMEOUT_SECS);
-    Duration::from_secs(secs)
+fn resolve_timeout(timeout_secs: Option<u64>) -> Option<Duration> {
+    timeout_secs
+        .filter(|&secs| secs > 0)
+        .map(Duration::from_secs)
 }
 
 /// Source of Machine and User PATH strings from the Windows registry.
@@ -422,7 +419,7 @@ fn read_bounded_sync<R: Read>(mut reader: R, limit: usize) -> String {
     text
 }
 
-/// Run a bash or PowerShell command on this host with bounded timeout and output capture.
+/// Run a bash or PowerShell command on this host with optional timeout and output capture.
 pub fn run_local_sync(node_name: &str, req: &ExecRequest) -> Result<ExecResponse, String> {
     if req.command.trim().is_empty() {
         return Err("command must not be empty".to_string());
@@ -443,7 +440,7 @@ pub fn run_local_sync(node_name: &str, req: &ExecRequest) -> Result<ExecResponse
     let refreshed_path: Option<String> = None;
 
     let (shell_label, exe, prefix_args) = resolve_shell(req.shell, refreshed_path.as_deref())?;
-    let timeout = clamp_timeout(req.timeout_secs);
+    let timeout = resolve_timeout(req.timeout_secs);
     let started = Instant::now();
 
     let mut cmd = Command::new(&exe);
@@ -493,10 +490,12 @@ pub fn run_local_sync(node_name: &str, req: &ExecRequest) -> Result<ExecResponse
         match child.try_wait() {
             Ok(Some(status)) => break (status.code().unwrap_or(-1), false),
             Ok(None) => {
-                if started.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break (-1, true);
+                if let Some(limit) = timeout {
+                    if started.elapsed() >= limit {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break (-1, true);
+                    }
                 }
                 thread::sleep(Duration::from_millis(20));
             }
@@ -619,8 +618,7 @@ pub async fn remote(
     peer: EndpointId,
     req: &ExecRequest,
 ) -> Result<ExecResponse, String> {
-    let cmd_timeout = clamp_timeout(req.timeout_secs);
-    let rpc_timeout = cmd_timeout + Duration::from_secs(10);
+    let cmd_timeout = resolve_timeout(req.timeout_secs);
     let connect_timeout = Duration::from_secs(10);
 
     let conn = tokio::time::timeout(connect_timeout, endpoint.connect(peer, ALPN))
@@ -645,9 +643,12 @@ pub async fn remote(
         serde_json::from_value(value).map_err(|e| format!("decode exec answer: {e}"))
     };
 
-    let result = tokio::time::timeout(rpc_timeout, exchange)
-        .await
-        .map_err(|_| "remote exec timed out".to_string())?;
+    let result = match cmd_timeout {
+        Some(limit) => tokio::time::timeout(limit + Duration::from_secs(10), exchange)
+            .await
+            .map_err(|_| "remote exec timed out".to_string())?,
+        None => exchange.await,
+    };
     conn.close(0u32.into(), b"done");
     result
 }
@@ -890,5 +891,44 @@ mod tests {
 
         client_ep.close().await;
         let _ = router.shutdown().await;
+    }
+
+    #[test]
+    fn resolve_timeout_has_no_default_and_no_upper_cap() {
+        assert_eq!(resolve_timeout(None), None);
+        assert_eq!(resolve_timeout(Some(0)), None);
+        assert_eq!(resolve_timeout(Some(3600)), Some(Duration::from_secs(3600)));
+    }
+
+    #[test]
+    fn run_local_sync_succeeds_without_timeout_and_honors_explicit_timeout() {
+        let req_unbounded = ExecRequest {
+            shell: Shell::Auto,
+            command: "echo ok".to_string(),
+            cwd: None,
+            timeout_secs: None,
+            admin: false,
+            admin_lease: None,
+        };
+        let resp = run_local_sync("test-node", &req_unbounded).unwrap();
+        assert_eq!(resp.exit_code, 0);
+        assert!(!resp.timed_out);
+        assert!(resp.stdout.contains("ok"));
+
+        let sleep_cmd = if cfg!(windows) {
+            "Start-Sleep -Seconds 3"
+        } else {
+            "sleep 3"
+        };
+        let req_bounded = ExecRequest {
+            shell: Shell::Auto,
+            command: sleep_cmd.to_string(),
+            cwd: None,
+            timeout_secs: Some(1),
+            admin: false,
+            admin_lease: None,
+        };
+        let resp_to = run_local_sync("test-node", &req_bounded).unwrap();
+        assert!(resp_to.timed_out);
     }
 }

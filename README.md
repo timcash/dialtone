@@ -193,7 +193,7 @@ flags:
   --ttl <duration>         TTL for 'dialtone invite' (e.g. 15m, 1h, 7d; default: 24h)
   --shell <shell>          Shell for 'dialtone exec' (auto, bash, powershell; aliases --bash, --powershell)
   --cwd <dir>              Working directory for 'dialtone exec'
-  --timeout <duration>     Timeout for 'dialtone exec' / 'dialtone shell send' (e.g. 30s, 2m; default: 30s)
+  --timeout <duration>     Timeout for 'dialtone exec' (optional, no limit by default) / 'dialtone shell send' (default: 30s)
   --ticket <uri>           Blob ticket URI for 'dialtone plugin install <plugin>'
   --repo <owner/repo>      GitHub plugin repo for 'dialtone plugin install <plugin>' (e.g. timcash/dialtone-shell)
   --file <path>            Local blob path for 'dialtone plugin install <plugin>'

@@ -84,7 +84,7 @@ fn print_usage() {
          \x20 --ttl <duration>         TTL for 'dialtone invite' (e.g. 15m, 1h, 7d; default: 24h)\n\
          \x20 --shell <shell>          Shell for 'dialtone exec' (auto, bash, powershell; aliases --bash, --powershell)\n\
          \x20 --cwd <dir>              Working directory for 'dialtone exec'\n\
-         \x20 --timeout <duration>     Timeout for 'dialtone exec' / 'dialtone shell send' (e.g. 30s, 2m; default: 30s)\n\
+         \x20 --timeout <duration>     Timeout for 'dialtone exec' (optional, no limit by default) / 'dialtone shell send' (default: 30s)\n\
          \x20 --ticket <uri>           Blob ticket URI for 'dialtone plugin install <plugin>'\n\
          \x20 --repo <owner/repo>      GitHub plugin repo for 'dialtone plugin install <plugin>' (e.g. timcash/dialtone-shell)\n\
          \x20 --file <path>            Local blob path for 'dialtone plugin install <plugin>'\n\
@@ -129,7 +129,7 @@ struct CliOptions {
     link_tcp: Option<String>,
     exec_shell: dialtone::exec::Shell,
     exec_cwd: Option<String>,
-    exec_timeout_secs: u64,
+    exec_timeout_secs: Option<u64>,
     exec_command: Vec<String>,
     exec_admin: bool,
     exec_reason: Option<String>,
@@ -214,7 +214,7 @@ fn parse_cli(args: Vec<String>) -> Result<CliOptions, String> {
         link_tcp: None,
         exec_shell: dialtone::exec::Shell::Auto,
         exec_cwd: None,
-        exec_timeout_secs: dialtone::exec::DEFAULT_TIMEOUT_SECS,
+        exec_timeout_secs: None,
         exec_command: Vec::new(),
         exec_admin: false,
         exec_reason: None,
@@ -448,7 +448,7 @@ fn parse_cli(args: Vec<String>) -> Result<CliOptions, String> {
             "--timeout" => {
                 idx += 1;
                 let raw = args.get(idx).ok_or("missing --timeout value")?;
-                opts.exec_timeout_secs = parse_duration_secs(raw)?;
+                opts.exec_timeout_secs = Some(parse_duration_secs(raw)?);
             }
             "--admin" => {
                 opts.exec_admin = true;
@@ -799,8 +799,9 @@ fn local_daemon_http_json(
         .map_err(|e| format!("invalid listen address '{listen_addr}': {e}"))?;
     let mut stream = TcpStream::connect_timeout(&sock_addr, Duration::from_millis(800))
         .map_err(|e| format!("connect local daemon at http://{listen_addr}: {e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(timeout_secs)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(timeout_secs)));
+    let io_timeout = (timeout_secs > 0).then(|| Duration::from_secs(timeout_secs));
+    let _ = stream.set_read_timeout(io_timeout);
+    let _ = stream.set_write_timeout(io_timeout);
     let payload = body_json
         .map(|v| serde_json::to_string(v).unwrap_or_default())
         .unwrap_or_default();
@@ -1992,7 +1993,11 @@ async fn main() {
                 "admin": opts.exec_admin,
                 "admin_lease": admin_lease,
             });
-            let http_timeout = opts.exec_timeout_secs.saturating_add(15);
+            let http_timeout = opts
+                .exec_timeout_secs
+                .filter(|&s| s > 0)
+                .map(|s| s.saturating_add(15))
+                .unwrap_or(0);
             let resp = local_daemon_http_json(
                 &listen,
                 "POST",
@@ -2378,14 +2383,17 @@ async fn main() {
                     } else {
                         None
                     };
+                    let shell_timeout = opts
+                        .exec_timeout_secs
+                        .unwrap_or(dialtone::shell::DEFAULT_TIMEOUT_SECS);
                     let req = dialtone::shell::ShellRequest::Send {
                         name,
                         command,
-                        timeout_secs: Some(opts.exec_timeout_secs),
+                        timeout_secs: Some(shell_timeout),
                         admin: opts.exec_admin,
                         admin_lease,
                     };
-                    let resp = call_shell(&req, opts.exec_timeout_secs.saturating_add(15))?;
+                    let resp = call_shell(&req, shell_timeout.saturating_add(15))?;
                     if opts.json {
                         println!(
                             "{}",
@@ -2544,15 +2552,18 @@ async fn main() {
                                 if trimmed == "detach" || trimmed == ":detach" {
                                     break;
                                 }
+                                let shell_timeout = opts
+                                    .exec_timeout_secs
+                                    .unwrap_or(dialtone::shell::DEFAULT_TIMEOUT_SECS);
                                 let resp = call_shell(
                                     &dialtone::shell::ShellRequest::Send {
                                         name: name.clone(),
                                         command: trimmed.to_string(),
-                                        timeout_secs: Some(opts.exec_timeout_secs),
+                                        timeout_secs: Some(shell_timeout),
                                         admin: false,
                                         admin_lease: None,
                                     },
-                                    opts.exec_timeout_secs.saturating_add(15),
+                                    shell_timeout.saturating_add(15),
                                 )?;
                                 if let Some(r) = resp.get("result") {
                                     if let Some(out) = r.get("stdout").and_then(|v| v.as_str()) {
