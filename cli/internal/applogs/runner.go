@@ -18,7 +18,7 @@ const DefaultLines = 50
 
 // Options holds parsed arguments for dialtone logs.
 type Options struct {
-	Command       string // "", "agent", "capture", "query", "fetch", "index", "test", "doctor"
+	Command       string // "", "agent", "discover", "store", "capture", "query", "fetch", "index", "test", "doctor"
 	App           string
 	Lines         int
 	Follow        bool
@@ -28,6 +28,8 @@ type Options struct {
 	Help          bool
 	Timeout       time.Duration
 	Agent         AgentOptions
+	Discover      DiscoverOptions
+	Store         StoreOptions
 	Capture       CaptureOptions
 	Query         QueryOptions
 	Fetch         FetchOptions
@@ -47,7 +49,9 @@ type Options struct {
 const logsUsageText = `Usage:
   dialtone logs <app> [-n 50] [--follow] [--timeout <secs>] [--file <name>] [--node <name>]
   dialtone logs --list [--node <name>]
+  dialtone logs discover [--node <name>] [--category all|ai|os|cli|desktop] [--json]
   dialtone logs agent [--since 30s] [--node <name>...] [--app <name>...] [--grep <text>] [-i] [-n 50] [--timeout 15s] [--local] [--json]
+  dialtone logs store [--since 20m] [--node <name|all>...] [--app <name>...] [--grep <text>] [-i] [-n 200] [--include-os] [--local] [--dry-run] [--json]
   dialtone logs query [--node <peer>] [--host h] [--provider p] [--model m] [--app a] [--since <when>] [--until <when>] [--grep <text>] [--regex <re>] [-i] [--run <run-id>] [--sort time|host|app|provider|model] [--desc] [--limit N] [--json]
   dialtone logs capture [--apps all|a,b] [-n 200] [--dry-run] [--every 15m] [--json]
   dialtone logs fetch <sha256-or-ticket>
@@ -142,7 +146,7 @@ Collect recent redacted log lines from all AI agents across every mesh node on t
 active Dialtone channel.
 
 Covered agent apps:
-  agy, agy-jobs, codex-cli, claude-code, gemini-cli, dialtone-agent,
+  agy, agy-jobs, codex-cli, claude-code, gemini-cli, grok-cli, dialtone-agent,
   antigravity, chatgpt, claude, grok-bot
 
 Behavior:
@@ -175,6 +179,56 @@ Examples:
   dialtone logs agent --since 5m --grep error -i -n 20 --json
 `
 
+const discoverUsageText = `Usage:
+  dialtone logs discover [--node <peer>] [--category all|ai|os|cli|desktop] [--json]
+
+Read-only search and index of OS and AI tool log locations on a host.
+Discovers standard paths plus custom install locations via:
+  - DIALTONE_LOGS_<APP>_DIR (per-app override)
+  - App env vars (GROK_HOME, CODEX_HOME, CLAUDE_CONFIG_DIR, GROK_BOT_HOME, ANTIGRAVITY_HOME, AGY_HOME, GEMINI_HOME)
+  - XDG_CONFIG_HOME / XDG_DATA_HOME / XDG_STATE_HOME
+  - DIALTONE_LOGS_EXTRA_ROOTS (custom root directories)
+  - Executable PATH sibling logs/log directories
+
+Does not copy or store any log contents.
+
+Flags:
+  --node <peer>       Run discovery on a remote mesh node via dialtone exec
+  --category <name>   Filter by category: all, ai, os, cli, desktop (default: all)
+  --host <name>       Override local host label
+  --json              Emit structured JSON report
+  -h, --help          Show this help text
+`
+
+const storeUsageText = `Usage:
+  dialtone logs store [--since 20m] [--node <peer|all>...] [--app <name>...] [--grep <text>] [-i] [-n 200] [--include-os] [--local] [--dry-run] [--json]
+
+Pull a redacted log slice on demand (across one node, all mesh nodes, or --local)
+and explicitly store it as a Dialtone blob (iroh-blobs) plus local index record.
+
+Flags:
+  --since <when>      Lookback window (default: 20m; e.g. 5m, 20m, 2h, RFC3339)
+  --node <name|all>   Target specific mesh node(s) or "all" (default: all mesh nodes)
+  --app <name>        Filter to specific app(s) (repeatable or comma-separated; accepts aliases)
+  --include-os        Include OS logs alongside AI agent logs
+  --grep <substring>  Filter redacted lines containing substring
+  -i, --ignore-case   Case-insensitive --grep matching
+  -n, --lines <N>     Per-source line cap (default: 200)
+  --timeout <dur>     Per-node remote collection timeout (default: 15s)
+  --local             Collect from the local node only without mesh fan-out
+  --dry-run           Pull and hash redacted lines without writing chunks or sharing a blob
+  --index-dir <dir>   Override local index directory (default: ~/.dialtone/logs-index)
+  --host <name>       Override local host label
+  --json              Emit structured JSON with sha256, blob_ticket, and nodes status
+  -h, --help          Show this help text
+
+Examples:
+  dialtone logs store --since 20m
+  dialtone logs store --since 20m --include-os --json
+  dialtone logs store --since 20m --node node-a --app grok-cli,claude-code
+  dialtone logs store --since 20m --dry-run
+`
+
 // ParseArgs parses dialtone logs arguments regardless of flag/positional ordering.
 func ParseArgs(args []string) (Options, error) {
 	opts := Options{
@@ -185,6 +239,10 @@ func ParseArgs(args []string) (Options, error) {
 		switch strings.ToLower(strings.TrimSpace(args[0])) {
 		case "agent":
 			return parseAgentArgs(args[1:])
+		case "discover":
+			return parseDiscoverArgs(args[1:])
+		case "store":
+			return parseStoreArgs(args[1:])
 		case "capture":
 			return parseCaptureArgs(args[1:])
 		case "query":
@@ -376,6 +434,173 @@ func parseAgentArgs(args []string) (Options, error) {
 			opts.HostName = strings.TrimSpace(strings.TrimPrefix(arg, "--host="))
 		default:
 			return opts, fmt.Errorf("unknown agent argument %q", arg)
+		}
+	}
+	return opts, nil
+}
+
+func parseDiscoverArgs(args []string) (Options, error) {
+	opts := Options{
+		Command: "discover",
+		Discover: DiscoverOptions{
+			Category: "all",
+		},
+	}
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "-h" || arg == "--help" || arg == "help":
+			opts.Help = true
+		case arg == "--json":
+			opts.Discover.JSON = true
+		case arg == "--node":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("flag --node requires a value")
+			}
+			i++
+			opts.Discover.Node = strings.TrimSpace(args[i])
+		case strings.HasPrefix(arg, "--node="):
+			opts.Discover.Node = strings.TrimSpace(strings.TrimPrefix(arg, "--node="))
+		case arg == "--category":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("flag --category requires a value")
+			}
+			i++
+			opts.Discover.Category = strings.ToLower(strings.TrimSpace(args[i]))
+		case strings.HasPrefix(arg, "--category="):
+			opts.Discover.Category = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(arg, "--category=")))
+		case arg == "--host":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("flag --host requires a value")
+			}
+			i++
+			opts.HostName = strings.TrimSpace(args[i])
+		case strings.HasPrefix(arg, "--host="):
+			opts.HostName = strings.TrimSpace(strings.TrimPrefix(arg, "--host="))
+		default:
+			return opts, fmt.Errorf("unknown discover argument %q", arg)
+		}
+	}
+	switch opts.Discover.Category {
+	case "", "all", "ai", "os", "cli", "desktop":
+	default:
+		return opts, fmt.Errorf("invalid --category %q (valid: all, ai, os, cli, desktop)", opts.Discover.Category)
+	}
+	return opts, nil
+}
+
+func parseStoreArgs(args []string) (Options, error) {
+	opts := Options{
+		Command: "store",
+		Store: StoreOptions{
+			Since:   "20m",
+			Lines:   DefaultCaptureLines,
+			Timeout: DefaultAgentNodeTimeout,
+		},
+	}
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "-h" || arg == "--help" || arg == "help":
+			opts.Help = true
+		case arg == "--json":
+			opts.Store.JSON = true
+		case arg == "--local":
+			opts.Store.LocalOnly = true
+		case arg == "--dry-run":
+			opts.Store.DryRun = true
+		case arg == "--include-os":
+			opts.Store.IncludeOS = true
+		case arg == "-i" || arg == "--ignore-case":
+			opts.Store.IgnoreCase = true
+		case arg == "--since":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("flag --since requires a value")
+			}
+			i++
+			opts.Store.Since = strings.TrimSpace(args[i])
+		case strings.HasPrefix(arg, "--since="):
+			opts.Store.Since = strings.TrimSpace(strings.TrimPrefix(arg, "--since="))
+		case arg == "--node":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("flag --node requires a value")
+			}
+			i++
+			opts.Store.Nodes = append(opts.Store.Nodes, strings.TrimSpace(args[i]))
+		case strings.HasPrefix(arg, "--node="):
+			opts.Store.Nodes = append(opts.Store.Nodes, strings.TrimSpace(strings.TrimPrefix(arg, "--node=")))
+		case arg == "--app":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("flag --app requires a value")
+			}
+			i++
+			opts.Store.Apps = append(opts.Store.Apps, strings.TrimSpace(args[i]))
+		case strings.HasPrefix(arg, "--app="):
+			opts.Store.Apps = append(opts.Store.Apps, strings.TrimSpace(strings.TrimPrefix(arg, "--app=")))
+		case arg == "--grep":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("flag --grep requires a value")
+			}
+			i++
+			opts.Store.Grep = args[i]
+		case strings.HasPrefix(arg, "--grep="):
+			opts.Store.Grep = strings.TrimPrefix(arg, "--grep=")
+		case arg == "-n" || arg == "--lines":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("flag %s requires a value", arg)
+			}
+			i++
+			n, err := parsePositiveInt(args[i], arg)
+			if err != nil {
+				return opts, err
+			}
+			opts.Store.Lines = n
+		case strings.HasPrefix(arg, "-n="):
+			n, err := parsePositiveInt(strings.TrimPrefix(arg, "-n="), "-n")
+			if err != nil {
+				return opts, err
+			}
+			opts.Store.Lines = n
+		case strings.HasPrefix(arg, "--lines="):
+			n, err := parsePositiveInt(strings.TrimPrefix(arg, "--lines="), "--lines")
+			if err != nil {
+				return opts, err
+			}
+			opts.Store.Lines = n
+		case arg == "--timeout":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("flag --timeout requires a value")
+			}
+			i++
+			d, err := parseTimeoutArg(args[i])
+			if err != nil {
+				return opts, err
+			}
+			opts.Store.Timeout = d
+		case strings.HasPrefix(arg, "--timeout="):
+			d, err := parseTimeoutArg(strings.TrimPrefix(arg, "--timeout="))
+			if err != nil {
+				return opts, err
+			}
+			opts.Store.Timeout = d
+		case arg == "--index-dir":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("flag --index-dir requires a value")
+			}
+			i++
+			opts.IndexDir = strings.TrimSpace(args[i])
+		case strings.HasPrefix(arg, "--index-dir="):
+			opts.IndexDir = strings.TrimSpace(strings.TrimPrefix(arg, "--index-dir="))
+		case arg == "--host":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("flag --host requires a value")
+			}
+			i++
+			opts.HostName = strings.TrimSpace(args[i])
+		case strings.HasPrefix(arg, "--host="):
+			opts.HostName = strings.TrimSpace(strings.TrimPrefix(arg, "--host="))
+		default:
+			return opts, fmt.Errorf("unknown store argument %q", arg)
 		}
 	}
 	return opts, nil
@@ -730,6 +955,10 @@ func Run(ctx context.Context, env Env, opts Options, stdout, stderr io.Writer) i
 			_, _ = io.WriteString(stdout, queryUsageText)
 		case "agent":
 			_, _ = io.WriteString(stdout, agentUsageText)
+		case "discover":
+			_, _ = io.WriteString(stdout, discoverUsageText)
+		case "store":
+			_, _ = io.WriteString(stdout, storeUsageText)
 		default:
 			_, _ = io.WriteString(stdout, logsUsageText)
 			_, _ = fmt.Fprintf(stdout, "\nApps:\n  %s\n", strings.Join(ValidAppNames(), ", "))
@@ -740,6 +969,10 @@ func Run(ctx context.Context, env Env, opts Options, stdout, stderr io.Writer) i
 	switch opts.Command {
 	case "agent":
 		return runAgent(ctx, env, opts, stdout, stderr)
+	case "discover":
+		return runDiscover(ctx, env, opts, stdout, stderr)
+	case "store":
+		return runStore(ctx, env, opts, stdout, stderr)
 	case "capture":
 		return runCapture(ctx, env, opts, stdout, stderr)
 	case "query":

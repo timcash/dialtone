@@ -1,0 +1,490 @@
+package applogs
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+// DiscoverOptions holds parsed arguments for `dialtone logs discover`.
+type DiscoverOptions struct {
+	Node     string
+	Category string // "all", "ai", "os", "cli", "desktop"
+	JSON     bool
+}
+
+// StoreOptions holds parsed arguments for `dialtone logs store`.
+type StoreOptions struct {
+	Since      string
+	Nodes      []string
+	Apps       []string
+	Grep       string
+	IgnoreCase bool
+	Lines      int
+	Timeout    time.Duration
+	IncludeOS  bool
+	LocalOnly  bool
+	DryRun     bool
+	JSON       bool
+}
+
+// DiscoveredSource summarizes one indexed log source on a host without copying log contents.
+type DiscoveredSource struct {
+	App          string   `json:"app"`
+	Aliases      []string `json:"aliases,omitempty"`
+	Category     string   `json:"category"`
+	Provider     string   `json:"provider"`
+	Installed    bool     `json:"installed"`
+	FileCount    int      `json:"file_count"`
+	NewestFile   string   `json:"newest_file,omitempty"`
+	LastModified string   `json:"last_modified,omitempty"`
+	DynamicPaths []string `json:"dynamic_paths,omitempty"`
+}
+
+// DiscoverReport is the structured output of `dialtone logs discover --json`.
+type DiscoverReport struct {
+	Schema      string             `json:"schema"`
+	Host        string             `json:"host"`
+	OS          string             `json:"os"`
+	Category    string             `json:"category"`
+	GeneratedAt string             `json:"generated_at"`
+	Sources     []DiscoveredSource `json:"sources"`
+}
+
+// StoreReport is the structured output of `dialtone logs store --json`.
+type StoreReport struct {
+	Schema     string            `json:"schema"`
+	Since      string            `json:"since"`
+	DryRun     bool              `json:"dry_run"`
+	LineCount  int               `json:"line_count"`
+	ByteSize   int64             `json:"byte_size"`
+	SHA256     string            `json:"sha256"`
+	BlobTicket string            `json:"blob_ticket,omitempty"`
+	ChunkPath  string            `json:"chunk_path,omitempty"`
+	Nodes      []AgentNodeStatus `json:"nodes"`
+}
+
+// EffectivePathRules combines built-in OS rules with dynamic install-location rules.
+func EffectivePathRules(env Env, spec *AppSpec) []PathRule {
+	base := spec.PathRulesForOS(env.GOOS)
+	dyn := DynamicPathRules(env, spec)
+	out := make([]PathRule, 0, len(base)+len(dyn))
+	for _, r := range base {
+		// Keep synthetic unit-test environments hermetic by skipping host-global
+		// system directories (e.g. /var/log or C:\Windows\Logs) unless FromHost is set.
+		if !env.FromHost && !strings.HasPrefix(r.Template, "~") && !strings.HasPrefix(r.Template, "%") {
+			continue
+		}
+		out = append(out, r)
+	}
+	out = append(out, dyn...)
+	return out
+}
+
+// DynamicPathRules discovers non-standard/custom install locations for an app using:
+//  1. Generic DIALTONE_LOGS_<APP>_DIR env var
+//  2. App-specific env vars (GROK_HOME, CODEX_HOME, CLAUDE_CONFIG_DIR, etc.)
+//  3. XDG_CONFIG_HOME / XDG_DATA_HOME / XDG_STATE_HOME
+//  4. DIALTONE_LOGS_EXTRA_ROOTS (OS path-list of custom install root directories)
+//  5. Binary PATH lookup sibling logs/log directories (host mode only)
+func DynamicPathRules(env Env, spec *AppSpec) []PathRule {
+	if spec == nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	var rules []PathRule
+	addDir := func(dir string, recursive bool) {
+		d := strings.TrimSpace(dir)
+		if d == "" {
+			return
+		}
+		d = filepath.Clean(d)
+		if seen[d] {
+			return
+		}
+		seen[d] = true
+		rules = append(rules, PathRule{
+			Template:   d,
+			Recursive:  recursive,
+			Extensions: defaultExts,
+		})
+	}
+
+	// 1. Generic per-app override: DIALTONE_LOGS_<UPPER_SNAKE>_DIR
+	envKey := "DIALTONE_LOGS_" + strings.ToUpper(strings.ReplaceAll(spec.Name, "-", "_")) + "_DIR"
+	if custom := env.LookupEnv(envKey); custom != "" {
+		for _, part := range filepath.SplitList(custom) {
+			addDir(part, true)
+		}
+	}
+
+	// 2. App-specific env vars (e.g. GROK_HOME, CODEX_HOME, CLAUDE_CONFIG_DIR)
+	for _, k := range spec.EnvVars {
+		val := strings.TrimSpace(env.LookupEnv(k))
+		if val == "" {
+			continue
+		}
+		addDir(val, true)
+		for _, sub := range []string{"logs", "log", "sessions", "projects", "debug"} {
+			cand := filepath.Join(val, sub)
+			if st, err := os.Stat(cand); err == nil && st.IsDir() {
+				addDir(cand, true)
+			}
+		}
+	}
+
+	// 3. XDG base directories (non-Windows)
+	if strings.ToLower(env.GOOS) != "windows" {
+		names := append([]string{spec.Name}, spec.Aliases...)
+		for _, xdgKey := range []string{"XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"} {
+			base := strings.TrimSpace(env.LookupEnv(xdgKey))
+			if base == "" {
+				continue
+			}
+			for _, n := range names {
+				for _, cand := range []string{
+					filepath.Join(base, n, "logs"),
+					filepath.Join(base, n, "log"),
+					filepath.Join(base, n),
+				} {
+					if st, err := os.Stat(cand); err == nil && st.IsDir() {
+						addDir(cand, true)
+					}
+				}
+			}
+		}
+	}
+
+	// 4. Custom extra install roots (DIALTONE_LOGS_EXTRA_ROOTS)
+	if extra := strings.TrimSpace(env.LookupEnv("DIALTONE_LOGS_EXTRA_ROOTS")); extra != "" {
+		names := append([]string{spec.Name}, spec.Aliases...)
+		for _, root := range filepath.SplitList(extra) {
+			root = strings.TrimSpace(root)
+			if root == "" {
+				continue
+			}
+			for _, n := range names {
+				for _, cand := range []string{
+					filepath.Join(root, n, "logs"),
+					filepath.Join(root, n, "log"),
+					filepath.Join(root, n),
+				} {
+					if st, err := os.Stat(cand); err == nil && st.IsDir() {
+						addDir(cand, true)
+					}
+				}
+			}
+		}
+	}
+
+	// 5. Executable PATH lookup (only when using live host env so hermetic unit tests stay isolated)
+	if env.FromHost && len(spec.Binaries) > 0 {
+		for _, bin := range spec.Binaries {
+			resolved, err := exec.LookPath(bin)
+			if err != nil {
+				continue
+			}
+			if realPath, err := filepath.EvalSymlinks(resolved); err == nil {
+				resolved = realPath
+			}
+			binDir := filepath.Dir(resolved)
+			parentDir := filepath.Dir(binDir)
+			for _, cand := range []string{
+				filepath.Join(binDir, "logs"),
+				filepath.Join(parentDir, "logs"),
+				filepath.Join(parentDir, "log"),
+			} {
+				if st, err := os.Stat(cand); err == nil && st.IsDir() {
+					addDir(cand, true)
+				}
+			}
+		}
+	}
+
+	return rules
+}
+
+func matchesDiscoverCategory(spec *AppSpec, category string) bool {
+	switch strings.ToLower(strings.TrimSpace(category)) {
+	case "", "all":
+		return true
+	case "ai":
+		for _, name := range AgentAppNames() {
+			if spec.Name == name {
+				return true
+			}
+		}
+		return false
+	case "os", "cli", "desktop":
+		return strings.EqualFold(spec.Category, category)
+	default:
+		return true
+	}
+}
+
+func runRemoteLogsSubcommand(ctx context.Context, env Env, opts Options, node string, subArgs []string, stdout, stderr io.Writer) int {
+	if err := validateNodeName(node); err != nil {
+		_, _ = fmt.Fprintf(stderr, "dialtone logs: %v\n", err)
+		return 2
+	}
+	remoteSubArgs := append([]string{"logs"}, subArgs...)
+	targetOS := lookupPeerOS(ctx, env, opts, node)
+	remoteCmd := BuildRemoteDialtoneCommand(targetOS, remoteSubArgs)
+	execArgs := []string{"exec", "--node", node, "--", remoteCmd}
+
+	dialtoneBin := opts.DialtoneBin
+	if dialtoneBin == "" {
+		dialtoneBin = resolveDialtoneBinary()
+	}
+	runner := opts.ExecRunner
+	if runner == nil {
+		runner = defaultExecRunner
+	}
+	if err := runner(ctx, dialtoneBin, execArgs, stdout, stderr); err != nil {
+		_, _ = fmt.Fprintf(stderr, "dialtone logs: remote node %q failed: %v\n", node, err)
+		return 1
+	}
+	return 0
+}
+
+func runDiscover(ctx context.Context, env Env, opts Options, stdout, stderr io.Writer) int {
+	if opts.Discover.Node != "" {
+		remoteArgs := []string{"discover"}
+		if opts.Discover.Category != "" && opts.Discover.Category != "all" {
+			remoteArgs = append(remoteArgs, "--category", opts.Discover.Category)
+		}
+		if opts.Discover.JSON {
+			remoteArgs = append(remoteArgs, "--json")
+		}
+		return runRemoteLogsSubcommand(ctx, env, opts, opts.Discover.Node, remoteArgs, stdout, stderr)
+	}
+
+	now := resolveNow(opts)
+	host := resolveHost(env, opts)
+	cat := opts.Discover.Category
+	if cat == "" {
+		cat = "all"
+	}
+
+	report := DiscoverReport{
+		Schema:      "dialtone.logs.discover.v1",
+		Host:        host,
+		OS:          env.GOOS,
+		Category:    cat,
+		GeneratedAt: now.Format(time.RFC3339),
+		Sources:     make([]DiscoveredSource, 0, len(Apps)),
+	}
+
+	for i := range Apps {
+		spec := &Apps[i]
+		if !matchesDiscoverCategory(spec, cat) {
+			continue
+		}
+		cands := DiscoverLogs(env, spec, false)
+		dynRules := DynamicPathRules(env, spec)
+		var dynPaths []string
+		for _, r := range dynRules {
+			dynPaths = append(dynPaths, r.Template)
+		}
+		src := DiscoveredSource{
+			App:          spec.Name,
+			Aliases:      spec.Aliases,
+			Category:     spec.Category,
+			Provider:     ProviderForApp(spec.Name),
+			Installed:    len(cands) > 0 || IsAppInstalled(env, spec),
+			FileCount:    len(cands),
+			DynamicPaths: dynPaths,
+		}
+		if len(cands) > 0 {
+			src.NewestFile = cands[0].path
+			src.LastModified = cands[0].modTime.UTC().Format(time.RFC3339)
+		}
+		report.Sources = append(report.Sources, src)
+	}
+
+	if opts.Discover.JSON {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(report)
+		return 0
+	}
+
+	_, _ = fmt.Fprintf(stdout, "host: %s (%s) category=%s (read-only index; no logs stored)\n", report.Host, report.OS, report.Category)
+	for _, s := range report.Sources {
+		state := "absent"
+		if s.FileCount > 0 {
+			state = fmt.Sprintf("%d file(s), newest=%s (%s)", s.FileCount, s.NewestFile, s.LastModified)
+		} else if s.Installed {
+			state = "installed (no log files yet)"
+		}
+		_, _ = fmt.Fprintf(stdout, "  %-16s [%-7s] %s\n", s.App, s.Category, state)
+		if len(s.DynamicPaths) > 0 {
+			_, _ = fmt.Fprintf(stdout, "                   dynamic: %s\n", strings.Join(s.DynamicPaths, ", "))
+		}
+	}
+	return 0
+}
+
+// runStore pulls the requested redacted log window on demand and explicitly stores it as a Dialtone blob.
+func runStore(ctx context.Context, env Env, opts Options, stdout, stderr io.Writer) int {
+	since := strings.TrimSpace(opts.Store.Since)
+	if since == "" {
+		since = "20m"
+	}
+	apps := append([]string(nil), opts.Store.Apps...)
+	if opts.Store.IncludeOS {
+		if len(apps) == 0 {
+			apps = append(AgentAppNames(), "os")
+		} else {
+			apps = append(apps, "os")
+		}
+	}
+	lines := opts.Store.Lines
+	if lines <= 0 {
+		lines = DefaultCaptureLines
+	}
+
+	// Normalize --node all into mesh-wide fan-out (nil Nodes).
+	var targetNodes []string
+	for _, raw := range opts.Store.Nodes {
+		for _, part := range strings.Split(raw, ",") {
+			n := strings.TrimSpace(part)
+			if n == "" || strings.EqualFold(n, "all") {
+				continue
+			}
+			targetNodes = append(targetNodes, n)
+		}
+	}
+
+	// Reuse runAgent's read-only mesh/local collector in JSON mode to gather the redacted slice.
+	agentOpts := opts
+	agentOpts.Command = "agent"
+	agentOpts.Agent = AgentOptions{
+		Since:      since,
+		Nodes:      targetNodes,
+		Apps:       apps,
+		Grep:       opts.Store.Grep,
+		IgnoreCase: opts.Store.IgnoreCase,
+		Lines:      lines,
+		Timeout:    opts.Store.Timeout,
+		JSON:       true,
+		LocalOnly:  opts.Store.LocalOnly,
+	}
+	var agentBuf, agentErr bytes.Buffer
+	if code := runAgent(ctx, env, agentOpts, &agentBuf, &agentErr); code != 0 {
+		if agentErr.Len() > 0 {
+			_, _ = io.Copy(stderr, &agentErr)
+		}
+		return code
+	}
+	var pulled AgentReport
+	if err := json.Unmarshal(agentBuf.Bytes(), &pulled); err != nil {
+		_, _ = fmt.Fprintf(stderr, "dialtone logs store: decode pulled logs: %v\n", err)
+		return 1
+	}
+
+	var payload bytes.Buffer
+	for _, m := range pulled.Lines {
+		ts := m.Timestamp
+		if ts == "" {
+			ts = pulled.GeneratedAt
+		}
+		_, _ = fmt.Fprintf(&payload, "[%s/%s] %s %s\n", m.Node, m.App, ts, m.Text)
+	}
+	rawBytes := payload.Bytes()
+	sumArr := sha256.Sum256(rawBytes)
+	sumHex := hex.EncodeToString(sumArr[:])
+
+	rep := StoreReport{
+		Schema:    "dialtone.logs.store.v1",
+		Since:     since,
+		DryRun:    opts.Store.DryRun,
+		LineCount: len(pulled.Lines),
+		ByteSize:  int64(len(rawBytes)),
+		SHA256:    sumHex,
+		Nodes:     pulled.Nodes,
+	}
+
+	if !opts.Store.DryRun && len(pulled.Lines) > 0 {
+		store := resolveStore(env, opts)
+		if err := os.MkdirAll(store.ChunksDir(), 0o755); err != nil {
+			_, _ = fmt.Fprintf(stderr, "dialtone logs store: mkdir chunks: %v\n", err)
+			return 1
+		}
+		chunkPath := filepath.Join(store.ChunksDir(), sumHex+".log")
+		if err := atomicWriteFile(chunkPath, rawBytes, 0o600); err != nil {
+			_, _ = fmt.Fprintf(stderr, "dialtone logs store: write chunk: %v\n", err)
+			return 1
+		}
+		rep.ChunkPath = chunkPath
+
+		client := resolveBlobClient(env, opts)
+		shareRes, err := client.Share(ctx, chunkPath)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "dialtone logs store: share blob: %v\n", err)
+			return 1
+		}
+		rep.BlobTicket = shareRes.TicketURI
+
+		now := resolveNow(opts)
+		firstTS := now.Format(time.RFC3339)
+		lastTS := firstTS
+		if pulled.Lines[0].Timestamp != "" {
+			firstTS = pulled.Lines[0].Timestamp
+		}
+		if pulled.Lines[len(pulled.Lines)-1].Timestamp != "" {
+			lastTS = pulled.Lines[len(pulled.Lines)-1].Timestamp
+		}
+		blobHash := shareRes.Blake3Hash
+		if blobHash == "" {
+			blobHash = shareRes.Digest
+		}
+		rec := ChunkRecord{
+			SHA256:         sumHex,
+			BlobTicket:     shareRes.TicketURI,
+			BlobHash:       blobHash,
+			Host:           resolveHost(env, opts),
+			App:            "bundle",
+			Provider:       "dialtone",
+			Model:          "unknown",
+			FirstTimestamp: firstTS,
+			LastTimestamp:  lastTS,
+			CapturedAt:     now.Format(time.RFC3339),
+			LineCount:      len(pulled.Lines),
+			ByteSize:       int64(len(rawBytes)),
+			ChunkFile:      chunkPath,
+		}
+		if _, _, _, err := store.Merge(rec); err != nil {
+			_, _ = fmt.Fprintf(stderr, "dialtone logs store: index merge: %v\n", err)
+			return 1
+		}
+	}
+
+	if opts.Store.JSON {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(rep)
+		return 0
+	}
+	if opts.Store.DryRun {
+		_, _ = fmt.Fprintf(stdout, "dry-run store: %d lines (%d bytes) sha256=%s (not written to blob store)\n",
+			rep.LineCount, rep.ByteSize, rep.SHA256)
+		return 0
+	}
+	if rep.LineCount == 0 {
+		_, _ = fmt.Fprintf(stdout, "no matching log lines found for --since %s (nothing stored)\n", rep.Since)
+		return 0
+	}
+	_, _ = fmt.Fprintf(stdout, "stored log blob: lines=%d bytes=%d sha256=%s\nticket: %s\n",
+		rep.LineCount, rep.ByteSize, rep.SHA256, rep.BlobTicket)
+	return 0
+}

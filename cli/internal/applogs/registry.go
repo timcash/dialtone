@@ -27,13 +27,15 @@ type PathRule struct {
 	TaskSubdirFile string
 }
 
-// AppSpec describes a known desktop app or CLI agent and its OS-specific log locations.
+// AppSpec describes a known desktop app, CLI agent, or OS log source and its OS-specific locations.
 type AppSpec struct {
 	Name                 string
 	Aliases              []string
 	Category             string
 	Description          string
 	Format               OutputFormat
+	EnvVars              []string
+	Binaries             []string
 	DarwinPaths          []PathRule
 	WindowsPaths         []PathRule
 	LinuxPaths           []PathRule
@@ -48,6 +50,20 @@ type Env struct {
 	HomeDir      string
 	LocalAppData string
 	AppData      string
+	FromHost     bool
+	EnvMap       map[string]string
+}
+
+// LookupEnv returns an environment variable from EnvMap if set (for hermetic tests),
+// falling back to os.Getenv only when Env was created from the live host via DefaultEnv().
+func (e Env) LookupEnv(key string) string {
+	if e.EnvMap != nil {
+		return e.EnvMap[key]
+	}
+	if e.FromHost {
+		return os.Getenv(key)
+	}
+	return ""
 }
 
 // DefaultEnv builds an Env from the current host runtime and environment.
@@ -68,6 +84,7 @@ func DefaultEnv() Env {
 		HomeDir:      home,
 		LocalAppData: localAppData,
 		AppData:      appData,
+		FromHost:     true,
 	}
 }
 
@@ -84,6 +101,7 @@ var Apps = []AppSpec{
 		Category:    "desktop",
 		Description: "Claude desktop app",
 		Format:      FormatPlain,
+		EnvVars:     []string{"CLAUDE_DESKTOP_HOME"},
 		DarwinPaths: []PathRule{
 			{Template: "~/Library/Logs/Claude", Recursive: false, Extensions: logOnlyExts},
 		},
@@ -92,20 +110,26 @@ var Apps = []AppSpec{
 			{Template: `%APPDATA%\Claude\logs`, Recursive: false, Extensions: logOnlyExts},
 			{Template: `%LOCALAPPDATA%\Packages\Claude_*\LocalCache\Roaming\Claude\logs`, Recursive: false, Extensions: logOnlyExts},
 		},
+		LinuxPaths: []PathRule{
+			{Template: "~/.config/Claude/logs", Recursive: true, Extensions: logOnlyExts},
+			{Template: "~/.local/share/Claude/logs", Recursive: true, Extensions: logOnlyExts},
+		},
 		DarwinInstalledDirs:  []string{"/Applications/Claude.app", "~/Library/Logs/Claude"},
 		WindowsInstalledDirs: []string{`%LOCALAPPDATA%\Claude`, `%APPDATA%\Claude`, `%LOCALAPPDATA%\Packages\Claude_*`},
+		LinuxInstalledDirs:   []string{"~/.config/Claude", "~/.local/share/Claude"},
 	},
 	{
 		Name:        "antigravity",
 		Category:    "desktop",
 		Description: "Antigravity desktop app",
 		Format:      FormatPlain,
+		EnvVars:     []string{"ANTIGRAVITY_HOME"},
 		DarwinPaths: []PathRule{
-			{Template: "~/Library/Logs/Antigravity", Recursive: false, Extensions: logOnlyExts},
+			{Template: "~/Library/Logs/Antigravity", Recursive: true, Extensions: logOnlyExts},
 		},
 		WindowsPaths: []PathRule{
-			{Template: `%APPDATA%\Antigravity\logs`, Recursive: false, Extensions: logOnlyExts},
-			{Template: `%LOCALAPPDATA%\Antigravity\logs`, Recursive: false, Extensions: logOnlyExts},
+			{Template: `%APPDATA%\Antigravity\logs`, Recursive: true, Extensions: logOnlyExts},
+			{Template: `%LOCALAPPDATA%\Antigravity\logs`, Recursive: true, Extensions: logOnlyExts},
 		},
 		LinuxPaths: []PathRule{
 			{Template: "~/.config/Antigravity/logs", Recursive: true, Extensions: logOnlyExts},
@@ -117,45 +141,98 @@ var Apps = []AppSpec{
 	},
 	{
 		Name:        "chatgpt",
-		Aliases:     []string{"codex"},
+		Aliases:     []string{"codex", "codex-desktop"},
 		Category:    "desktop",
 		Description: "ChatGPT / Codex desktop app",
 		Format:      FormatPlain,
+		EnvVars:     []string{"CHATGPT_HOME", "OPENAI_DESKTOP_HOME"},
 		DarwinPaths: []PathRule{
 			{Template: "~/Library/Logs/com.openai.codex", Recursive: true, Extensions: logOnlyExts},
+			{Template: "~/Library/Logs/ChatGPT", Recursive: true, Extensions: logOnlyExts},
+			{Template: "~/Library/Logs/OpenAI", Recursive: true, Extensions: logOnlyExts},
+			{Template: "~/Library/Application Support/com.openai.chat/logs", Recursive: true, Extensions: logOnlyExts},
 		},
 		WindowsPaths: []PathRule{
 			{Template: `%LOCALAPPDATA%\OpenAI`, Recursive: true, Extensions: logOnlyExts},
 			{Template: `%APPDATA%\OpenAI`, Recursive: true, Extensions: logOnlyExts},
+			{Template: `%LOCALAPPDATA%\ChatGPT\logs`, Recursive: true, Extensions: logOnlyExts},
+			{Template: `%APPDATA%\ChatGPT\logs`, Recursive: true, Extensions: logOnlyExts},
 			{Template: `%APPDATA%\Codex`, Recursive: true, Extensions: logOnlyExts},
 			{Template: `%LOCALAPPDATA%\Packages\OpenAI.Codex_*\LocalCache\Local\Codex\Logs`, Recursive: true, Extensions: logOnlyExts},
 			{Template: `%LOCALAPPDATA%\Packages\OpenAI.Codex_*\LocalCache\Roaming\Codex\Logs`, Recursive: true, Extensions: logOnlyExts},
 		},
-		DarwinInstalledDirs:  []string{"/Applications/ChatGPT.app", "~/Library/Logs/com.openai.codex"},
-		WindowsInstalledDirs: []string{`%LOCALAPPDATA%\OpenAI`, `%APPDATA%\OpenAI`, `%APPDATA%\Codex`, `%LOCALAPPDATA%\Packages\OpenAI.Codex_*`},
+		LinuxPaths: []PathRule{
+			{Template: "~/.config/ChatGPT/logs", Recursive: true, Extensions: logOnlyExts},
+			{Template: "~/.config/Codex/logs", Recursive: true, Extensions: logOnlyExts},
+			{Template: "~/.local/share/Codex/logs", Recursive: true, Extensions: logOnlyExts},
+		},
+		DarwinInstalledDirs:  []string{"/Applications/ChatGPT.app", "~/Library/Logs/com.openai.codex", "~/Library/Logs/ChatGPT"},
+		WindowsInstalledDirs: []string{`%LOCALAPPDATA%\OpenAI`, `%APPDATA%\OpenAI`, `%LOCALAPPDATA%\ChatGPT`, `%APPDATA%\Codex`, `%LOCALAPPDATA%\Packages\OpenAI.Codex_*`},
+		LinuxInstalledDirs:   []string{"~/.config/ChatGPT", "~/.config/Codex", "~/.local/share/Codex"},
 	},
 	{
 		Name:        "grok-bot",
 		Category:    "desktop",
-		Description: "Grok Bot desktop app",
+		Description: "Grok Bot desktop app and daemon",
 		Format:      FormatPlain,
+		EnvVars:     []string{"GROK_BOT_HOME", "GROKBOT_HOME"},
 		DarwinPaths: []PathRule{
 			{Template: "~/Library/Logs/Grok Bot", Recursive: false, Extensions: logOnlyExts},
 			{Template: "~/Library/Application Support/Grok Bot/logs", Recursive: false, Extensions: logOnlyExts},
 			{Template: "~/Library/Application Support/grok-bot-computer-use", Recursive: false, Extensions: logOnlyExts},
+			{Template: "~/.grokbot", Recursive: true, Extensions: defaultExts},
 		},
 		WindowsPaths: []PathRule{
 			{Template: `%APPDATA%\Grok Bot\logs`, Recursive: false, Extensions: logOnlyExts},
 			{Template: `%LOCALAPPDATA%\Grok Bot\logs`, Recursive: false, Extensions: logOnlyExts},
+			{Template: `%USERPROFILE%\.grokbot`, Recursive: true, Extensions: defaultExts},
 		},
-		DarwinInstalledDirs:  []string{"/Applications/Grok Bot.app", "~/Library/Application Support/Grok Bot", "~/Library/Application Support/grok-bot-computer-use"},
-		WindowsInstalledDirs: []string{`%APPDATA%\Grok Bot`, `%LOCALAPPDATA%\Grok Bot`},
+		LinuxPaths: []PathRule{
+			{Template: "~/.grokbot", Recursive: true, Extensions: defaultExts},
+			{Template: "~/.config/Grok Bot/logs", Recursive: true, Extensions: defaultExts},
+			{Template: "~/.local/share/grok-bot/logs", Recursive: true, Extensions: defaultExts},
+		},
+		DarwinInstalledDirs:  []string{"/Applications/Grok Bot.app", "~/Library/Application Support/Grok Bot", "~/Library/Application Support/grok-bot-computer-use", "~/.grokbot"},
+		WindowsInstalledDirs: []string{`%APPDATA%\Grok Bot`, `%LOCALAPPDATA%\Grok Bot`, `%USERPROFILE%\.grokbot`},
+		LinuxInstalledDirs:   []string{"~/.grokbot", "~/.config/Grok Bot", "~/.local/share/grok-bot"},
+	},
+	{
+		Name:        "grok-cli",
+		Aliases:     []string{"grok-build", "grok", "grok-code"},
+		Category:    "cli",
+		Description: "Grok / grok-build CLI unified and session logs",
+		Format:      FormatPlain,
+		EnvVars:     []string{"GROK_HOME", "GROK_CONFIG_DIR", "GROK_BUILD_HOME"},
+		Binaries:    []string{"grok", "grok-build"},
+		DarwinPaths: []PathRule{
+			{Template: "~/.grok/logs", Recursive: true, Extensions: defaultExts},
+			{Template: "~/.grok/sessions", Recursive: true, Extensions: defaultExts},
+			{Template: "~/.config/grok/logs", Recursive: true, Extensions: defaultExts},
+		},
+		WindowsPaths: []PathRule{
+			{Template: `%USERPROFILE%\.grok\logs`, Recursive: true, Extensions: defaultExts},
+			{Template: `%USERPROFILE%\.grok\sessions`, Recursive: true, Extensions: defaultExts},
+			{Template: `%LOCALAPPDATA%\grok\logs`, Recursive: true, Extensions: defaultExts},
+			{Template: `%APPDATA%\grok\logs`, Recursive: true, Extensions: defaultExts},
+		},
+		LinuxPaths: []PathRule{
+			{Template: "~/.grok/logs", Recursive: true, Extensions: defaultExts},
+			{Template: "~/.grok/sessions", Recursive: true, Extensions: defaultExts},
+			{Template: "~/.config/grok/logs", Recursive: true, Extensions: defaultExts},
+			{Template: "~/.local/share/grok/logs", Recursive: true, Extensions: defaultExts},
+		},
+		DarwinInstalledDirs:  []string{"~/.grok", "~/.config/grok"},
+		WindowsInstalledDirs: []string{`%USERPROFILE%\.grok`, `%LOCALAPPDATA%\grok`, `%APPDATA%\grok`},
+		LinuxInstalledDirs:   []string{"~/.grok", "~/.config/grok", "~/.local/share/grok"},
 	},
 	{
 		Name:        "claude-code",
+		Aliases:     []string{"claude-cli"},
 		Category:    "cli",
 		Description: "Claude Code CLI transcripts and debug logs",
 		Format:      FormatClaudeJSONL,
+		EnvVars:     []string{"CLAUDE_CONFIG_DIR"},
+		Binaries:    []string{"claude"},
 		DarwinPaths: []PathRule{
 			{Template: "~/.claude/projects", Recursive: true, Extensions: jsonlOnlyExts, SkipSubdirs: []string{"subagents"}},
 			{Template: "~/.claude/debug", Recursive: true, Extensions: defaultExts},
@@ -175,20 +252,28 @@ var Apps = []AppSpec{
 	{
 		Name:        "codex-cli",
 		Category:    "cli",
-		Description: "Codex CLI logs",
+		Description: "Codex CLI logs and session transcripts",
 		Format:      FormatPlain,
+		EnvVars:     []string{"CODEX_HOME"},
+		Binaries:    []string{"codex"},
 		DarwinPaths: []PathRule{
 			{Template: "~/.codex/log", Recursive: false, Extensions: logOnlyExts},
+			{Template: "~/.codex/sessions", Recursive: true, Extensions: defaultExts},
+			{Template: "~/.codex/archived_sessions", Recursive: true, Extensions: defaultExts},
 		},
 		WindowsPaths: []PathRule{
 			{Template: `%USERPROFILE%\.codex\log`, Recursive: false, Extensions: logOnlyExts},
+			{Template: `%USERPROFILE%\.codex\sessions`, Recursive: true, Extensions: defaultExts},
+			{Template: `%USERPROFILE%\.codex\archived_sessions`, Recursive: true, Extensions: defaultExts},
 		},
 		LinuxPaths: []PathRule{
 			{Template: "~/.codex/log", Recursive: false, Extensions: logOnlyExts},
+			{Template: "~/.codex/sessions", Recursive: true, Extensions: defaultExts},
+			{Template: "~/.codex/archived_sessions", Recursive: true, Extensions: defaultExts},
 		},
-		DarwinInstalledDirs:  []string{"~/.codex/log"},
-		WindowsInstalledDirs: []string{`%USERPROFILE%\.codex\log`},
-		LinuxInstalledDirs:   []string{"~/.codex/log"},
+		DarwinInstalledDirs:  []string{"~/.codex/log", "~/.codex/sessions", "~/.codex"},
+		WindowsInstalledDirs: []string{`%USERPROFILE%\.codex\log`, `%USERPROFILE%\.codex\sessions`, `%USERPROFILE%\.codex`},
+		LinuxInstalledDirs:   []string{"~/.codex/log", "~/.codex/sessions", "~/.codex"},
 	},
 	{
 		Name:        "agy",
@@ -196,6 +281,8 @@ var Apps = []AppSpec{
 		Category:    "cli",
 		Description: "Antigravity CLI logs",
 		Format:      FormatPlain,
+		EnvVars:     []string{"AGY_HOME", "GEMINI_HOME"},
+		Binaries:    []string{"agy"},
 		DarwinPaths: []PathRule{
 			{Template: "~/.gemini/antigravity-cli/log", Recursive: false, Extensions: logAndTxtExts},
 			{Template: "~/.gemini/antigravity-cli", Recursive: false, Extensions: logAndTxtExts},
@@ -407,6 +494,32 @@ var Apps = []AppSpec{
 		WindowsInstalledDirs: []string{`%USERPROFILE%\agy-jobs\*\metaquest-robot`, `%USERPROFILE%\metaquest-robot`, `%LOCALAPPDATA%\metaquest-robot`},
 		LinuxInstalledDirs:   []string{"~/agy-jobs/*/metaquest-robot", "~/metaquest-robot", "~/.local/share/metaquest-robot"},
 	},
+	{
+		Name:        "os",
+		Aliases:     []string{"system", "syslog"},
+		Category:    "os",
+		Description: "Operating system logs (macOS /var/log, Linux /var/log, Windows Logs)",
+		Format:      FormatPlain,
+		EnvVars:     []string{"DIALTONE_OS_LOGS_DIR"},
+		DarwinPaths: []PathRule{
+			{Template: "/var/log/system.log", Recursive: false, Extensions: logOnlyExts},
+			{Template: "/var/log/wifi.log", Recursive: false, Extensions: logOnlyExts},
+			{Template: "/var/log/install.log", Recursive: false, Extensions: logOnlyExts},
+			{Template: "~/Library/Logs", Recursive: false, Extensions: logOnlyExts},
+		},
+		WindowsPaths: []PathRule{
+			{Template: `C:\Windows\Logs\CBS`, Recursive: false, Extensions: logOnlyExts},
+			{Template: `C:\Windows\Logs\DISM`, Recursive: false, Extensions: logOnlyExts},
+			{Template: `C:\Windows\WindowsUpdate.log`, Recursive: false, Extensions: logOnlyExts},
+		},
+		LinuxPaths: []PathRule{
+			{Template: "/var/log", Recursive: false, Extensions: logOnlyExts},
+			{Template: "~/.local/state", Recursive: true, Extensions: logOnlyExts},
+		},
+		DarwinInstalledDirs:  []string{"/var/log"},
+		WindowsInstalledDirs: []string{`C:\Windows\Logs`},
+		LinuxInstalledDirs:   []string{"/var/log"},
+	},
 }
 
 // ResolveApp looks up an AppSpec by canonical name or alias (case-insensitive).
@@ -453,6 +566,7 @@ func AgentAppNames() []string {
 		"codex-cli",
 		"claude-code",
 		"gemini-cli",
+		"grok-cli",
 		"dialtone-agent",
 		"antigravity",
 		"chatgpt",
@@ -469,10 +583,7 @@ func (a *AppSpec) PathRulesForOS(goos string) []PathRule {
 	case "darwin":
 		return a.DarwinPaths
 	default:
-		if len(a.LinuxPaths) > 0 {
-			return a.LinuxPaths
-		}
-		return a.DarwinPaths
+		return a.LinuxPaths
 	}
 }
 
@@ -483,10 +594,7 @@ func (a *AppSpec) installedDirsForOS(goos string) []string {
 	case "darwin":
 		return a.DarwinInstalledDirs
 	default:
-		if len(a.LinuxInstalledDirs) > 0 {
-			return a.LinuxInstalledDirs
-		}
-		return a.DarwinInstalledDirs
+		return a.LinuxInstalledDirs
 	}
 }
 
@@ -515,11 +623,12 @@ func ExpandTemplate(env Env, tmpl string) []string {
 	return []string{p}
 }
 
-// ResolvedCandidatePaths returns the deduplicated list of resolved candidate directories for an app.
+// ResolvedCandidatePaths returns the deduplicated list of resolved candidate directories for an app,
+// including dynamic install-location discovery (env vars, XDG dirs, PATH-relative dirs, extra roots).
 func ResolvedCandidatePaths(env Env, spec *AppSpec) []string {
 	seen := map[string]bool{}
 	var out []string
-	for _, rule := range spec.PathRulesForOS(env.GOOS) {
+	for _, rule := range EffectivePathRules(env, spec) {
 		for _, expanded := range ExpandTemplate(env, rule.Template) {
 			if !seen[expanded] {
 				seen[expanded] = true
@@ -530,7 +639,7 @@ func ResolvedCandidatePaths(env Env, spec *AppSpec) []string {
 	return out
 }
 
-// IsAppInstalled checks whether any known install directory or candidate log directory exists.
+// IsAppInstalled checks whether any known install directory, dynamic path, or candidate log directory exists.
 func IsAppInstalled(env Env, spec *AppSpec) bool {
 	for _, tmpl := range spec.installedDirsForOS(env.GOOS) {
 		for _, p := range ExpandTemplate(env, tmpl) {
@@ -540,6 +649,11 @@ func IsAppInstalled(env Env, spec *AppSpec) bool {
 			if _, err := os.Stat(p); err == nil {
 				return true
 			}
+		}
+	}
+	for _, rule := range DynamicPathRules(env, spec) {
+		if _, err := os.Stat(rule.Template); err == nil {
+			return true
 		}
 	}
 	return false
@@ -608,7 +722,7 @@ func DiscoverLogs(env Env, spec *AppSpec, includeSkippedSubdirs bool) []logCandi
 		})
 	}
 
-	for _, rule := range spec.PathRulesForOS(env.GOOS) {
+	for _, rule := range EffectivePathRules(env, spec) {
 		for _, dir := range ExpandTemplate(env, rule.Template) {
 			if strings.ContainsAny(dir, "*?[") {
 				continue

@@ -19,8 +19,10 @@ func ProviderForApp(appName string) string {
 		return "anthropic"
 	case name == "chatgpt" || name == "codex-cli":
 		return "openai"
-	case name == "grok-bot":
+	case name == "grok-bot" || name == "grok-cli":
 		return "x"
+	case name == "os":
+		return "os"
 	case name == "antigravity" || name == "agy" || name == "agy-jobs" || name == "gemini-cli":
 		return "google"
 	case strings.HasPrefix(name, "dialtone-"):
