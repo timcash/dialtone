@@ -21,7 +21,7 @@ func ProviderForApp(appName string) string {
 		return "openai"
 	case name == "grok-bot":
 		return "x"
-	case name == "antigravity" || name == "agy" || name == "gemini-cli":
+	case name == "antigravity" || name == "agy" || name == "agy-jobs" || name == "gemini-cli":
 		return "google"
 	case strings.HasPrefix(name, "dialtone-"):
 		return "dialtone"
@@ -53,6 +53,8 @@ var (
 	reSpaceTSLine = regexp.MustCompile(`\b(\d{4}[-/]\d{2}[-/]\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?)\b`)
 	// glog prefix: I1206 17:46:42.286609
 	reGlogTSLine = regexp.MustCompile(`^[IWEF](\d{2})(\d{2})\s+(\d{2}:\d{2}:\d{2}(?:\.\d+)?)\b`)
+	// Android logcat prefix: 12-07 11:21:17.383
+	reLogcatTSLine = regexp.MustCompile(`^(\d{2})-(\d{2})\s+(\d{2}:\d{2}:\d{2}(?:\.\d+)?)\b`)
 )
 
 var ignoredModelTokens = map[string]bool{
@@ -216,10 +218,24 @@ func ExtractModel(rawLines, redactedLines []string) string {
 
 // ParseTimestampFromLine tries to extract a timestamp from a single log line and
 // returns it normalized to UTC. refTime supplies the year for glog-style timestamps.
+// Anchored line-prefix formats (glog, logcat) are checked before body timestamps so
+// embedded dates like "expiry=2026-12-08 12:10:20" never override the log entry time.
 func ParseTimestampFromLine(line string, refTime time.Time) (time.Time, bool) {
 	trimmed := strings.TrimSpace(line)
 	if trimmed == "" {
 		return time.Time{}, false
+	}
+
+	if m := reGlogTSLine.FindStringSubmatch(trimmed); len(m) > 3 {
+		if ts, ok := parseMonthDayTime(m[1], m[2], m[3], refTime); ok {
+			return ts, true
+		}
+	}
+
+	if m := reLogcatTSLine.FindStringSubmatch(trimmed); len(m) > 3 {
+		if ts, ok := parseMonthDayTime(m[1], m[2], m[3], refTime); ok {
+			return ts, true
+		}
 	}
 
 	if m := reRFC3339Line.FindStringSubmatch(trimmed); len(m) > 1 {
@@ -242,30 +258,31 @@ func ParseTimestampFromLine(line string, refTime time.Time) (time.Time, bool) {
 		}
 	}
 
-	if m := reGlogTSLine.FindStringSubmatch(trimmed); len(m) > 3 {
-		month, err1 := strconv.Atoi(m[1])
-		day, err2 := strconv.Atoi(m[2])
-		if err1 == nil && err2 == nil && month >= 1 && month <= 12 && day >= 1 && day <= 31 {
-			year := refTime.Year()
-			if year == 0 {
-				year = time.Now().Year()
-			}
-			// Handle Dec->Jan year rollover if refTime is in January and log is from December.
-			if refTime.Month() == time.January && month == 12 {
-				year--
-			}
-			composed := strconv.Itoa(year) + "-" + m[1] + "-" + m[2] + " " + m[3]
-			for _, layout := range []string{
-				"2006-01-02 15:04:05.999999999",
-				"2006-01-02 15:04:05",
-			} {
-				if t, err := time.ParseInLocation(layout, composed, time.Local); err == nil {
-					return t.UTC(), true
-				}
-			}
+	return time.Time{}, false
+}
+
+func parseMonthDayTime(monthStr, dayStr, timeStr string, refTime time.Time) (time.Time, bool) {
+	month, err1 := strconv.Atoi(monthStr)
+	day, err2 := strconv.Atoi(dayStr)
+	if err1 != nil || err2 != nil || month < 1 || month > 12 || day < 1 || day > 31 {
+		return time.Time{}, false
+	}
+	year := refTime.Year()
+	if year == 0 {
+		year = time.Now().Year()
+	}
+	if refTime.Month() == time.January && month == 12 {
+		year--
+	}
+	composed := strconv.Itoa(year) + "-" + monthStr + "-" + dayStr + " " + timeStr
+	for _, layout := range []string{
+		"2006-01-02 15:04:05.999999999",
+		"2006-01-02 15:04:05",
+	} {
+		if t, err := time.ParseInLocation(layout, composed, time.Local); err == nil {
+			return t.UTC(), true
 		}
 	}
-
 	return time.Time{}, false
 }
 

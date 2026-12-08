@@ -18,33 +18,38 @@ const DefaultLines = 50
 
 // Options holds parsed arguments for dialtone logs.
 type Options struct {
-	Command     string // "", "capture", "query", "fetch", "index", "test", "doctor"
-	App         string
-	Lines       int
-	Follow      bool
-	File        string
-	Node        string
-	List        bool
-	Help        bool
-	Timeout     time.Duration
-	Capture     CaptureOptions
-	Query       QueryOptions
-	Fetch       FetchOptions
-	Index       IndexOptions
-	SelfTest    SelfTestOptions
-	IndexDir    string
-	HostName    string
-	DialtoneBin string
-	BlobClient  BlobClient
-	NowFunc     func() time.Time
-	ExecRunner  func(ctx context.Context, dialtoneBin string, args []string, stdout, stderr io.Writer) error
+	Command       string // "", "agent", "capture", "query", "fetch", "index", "test", "doctor"
+	App           string
+	Lines         int
+	Follow        bool
+	File          string
+	Node          string
+	List          bool
+	Help          bool
+	Timeout       time.Duration
+	Agent         AgentOptions
+	Capture       CaptureOptions
+	Query         QueryOptions
+	Fetch         FetchOptions
+	Index         IndexOptions
+	SelfTest      SelfTestOptions
+	IndexDir      string
+	HostName      string
+	APIBaseURL    string
+	PeerOS        map[string]string
+	DialtoneBin   string
+	BlobClient    BlobClient
+	NowFunc       func() time.Time
+	ExecRunner    func(ctx context.Context, dialtoneBin string, args []string, stdout, stderr io.Writer) error
+	DiscoverNodes func(ctx context.Context, env Env, opts Options) ([]MeshNode, string, error)
 }
 
 const logsUsageText = `Usage:
   dialtone logs <app> [-n 50] [--follow] [--timeout <secs>] [--file <name>] [--node <name>]
   dialtone logs --list [--node <name>]
+  dialtone logs agent [--since 30s] [--node <name>...] [--app <name>...] [--grep <text>] [-i] [-n 50] [--timeout 15s] [--local] [--json]
+  dialtone logs query [--node <peer>] [--host h] [--provider p] [--model m] [--app a] [--since <when>] [--until <when>] [--grep <text>] [--regex <re>] [-i] [--run <run-id>] [--sort time|host|app|provider|model] [--desc] [--limit N] [--json]
   dialtone logs capture [--apps all|a,b] [-n 200] [--dry-run] [--every 15m] [--json]
-  dialtone logs query [--host h] [--provider p] [--model m] [--app a] [--since 2h|RFC3339] [--sort time|host|app|provider|model] [--desc] [--limit N] [--json]
   dialtone logs fetch <sha256-or-ticket>
   dialtone logs index publish [--json]
   dialtone logs index import <ticket> [--json]
@@ -55,9 +60,9 @@ const logsUsageText = `Usage:
 Options:
   -n, --lines <N>     Number of recent lines to print (default: 50; capture default: 200)
   -f, --follow        Stream newly appended lines until interrupted or --timeout
-  --timeout <secs>    Stop --follow after N seconds (or Go duration like 5s)
-  --file <name>       Read a specific log file by base name (or task id for dialtone-agent)
-  --node <name>       Run dialtone logs on a remote mesh node via dialtone exec
+  --timeout <secs>    Stop --follow after N seconds (or Go duration like 5s); per-node timeout for agent
+  --file <name>       Read a specific log file by base name (or run/task id for dialtone-agent)
+  --node <name>       Target a remote mesh node via dialtone exec (repeatable/comma list for agent)
   --list              List all supported apps, candidate paths, and newest log file
   --apps <list>       (capture) Comma-separated apps or "all" (default: all)
   --dry-run           (capture) Snapshot and redact without writing files or sharing blobs
@@ -65,13 +70,109 @@ Options:
   --host <name>       (query/capture/index) Filter by or override host/node name
   --provider <name>   (query) Filter by provider (anthropic, openai, x, google, dialtone)
   --model <name>      (query) Filter by model substring
-  --app <name>        (query) Filter by app name or alias
-  --since <when>      (query) Filter chunks newer than duration (e.g. 2h) or RFC3339
+  --app <name>        (query/agent) Filter by app name or alias
+  --since <when>      (query/agent) Lower time bound: duration (30s, 5m, 2h, 7d), RFC3339, or 2026-12-08T10:00
+  --until <when>      (query) Upper time bound: duration (10m, 1h), RFC3339, or 2026-12-08T10:00
+  --grep <substring>  (query/agent) Match redacted log lines containing substring
+  --regex <pattern>   (query) Match redacted log lines against regular expression
+  -i, --ignore-case   (query/agent) Case-insensitive matching for --grep and --regex
+  --run <run-id>      (query) Filter to a specific dialtone-agent run ID
   --sort <field>      (query) Sort by time, host, app, provider, or model (default: time)
   --desc              (query) Reverse sort order (descending)
-  --limit <N>         (query) Maximum number of rows to print
-  --json              (capture/query/index) Emit machine-readable JSON output
+  --limit <N>         (query) Maximum number of rows or lines to print
+  --local             (agent) Collect from the local node only without mesh fan-out
+  --json              (agent/capture/query/index) Emit machine-readable JSON output
+  -h, --help          Show help text (use "logs query --help" or "logs agent --help" for details)
+
+Examples:
+  dialtone logs agent
+  dialtone logs agent --since 5m --node legion,rosie --grep error -i
+  dialtone logs query --app agy --since 2h --until 30m --grep timeout -i
+  dialtone logs query --node build-1 --run a1c3138c --json
+  dialtone logs dialtone-agent --file a1c3138c
+`
+
+const queryUsageText = `Usage:
+  dialtone logs query [flags]
+
+Database-style log querying with combinable filters (AND semantics).
+
+Data sources:
+  - Index mode (default): queries captured chunk metadata in ~/.dialtone/logs-index/index.jsonl.
+    When --run <run-id> is given, live dialtone-agent run files matching <UTC>-<cli>-<runid>.log
+    and logs/<run-id>/combined.log are included alongside indexed records tagged with the run ID.
+  - Line mode (--grep or --regex): scans redacted lines from live app log files on disk plus
+    locally cached index chunk files. Redaction runs before pattern matching.
+  - Line time rule: parsed line timestamp (UTC) when present, otherwise file mtime (UTC).
+  - --node vs --host: --host filters records/files by host name locally; --node forwards the
+    query to a remote mesh node via dialtone exec (falling back to ~/.dialtone/bin/dialtone).
+
+Flags:
+  --node <peer>       Run query on a target mesh node via dialtone exec (defaults --host to <peer>)
+  --host <name>       Filter logs by host/node name
+  --app <name>        Filter logs by app name or alias
+  --provider <name>   Filter logs by provider (anthropic, openai, x, google, dialtone)
+  --model <name>      Filter logs by model substring
+  --since <when>      Start of time range: duration (30s, 2h, 7d), RFC3339, or 2026-12-08T10:00 (UTC)
+  --until <when>      End of time range: duration (10m, 1h), RFC3339, or 2026-12-08T10:00 (UTC)
+  --grep <substring>  Return redacted matching lines containing substring
+  --regex <pattern>   Return redacted matching lines matching Go regexp
+  -i, --ignore-case   Case-insensitive matching for --grep and --regex
+  --run <run-id>      Filter by dialtone-agent run ID (<UTC>-<cli>-<runid>.log, logs/<id>/combined.log, or index run_id)
+  --sort <field>      Sort by time, host, app, provider, or model (default: time)
+  --desc              Reverse sort order (descending)
+  --limit <N>         Maximum number of rows or matching lines to return
+  --index-dir <dir>   Override local index directory (default: ~/.dialtone/logs-index)
+  --json              Emit machine-readable JSON output
   -h, --help          Show this help text
+
+Examples:
+  dialtone logs query --host legion --since 2h
+  dialtone logs query --node rosie --app claude-code --since 2026-12-08T10:00 --until 2026-12-08T12:00
+  dialtone logs query --app agy --grep "rate limit" -i --since 1h
+  dialtone logs query --regex "status=(4|5)[0-9]{2}" --limit 50 --json
+  dialtone logs query --run a1c3138c
+  dialtone logs query --run a1c3138c --grep "FAIL" -i
+`
+
+const agentUsageText = `Usage:
+  dialtone logs agent [flags]
+
+Collect recent redacted log lines from all AI agents across every mesh node on the
+active Dialtone channel.
+
+Covered agent apps:
+  agy, agy-jobs, codex-cli, claude-code, gemini-cli, dialtone-agent,
+  antigravity, chatgpt, claude, grok-bot
+
+Behavior:
+  - Default window: past 30 seconds (--since 30s).
+  - Node discovery: queries local loopback /api/mesh (fallback: dialtone probe --json).
+  - Collection: collects local node directly and remote nodes in parallel via dialtone exec
+    using full-path binary fallback (~/.dialtone/bin/dialtone or %USERPROFILE%\.dialtone\bin\dialtone.exe).
+  - Tolerance: unreachable nodes never fail the command; output ends with a summary of
+    reached and unreachable nodes (and --json includes a nodes status array).
+  - Line format: [<node>/<app>] <RFC3339-UTC> <redacted-line>
+  - Line time rule: parsed line timestamp (UTC) when present, otherwise file mtime (UTC).
+  - Redaction: always ON for both local and remote output.
+
+Flags:
+  --since <when>      Lookback window (default: 30s; e.g. 5m, 1h, RFC3339, or 2026-12-08T10:00)
+  --node <name>       Target specific mesh node(s) (repeatable or comma-separated)
+  --app <name>        Filter to specific agent app(s) (repeatable or comma-separated; accepts aliases)
+  --grep <substring>  Filter redacted lines containing substring
+  -i, --ignore-case   Case-insensitive --grep matching
+  -n, --lines <N>     Per-source (per app per node) line cap (default: 50)
+  --timeout <dur>     Per-node remote collection timeout (default: 15s)
+  --local             Collect from the local node only without mesh fan-out
+  --json              Emit structured JSON with nodes status and matching lines
+  -h, --help          Show this help text
+
+Examples:
+  dialtone logs agent
+  dialtone logs agent --since 5m
+  dialtone logs agent --since 10m --node legion,rosie --app agy,claude-code
+  dialtone logs agent --since 5m --grep error -i -n 20 --json
 `
 
 // ParseArgs parses dialtone logs arguments regardless of flag/positional ordering.
@@ -82,6 +183,8 @@ func ParseArgs(args []string) (Options, error) {
 
 	if len(args) > 0 {
 		switch strings.ToLower(strings.TrimSpace(args[0])) {
+		case "agent":
+			return parseAgentArgs(args[1:])
 		case "capture":
 			return parseCaptureArgs(args[1:])
 		case "query":
@@ -170,6 +273,111 @@ func ParseArgs(args []string) (Options, error) {
 		}
 	}
 
+	return opts, nil
+}
+
+func parseAgentArgs(args []string) (Options, error) {
+	opts := Options{
+		Command: "agent",
+		Agent: AgentOptions{
+			Since:   DefaultAgentWindow,
+			Lines:   DefaultAgentLinesPerSource,
+			Timeout: DefaultAgentNodeTimeout,
+		},
+	}
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "-h" || arg == "--help" || arg == "help":
+			opts.Help = true
+		case arg == "--json":
+			opts.Agent.JSON = true
+		case arg == "--local":
+			opts.Agent.LocalOnly = true
+		case arg == "-i" || arg == "--ignore-case":
+			opts.Agent.IgnoreCase = true
+		case arg == "--since":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("flag --since requires a value")
+			}
+			i++
+			opts.Agent.Since = strings.TrimSpace(args[i])
+		case strings.HasPrefix(arg, "--since="):
+			opts.Agent.Since = strings.TrimSpace(strings.TrimPrefix(arg, "--since="))
+		case arg == "--node":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("flag --node requires a value")
+			}
+			i++
+			opts.Agent.Nodes = append(opts.Agent.Nodes, strings.TrimSpace(args[i]))
+		case strings.HasPrefix(arg, "--node="):
+			opts.Agent.Nodes = append(opts.Agent.Nodes, strings.TrimSpace(strings.TrimPrefix(arg, "--node=")))
+		case arg == "--app":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("flag --app requires a value")
+			}
+			i++
+			opts.Agent.Apps = append(opts.Agent.Apps, strings.TrimSpace(args[i]))
+		case strings.HasPrefix(arg, "--app="):
+			opts.Agent.Apps = append(opts.Agent.Apps, strings.TrimSpace(strings.TrimPrefix(arg, "--app=")))
+		case arg == "--grep":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("flag --grep requires a value")
+			}
+			i++
+			opts.Agent.Grep = args[i]
+		case strings.HasPrefix(arg, "--grep="):
+			opts.Agent.Grep = strings.TrimPrefix(arg, "--grep=")
+		case arg == "-n" || arg == "--lines":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("flag %s requires a value", arg)
+			}
+			i++
+			n, err := parsePositiveInt(args[i], arg)
+			if err != nil {
+				return opts, err
+			}
+			opts.Agent.Lines = n
+		case strings.HasPrefix(arg, "-n="):
+			n, err := parsePositiveInt(strings.TrimPrefix(arg, "-n="), "-n")
+			if err != nil {
+				return opts, err
+			}
+			opts.Agent.Lines = n
+		case strings.HasPrefix(arg, "--lines="):
+			n, err := parsePositiveInt(strings.TrimPrefix(arg, "--lines="), "--lines")
+			if err != nil {
+				return opts, err
+			}
+			opts.Agent.Lines = n
+		case arg == "--timeout":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("flag --timeout requires a value")
+			}
+			i++
+			d, err := parseTimeoutArg(args[i])
+			if err != nil {
+				return opts, err
+			}
+			opts.Agent.Timeout = d
+		case strings.HasPrefix(arg, "--timeout="):
+			d, err := parseTimeoutArg(strings.TrimPrefix(arg, "--timeout="))
+			if err != nil {
+				return opts, err
+			}
+			opts.Agent.Timeout = d
+		case arg == "--host":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("flag --host requires a value")
+			}
+			i++
+			opts.HostName = strings.TrimSpace(args[i])
+		case strings.HasPrefix(arg, "--host="):
+			opts.HostName = strings.TrimSpace(strings.TrimPrefix(arg, "--host="))
+		default:
+			return opts, fmt.Errorf("unknown agent argument %q", arg)
+		}
+	}
 	return opts, nil
 }
 
@@ -275,6 +483,8 @@ func parseQueryArgs(args []string) (Options, error) {
 			opts.Query.Desc = true
 		case arg == "--json":
 			opts.Query.JSON = true
+		case arg == "-i" || arg == "--ignore-case":
+			opts.Query.IgnoreCase = true
 		case arg == "--host":
 			if i+1 >= len(args) {
 				return opts, fmt.Errorf("flag --host requires a value")
@@ -283,6 +493,14 @@ func parseQueryArgs(args []string) (Options, error) {
 			opts.Query.Host = strings.TrimSpace(args[i])
 		case strings.HasPrefix(arg, "--host="):
 			opts.Query.Host = strings.TrimSpace(strings.TrimPrefix(arg, "--host="))
+		case arg == "--node":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("flag --node requires a value")
+			}
+			i++
+			opts.Query.Node = strings.TrimSpace(args[i])
+		case strings.HasPrefix(arg, "--node="):
+			opts.Query.Node = strings.TrimSpace(strings.TrimPrefix(arg, "--node="))
 		case arg == "--provider":
 			if i+1 >= len(args) {
 				return opts, fmt.Errorf("flag --provider requires a value")
@@ -315,6 +533,38 @@ func parseQueryArgs(args []string) (Options, error) {
 			opts.Query.Since = strings.TrimSpace(args[i])
 		case strings.HasPrefix(arg, "--since="):
 			opts.Query.Since = strings.TrimSpace(strings.TrimPrefix(arg, "--since="))
+		case arg == "--until":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("flag --until requires a value")
+			}
+			i++
+			opts.Query.Until = strings.TrimSpace(args[i])
+		case strings.HasPrefix(arg, "--until="):
+			opts.Query.Until = strings.TrimSpace(strings.TrimPrefix(arg, "--until="))
+		case arg == "--grep":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("flag --grep requires a value")
+			}
+			i++
+			opts.Query.Grep = args[i]
+		case strings.HasPrefix(arg, "--grep="):
+			opts.Query.Grep = strings.TrimPrefix(arg, "--grep=")
+		case arg == "--regex":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("flag --regex requires a value")
+			}
+			i++
+			opts.Query.Regex = args[i]
+		case strings.HasPrefix(arg, "--regex="):
+			opts.Query.Regex = strings.TrimPrefix(arg, "--regex=")
+		case arg == "--run":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("flag --run requires a value")
+			}
+			i++
+			opts.Query.Run = strings.TrimSpace(args[i])
+		case strings.HasPrefix(arg, "--run="):
+			opts.Query.Run = strings.TrimSpace(strings.TrimPrefix(arg, "--run="))
 		case arg == "--sort":
 			if i+1 >= len(args) {
 				return opts, fmt.Errorf("flag --sort requires a value")
@@ -475,16 +725,25 @@ func Run(ctx context.Context, env Env, opts Options, stdout, stderr io.Writer) i
 	}
 
 	if opts.Help {
-		_, _ = io.WriteString(stdout, logsUsageText)
-		_, _ = fmt.Fprintf(stdout, "\nApps:\n  %s\n", strings.Join(ValidAppNames(), ", "))
+		switch opts.Command {
+		case "query":
+			_, _ = io.WriteString(stdout, queryUsageText)
+		case "agent":
+			_, _ = io.WriteString(stdout, agentUsageText)
+		default:
+			_, _ = io.WriteString(stdout, logsUsageText)
+			_, _ = fmt.Fprintf(stdout, "\nApps:\n  %s\n", strings.Join(ValidAppNames(), ", "))
+		}
 		return 0
 	}
 
 	switch opts.Command {
+	case "agent":
+		return runAgent(ctx, env, opts, stdout, stderr)
 	case "capture":
 		return runCapture(ctx, env, opts, stdout, stderr)
 	case "query":
-		return runQuery(env, opts, stdout, stderr)
+		return runQuery(ctx, env, opts, stdout, stderr)
 	case "fetch":
 		return runFetch(ctx, env, opts, stdout, stderr)
 	case "index":
@@ -496,7 +755,7 @@ func Run(ctx context.Context, env Env, opts Options, stdout, stderr io.Writer) i
 	}
 
 	if opts.Node != "" {
-		return runRemoteNode(ctx, opts, stdout, stderr)
+		return runRemoteNode(ctx, env, opts, stdout, stderr)
 	}
 
 	if opts.List {
@@ -602,7 +861,7 @@ func validateNodeName(node string) error {
 	return nil
 }
 
-func runRemoteNode(ctx context.Context, opts Options, stdout, stderr io.Writer) int {
+func runRemoteNode(ctx context.Context, env Env, opts Options, stdout, stderr io.Writer) int {
 	if err := validateNodeName(opts.Node); err != nil {
 		_, _ = fmt.Fprintf(stderr, "dialtone logs: %v\n", err)
 		return 2
@@ -624,23 +883,24 @@ func runRemoteNode(ctx context.Context, opts Options, stdout, stderr io.Writer) 
 		}
 	}
 
-	remoteParts := []string{"dialtone", "logs"}
+	remoteSubArgs := []string{"logs"}
 	if opts.List {
-		remoteParts = append(remoteParts, "--list")
+		remoteSubArgs = append(remoteSubArgs, "--list")
 	} else {
-		remoteParts = append(remoteParts, opts.App)
-		remoteParts = append(remoteParts, "-n", strconv.Itoa(opts.Lines))
+		remoteSubArgs = append(remoteSubArgs, opts.App)
+		remoteSubArgs = append(remoteSubArgs, "-n", strconv.Itoa(opts.Lines))
 		if opts.Follow {
-			remoteParts = append(remoteParts, "--follow")
+			remoteSubArgs = append(remoteSubArgs, "--follow")
 		}
 		if opts.Timeout > 0 {
-			remoteParts = append(remoteParts, "--timeout", opts.Timeout.String())
+			remoteSubArgs = append(remoteSubArgs, "--timeout", opts.Timeout.String())
 		}
 		if opts.File != "" {
-			remoteParts = append(remoteParts, "--file", opts.File)
+			remoteSubArgs = append(remoteSubArgs, "--file", opts.File)
 		}
 	}
-	remoteCmd := strings.Join(remoteParts, " ")
+	targetOS := lookupPeerOS(ctx, env, opts, opts.Node)
+	remoteCmd := BuildRemoteDialtoneCommand(targetOS, remoteSubArgs)
 
 	execArgs := []string{"exec", "--node", opts.Node}
 	if opts.Follow {

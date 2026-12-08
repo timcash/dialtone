@@ -459,7 +459,8 @@ func TestIndexPublishImportSyncQueryAndFetch(t *testing.T) {
 	syncOpts, _ := ParseArgs([]string{"index", "sync", "--node", "node-a", "--index-dir", indexC})
 	syncOpts.BlobClient = sharedBlobs
 	syncOpts.ExecRunner = func(_ context.Context, _ string, args []string, stdout, _ io.Writer) error {
-		if !strings.Contains(strings.Join(args, " "), "exec --node node-a -- dialtone logs index publish") {
+		joined := strings.Join(args, " ")
+		if !strings.Contains(joined, "exec --node node-a -- ") || !strings.Contains(joined, "logs index publish") {
 			return fmt.Errorf("unexpected sync exec args: %v", args)
 		}
 		_, _ = fmt.Fprintln(stdout, manifestTicket)

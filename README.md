@@ -257,8 +257,11 @@ dialtone agent doctor --json
 
 # Capture, redact, and query local or remote app logs via the installed logs plugin
 dialtone logs --list --node node-beta
+dialtone logs agent --since 5m
 dialtone logs capture --apps claude --dry-run
 dialtone logs query --since 2h --limit 20 --json
+dialtone logs query --node node-beta --app agy --grep timeout -i --since 2h --until 10m
+dialtone logs query --run <run-id>
 dialtone logs test --json
 
 # Register the OS login daemon (enables signed A/B self-updates inside ~/.dialtone/bin)

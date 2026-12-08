@@ -73,6 +73,7 @@ func DefaultEnv() Env {
 
 var defaultExts = []string{".log", ".txt", ".jsonl", ".out", ".err"}
 var logAndTxtExts = []string{".log", ".txt"}
+var logOutErrExts = []string{".log", ".out", ".err"}
 var logOnlyExts = []string{".log"}
 var jsonlOnlyExts = []string{".jsonl"}
 
@@ -106,8 +107,13 @@ var Apps = []AppSpec{
 			{Template: `%APPDATA%\Antigravity\logs`, Recursive: false, Extensions: logOnlyExts},
 			{Template: `%LOCALAPPDATA%\Antigravity\logs`, Recursive: false, Extensions: logOnlyExts},
 		},
+		LinuxPaths: []PathRule{
+			{Template: "~/.config/Antigravity/logs", Recursive: true, Extensions: logOnlyExts},
+			{Template: "~/.local/share/Antigravity/logs", Recursive: true, Extensions: logOnlyExts},
+		},
 		DarwinInstalledDirs:  []string{"/Applications/Antigravity.app", "~/Library/Logs/Antigravity"},
 		WindowsInstalledDirs: []string{`%APPDATA%\Antigravity`, `%LOCALAPPDATA%\Antigravity`},
+		LinuxInstalledDirs:   []string{"~/.config/Antigravity", "~/.local/share/Antigravity"},
 	},
 	{
 		Name:        "chatgpt",
@@ -207,6 +213,33 @@ var Apps = []AppSpec{
 		LinuxInstalledDirs:   []string{"~/.gemini/antigravity-cli"},
 	},
 	{
+		Name:        "agy-jobs",
+		Category:    "cli",
+		Description: "Antigravity CLI job logs under ~/agy-jobs",
+		Format:      FormatPlain,
+		DarwinPaths: []PathRule{
+			{Template: "~/agy-jobs/*/agy*.log", Recursive: false, Extensions: logOutErrExts},
+			{Template: "~/agy-jobs/*/*.out", Recursive: false, Extensions: logOutErrExts},
+			{Template: "~/agy-jobs/*/*.err", Recursive: false, Extensions: logOutErrExts},
+			{Template: "~/agy-jobs/*/logs/agy*.log", Recursive: false, Extensions: logOutErrExts},
+		},
+		WindowsPaths: []PathRule{
+			{Template: `%USERPROFILE%\agy-jobs\*\agy*.log`, Recursive: false, Extensions: logOutErrExts},
+			{Template: `%USERPROFILE%\agy-jobs\*\*.out`, Recursive: false, Extensions: logOutErrExts},
+			{Template: `%USERPROFILE%\agy-jobs\*\*.err`, Recursive: false, Extensions: logOutErrExts},
+			{Template: `%USERPROFILE%\agy-jobs\*\logs\agy*.log`, Recursive: false, Extensions: logOutErrExts},
+		},
+		LinuxPaths: []PathRule{
+			{Template: "~/agy-jobs/*/agy*.log", Recursive: false, Extensions: logOutErrExts},
+			{Template: "~/agy-jobs/*/*.out", Recursive: false, Extensions: logOutErrExts},
+			{Template: "~/agy-jobs/*/*.err", Recursive: false, Extensions: logOutErrExts},
+			{Template: "~/agy-jobs/*/logs/agy*.log", Recursive: false, Extensions: logOutErrExts},
+		},
+		DarwinInstalledDirs:  []string{"~/agy-jobs"},
+		WindowsInstalledDirs: []string{`%USERPROFILE%\agy-jobs`},
+		LinuxInstalledDirs:   []string{"~/agy-jobs"},
+	},
+	{
 		Name:        "gemini-cli",
 		Category:    "cli",
 		Description: "Gemini CLI logs",
@@ -233,20 +266,23 @@ var Apps = []AppSpec{
 		Description: "Dialtone agent worker and task-run logs",
 		Format:      FormatPlain,
 		DarwinPaths: []PathRule{
+			{Template: "~/.dialtone-agent/logs", Recursive: false, Extensions: logOnlyExts},
 			{Template: "~/.dialtone/plugins/agent", Recursive: false, Extensions: logOnlyExts},
 			{Template: "~/.dialtone/plugins/agent/logs", Recursive: false, Extensions: logOnlyExts, TaskSubdirFile: "combined.log"},
 		},
 		WindowsPaths: []PathRule{
+			{Template: `%LOCALAPPDATA%\dialtone-agent\logs`, Recursive: false, Extensions: logOnlyExts},
 			{Template: `%USERPROFILE%\.dialtone\plugins\agent`, Recursive: false, Extensions: logOnlyExts},
 			{Template: `%USERPROFILE%\.dialtone\plugins\agent\logs`, Recursive: false, Extensions: logOnlyExts, TaskSubdirFile: "combined.log"},
 		},
 		LinuxPaths: []PathRule{
+			{Template: "~/.dialtone-agent/logs", Recursive: false, Extensions: logOnlyExts},
 			{Template: "~/.dialtone/plugins/agent", Recursive: false, Extensions: logOnlyExts},
 			{Template: "~/.dialtone/plugins/agent/logs", Recursive: false, Extensions: logOnlyExts, TaskSubdirFile: "combined.log"},
 		},
-		DarwinInstalledDirs:  []string{"~/.dialtone/plugins/agent"},
-		WindowsInstalledDirs: []string{`%USERPROFILE%\.dialtone\plugins\agent`},
-		LinuxInstalledDirs:   []string{"~/.dialtone/plugins/agent"},
+		DarwinInstalledDirs:  []string{"~/.dialtone-agent/logs", "~/.dialtone-agent", "~/.dialtone/plugins/agent"},
+		WindowsInstalledDirs: []string{`%LOCALAPPDATA%\dialtone-agent\logs`, `%LOCALAPPDATA%\dialtone-agent`, `%USERPROFILE%\.dialtone\plugins\agent`},
+		LinuxInstalledDirs:   []string{"~/.dialtone-agent/logs", "~/.dialtone-agent", "~/.dialtone/plugins/agent"},
 	},
 	{
 		Name:        "dialtone-task",
@@ -407,6 +443,22 @@ func ValidAppAliases() []string {
 		}
 	}
 	return out
+}
+
+// AgentAppNames returns the canonical app names covered by `dialtone logs agent`.
+func AgentAppNames() []string {
+	return []string{
+		"agy",
+		"agy-jobs",
+		"codex-cli",
+		"claude-code",
+		"gemini-cli",
+		"dialtone-agent",
+		"antigravity",
+		"chatgpt",
+		"claude",
+		"grok-bot",
+	}
 }
 
 // PathRulesForOS returns the PathRule list for the given OS.
@@ -644,7 +696,8 @@ func FindNewestLog(env Env, spec *AppSpec) (string, error) {
 }
 
 // FindSpecificLog resolves a --file argument within the app's candidate locations.
-// For dialtone-agent, fileName may also be a task ID matching logs/<task-id>/combined.log.
+// For dialtone-agent, fileName may also be a run/task ID matching either
+// <UTC>-<cli>-<runid>.log or logs/<task-id>/combined.log.
 func FindSpecificLog(env Env, spec *AppSpec, fileName string) (string, error) {
 	if err := ValidateFileFlag(fileName); err != nil {
 		return "", err
@@ -677,5 +730,104 @@ func FindSpecificLog(env Env, spec *AppSpec, fileName string) (string, error) {
 			return c.path, nil
 		}
 	}
+
+	// Special case: dialtone-agent --file <run-id> -> <UTC>-<cli>-<runid>.log
+	if spec.Name == "dialtone-agent" {
+		for _, c := range candidates {
+			if MatchAgentRunID(c.path, fileName) {
+				return c.path, nil
+			}
+		}
+	}
 	return "", nil
+}
+
+// ExtractAgentRunID extracts a dialtone-agent run ID from either
+// `<UTC>-<cli>-<runid>.log` or `.../logs/<runid>/(combined|stdout|stderr).log`.
+func ExtractAgentRunID(path string) string {
+	normalized := strings.ReplaceAll(strings.TrimSpace(path), "\\", "/")
+	if normalized == "" {
+		return ""
+	}
+	parts := strings.Split(normalized, "/")
+	base := parts[len(parts)-1]
+	lowerBase := strings.ToLower(base)
+
+	// Subdirectory layout: .../logs/<runid>/combined.log (or stdout.log / stderr.log)
+	if (lowerBase == "combined.log" || lowerBase == "stdout.log" || lowerBase == "stderr.log") && len(parts) >= 2 {
+		parent := parts[len(parts)-2]
+		if parent != "" && parent != "." && parent != ".." && strings.ToLower(parent) != "logs" {
+			return parent
+		}
+	}
+
+	// Flat layout: <UTC>-<cli>-<runid>.log (e.g. 20261207T204644Z-agy-a1c3138c.log)
+	if strings.HasSuffix(lowerBase, ".log") {
+		stem := base[:len(base)-len(".log")]
+		firstDash := strings.IndexByte(stem, '-')
+		if firstDash > 0 && looksLikeCompactUTC(stem[:firstDash]) {
+			rest := stem[firstDash+1:]
+			// Known CLI names that may contain a hyphen.
+			for _, cli := range []string{"claude-code-", "codex-cli-", "gemini-cli-", "dialtone-agent-", "grok-bot-"} {
+				if len(rest) > len(cli) && strings.EqualFold(rest[:len(cli)], cli) {
+					return rest[len(cli):]
+				}
+			}
+			if idx := strings.IndexByte(rest, '-'); idx > 0 && idx+1 < len(rest) {
+				return rest[idx+1:]
+			}
+		}
+	}
+	return ""
+}
+
+func looksLikeCompactUTC(s string) bool {
+	// Matches YYYYMMDDTHHMMSSZ (16 chars)
+	if len(s) != 16 || s[8] != 'T' || (s[15] != 'Z' && s[15] != 'z') {
+		return false
+	}
+	for i, r := range s {
+		if i == 8 || i == 15 {
+			continue
+		}
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// MatchAgentRunID reports whether path belongs to the specified dialtone-agent run ID.
+func MatchAgentRunID(path, runID string) bool {
+	needle := strings.TrimSpace(runID)
+	if needle == "" || strings.TrimSpace(path) == "" {
+		return false
+	}
+	if extracted := ExtractAgentRunID(path); extracted != "" && strings.EqualFold(extracted, needle) {
+		return true
+	}
+	normalized := strings.ReplaceAll(strings.TrimSpace(path), "\\", "/")
+	parts := strings.Split(normalized, "/")
+	base := parts[len(parts)-1]
+	lowerBase := strings.ToLower(base)
+	lowerNeedle := strings.ToLower(needle)
+
+	// Direct filename match (<runid>.log or exact filename)
+	if lowerBase == lowerNeedle || lowerBase == lowerNeedle+".log" {
+		return true
+	}
+	// Suffix match for <UTC>-<cli>-<runid>.log
+	if strings.HasSuffix(lowerBase, ".log") {
+		stem := lowerBase[:len(lowerBase)-len(".log")]
+		if strings.HasSuffix(stem, "-"+lowerNeedle) {
+			return true
+		}
+	}
+	// Subdirectory match: .../logs/<runid>/(combined|stdout|stderr).log
+	if (lowerBase == "combined.log" || lowerBase == "stdout.log" || lowerBase == "stderr.log") && len(parts) >= 2 {
+		if strings.EqualFold(parts[len(parts)-2], needle) {
+			return true
+		}
+	}
+	return false
 }

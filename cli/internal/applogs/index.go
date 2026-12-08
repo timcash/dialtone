@@ -32,6 +32,8 @@ type ChunkRecord struct {
 	CapturedAt     string `json:"captured_at"`
 	SourceFile     string `json:"source_file,omitempty"`
 	ChunkFile      string `json:"chunk_file,omitempty"`
+	RunID          string `json:"run_id,omitempty"`
+	Source         string `json:"source,omitempty"`
 }
 
 // IndexManifest wraps a node's index records for blob publication and cross-node import.
@@ -45,15 +47,21 @@ type IndexManifest struct {
 
 // QueryOptions holds filtering and sorting options for `dialtone logs query`.
 type QueryOptions struct {
-	Host     string
-	Provider string
-	Model    string
-	App      string
-	Since    string
-	Sort     string
-	Desc     bool
-	Limit    int
-	JSON     bool
+	Host       string
+	Node       string
+	Provider   string
+	Model      string
+	App        string
+	Since      string
+	Until      string
+	Grep       string
+	Regex      string
+	IgnoreCase bool
+	Run        string
+	Sort       string
+	Desc       bool
+	Limit      int
+	JSON       bool
 }
 
 // DefaultIndexDir returns ~/.dialtone/logs-index for env.
@@ -180,6 +188,9 @@ func mergeRecord(existing, incoming ChunkRecord) ChunkRecord {
 	if merged.ChunkFile == "" && incoming.ChunkFile != "" {
 		merged.ChunkFile = incoming.ChunkFile
 	}
+	if merged.RunID == "" && incoming.RunID != "" {
+		merged.RunID = incoming.RunID
+	}
 	return merged
 }
 
@@ -244,6 +255,7 @@ func (s *IndexStore) WriteManifest(host string, now time.Time) (string, IndexMan
 	for i, rec := range records {
 		rec.ChunkFile = ""
 		rec.SourceFile = ""
+		rec.Source = ""
 		sharedRecords[i] = rec
 	}
 	manifest := IndexManifest{
@@ -334,17 +346,38 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 	return nil
 }
 
-// ParseSince parses either a relative duration (e.g. "2h", "30m", "7d") or an RFC3339 timestamp.
+// ParseSince parses either a relative duration (e.g. "2h", "30m", "7d") or an
+// RFC3339 / ISO timestamp (e.g. "2026-12-08T10:00:00Z" or "2026-12-08T10:00").
 func ParseSince(raw string, now time.Time) (time.Time, error) {
+	return ParseTimeBound(raw, now, "--since")
+}
+
+// ParseTimeBound parses a time boundary for --since or --until.
+// Supported forms:
+//   - RFC3339 / RFC3339Nano (e.g. 2026-12-08T10:00:00Z, 2026-12-08T10:00:00-08:00)
+//   - UTC timestamp without offset: YYYY-MM-DDTHH:MM, YYYY-MM-DDTHH:MM:SS, YYYY-MM-DD HH:MM, YYYY-MM-DD HH:MM:SS, YYYY-MM-DD
+//   - Relative durations from now: Go durations (30s, 5m, 2h) or day suffix (7d)
+func ParseTimeBound(raw string, now time.Time, flagName string) (time.Time, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return time.Time{}, nil
 	}
+	if flagName == "" {
+		flagName = "--since"
+	}
 	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
 		return t.UTC(), nil
 	}
-	if t, err := time.Parse("2006-01-02", s); err == nil {
-		return t.UTC(), nil
+	for _, layout := range []string{
+		"2006-01-02T15:04:05",
+		"2006-01-02T15:04",
+		"2006-01-02 15:04:05",
+		"2006-01-02 15:04",
+		"2006-01-02",
+	} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.UTC(), nil
+		}
 	}
 	// Support day suffix like "7d" in addition to standard Go durations.
 	if strings.HasSuffix(strings.ToLower(s), "d") {
@@ -355,9 +388,23 @@ func ParseSince(raw string, now time.Time) (time.Time, error) {
 	}
 	d, err := time.ParseDuration(s)
 	if err != nil || d <= 0 {
-		return time.Time{}, fmt.Errorf("invalid --since %q (use duration like 2h or RFC3339 timestamp)", raw)
+		return time.Time{}, fmt.Errorf("invalid %s %q (use duration like 2h, RFC3339, or 2026-12-08T10:00)", flagName, raw)
 	}
 	return now.UTC().Add(-d), nil
+}
+
+func recordMatchesRun(rec ChunkRecord, runID string) bool {
+	needle := strings.TrimSpace(runID)
+	if needle == "" {
+		return true
+	}
+	if rec.RunID != "" && strings.EqualFold(strings.TrimSpace(rec.RunID), needle) {
+		return true
+	}
+	if rec.SourceFile != "" && MatchAgentRunID(rec.SourceFile, needle) {
+		return true
+	}
+	return false
 }
 
 // EffectiveRecordTime returns the record's LastTimestamp if parseable, else CapturedAt.
@@ -384,18 +431,29 @@ func QueryRecords(records []ChunkRecord, q QueryOptions, now time.Time) ([]Chunk
 		return nil, fmt.Errorf("invalid --sort %q (valid: time, host, app, provider, model)", q.Sort)
 	}
 
-	var cutoff time.Time
+	var cutoff, untilTime time.Time
 	if strings.TrimSpace(q.Since) != "" {
 		var err error
-		cutoff, err = ParseSince(q.Since, now)
+		cutoff, err = ParseTimeBound(q.Since, now, "--since")
 		if err != nil {
 			return nil, err
 		}
+	}
+	if strings.TrimSpace(q.Until) != "" {
+		var err error
+		untilTime, err = ParseTimeBound(q.Until, now, "--until")
+		if err != nil {
+			return nil, err
+		}
+	}
+	if !cutoff.IsZero() && !untilTime.IsZero() && untilTime.Before(cutoff) {
+		return nil, fmt.Errorf("--until (%s) must not be before --since (%s)", untilTime.Format(time.RFC3339), cutoff.Format(time.RFC3339))
 	}
 
 	hostFilter := strings.ToLower(strings.TrimSpace(q.Host))
 	providerFilter := strings.ToLower(strings.TrimSpace(q.Provider))
 	modelFilter := strings.ToLower(strings.TrimSpace(q.Model))
+	runFilter := strings.TrimSpace(q.Run)
 	appFilter := strings.ToLower(strings.TrimSpace(q.App))
 	if appFilter != "" {
 		if spec, ok := ResolveApp(appFilter); ok {
@@ -417,9 +475,18 @@ func QueryRecords(records []ChunkRecord, q QueryOptions, now time.Time) ([]Chunk
 		if modelFilter != "" && !strings.Contains(strings.ToLower(rec.Model), modelFilter) {
 			continue
 		}
-		if !cutoff.IsZero() {
+		if runFilter != "" && !recordMatchesRun(rec, runFilter) {
+			continue
+		}
+		if !cutoff.IsZero() || !untilTime.IsZero() {
 			recTime := EffectiveRecordTime(rec)
-			if recTime.IsZero() || recTime.Before(cutoff) {
+			if recTime.IsZero() {
+				continue
+			}
+			if !cutoff.IsZero() && recTime.Before(cutoff) {
+				continue
+			}
+			if !untilTime.IsZero() && recTime.After(untilTime) {
 				continue
 			}
 		}
