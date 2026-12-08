@@ -62,6 +62,8 @@ func TestREADMEVersionCapabilitiesAndHelpMatch(t *testing.T) {
 		label  string
 		needle string
 	}{
+		{"development principles heading", "## Development Principles"},
+		{"plugin test principle", "dialtone <plugin> test"},
 		{"capabilities heading", "## 2. Capabilities"},
 		{"signed channel manifests", "dialtone.channel.manifest.v1"},
 		{"channel log", "dialtone/channel-log/v1"},

@@ -4,6 +4,15 @@ Dialtone is a single-binary **Iroh 1.5 + Rust** peer-to-peer mesh control plane,
 
 Current versions live in [`Cargo.toml`](Cargo.toml) and [`dialtone.json`](dialtone.json) (inspect them with `dialtone --version` or `./dist/dialtone-cli version`).
 
+## Development Principles
+
+1. All prompts and tasks that are part of the business system must be formed in a quantifiable test loop, such as maintaining latency below 40 milliseconds.
+2. All code must be testable through a `dialtone <plugin> test` command.
+3. All software must be written inside a scaffold similar to `timcash/template`.
+4. All code must be accessible and executable through a `dialtone` plugin command.
+5. If a needed command does not exist, report back and ask to build it.
+6. The overall goal is the minimum set of tests that run as fast as possible while still validating the system's stated goal.
+
 ## 1. Install
 
 Install the latest GitHub release via the release install scripts (resolves `releases/latest`, binary only, SHA-256 verified, placed in `~/.local/bin` or `$HOME\.local\bin` on Windows without editing `PATH` or starting a node). Pin a release tag with `--version` / `-Version` or `DIALTONE_VERSION`, or change the target folder with `--install-dir` / `-InstallDir` or `DIALTONE_INSTALL_DIR`. You can also build directly from this repository using the Go CLI in [Section 3](#3-go-developer-cli-cli--dialtonejson).
