@@ -347,19 +347,20 @@ pub fn install_plugin_from_repo(
         .map_err(|e| format!("create temp dir {}: {e}", tmp_dir.display()))?;
 
     let downloaded = tmp_dir.join(&asset);
-    let gh_status = std::process::Command::new("gh")
-        .args([
-            "release",
-            "download",
-            "--repo",
-            &validated_repo,
-            "--pattern",
-            &asset,
-            "--dir",
-            &tmp_dir.to_string_lossy(),
-            "--clobber",
-        ])
-        .output();
+    let mut gh_cmd = std::process::Command::new("gh");
+    gh_cmd.args([
+        "release",
+        "download",
+        "--repo",
+        &validated_repo,
+        "--pattern",
+        &asset,
+        "--dir",
+        &tmp_dir.to_string_lossy(),
+        "--clobber",
+    ]);
+    crate::apply_no_window(&mut gh_cmd);
+    let gh_status = gh_cmd.output();
 
     let got_via_gh = matches!(&gh_status, Ok(o) if o.status.success() && downloaded.is_file());
     if !got_via_gh {
@@ -965,6 +966,7 @@ pub fn build_plugin_command(
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
+    crate::apply_no_window(&mut cmd);
     for secret_var in [
         "DIALTONE_SECRET",
         "DIALTONE_SECRET_KEY",

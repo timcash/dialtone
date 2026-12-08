@@ -64,6 +64,30 @@ pub fn disable_stdio_inheritance() {
 #[cfg(not(windows))]
 pub fn disable_stdio_inheritance() {}
 
+/// Windows process creation flag preventing console child processes from flashing a window.
+#[cfg(windows)]
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Combine `CREATE_NO_WINDOW` with any existing Windows process creation flags.
+#[cfg(windows)]
+pub const fn no_window_flags(existing: u32) -> u32 {
+    existing | CREATE_NO_WINDOW
+}
+
+/// Apply `CREATE_NO_WINDOW` to a child `Command` on Windows so spawned console processes do not
+/// flash a visible window. No-op on non-Windows targets.
+pub fn apply_no_window(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(no_window_flags(0));
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = cmd;
+    }
+}
+
 /// Harden a child `Command` so spawned processes (exec, shell, plugins, supervisor) cannot
 /// inherit dialtone's log handles:
 /// - Windows: clears `HANDLE_FLAG_INHERIT` on dialtone's own standard handles before spawn.
