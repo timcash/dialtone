@@ -59,15 +59,18 @@ func TestREADMEVersionCapabilitiesAndHelpMatch(t *testing.T) {
 
 	// Required capability topics that must match src/ and cli/.
 	requiredTopics := []struct {
-		label string
+		label  string
 		needle string
 	}{
 		{"capabilities heading", "## 2. Capabilities"},
 		{"signed channel manifests", "dialtone.channel.manifest.v1"},
 		{"channel log", "dialtone/channel-log/v1"},
-		{"task plugin", "dialtone/task/1"},
 		{"shell plugin", "dialtone/shell/1"},
-		{"agent plugin", "managed_plugins"},
+		{"plugin manifest schema", "dialtone.plugin.v1"},
+		{"plugin self-test schema", "dialtone.plugin.test.v1"},
+		{"plugin template reference", "timcash/template"},
+		{"agent self-test example", "dialtone agent test --json"},
+		{"logs self-test example", "dialtone logs test --json"},
 		{"gateway listener flag", "--gateway-listen"},
 		{"gateway token flag", "--gateway-token"},
 		{"gateway sanitized state", "/api/state"},
@@ -79,7 +82,7 @@ func TestREADMEVersionCapabilitiesAndHelpMatch(t *testing.T) {
 		{"remote exec", "dialtone/exec/1"},
 		{"login daemon", "dialtone daemon"},
 		{"stuck update repair section", "Repairing a stuck update"},
-		{"repair update command", "dialtone repair update --node <name>"},
+		{"repair update command", "./dist/dialtone-cli repair update --node <name>"},
 	}
 	for _, topic := range requiredTopics {
 		if !strings.Contains(readme, topic.needle) {

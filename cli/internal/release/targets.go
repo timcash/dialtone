@@ -13,7 +13,7 @@ const (
 
 	// DefaultAgentRef is the pinned commit SHA on timcash/dialtone-agent main used when
 	// building dialtone-agent from git without an explicit --agent-ref or --agent-dir override.
-	DefaultAgentRef = "149d7dc7fb06c8a43d2172a0eabd67ecd0f5c8cc"
+	DefaultAgentRef = "dd455b8c724ab1487cd665470a56f42d4daafde1"
 
 	// ChecksumsFileName is the combined SHA-256 checksum manifest written for release builds.
 	ChecksumsFileName = "checksums.txt"
