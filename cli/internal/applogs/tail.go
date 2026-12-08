@@ -4,11 +4,13 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"os"
 	"strings"
 	"time"
+	"unicode/utf16"
 )
 
 const tailChunkSize int64 = 64 * 1024
@@ -71,11 +73,12 @@ func tailLinesWithStats(path string, n int) ([]string, int64, error) {
 		}
 	}
 
-	// Reassemble chunks in forward order.
+	// Reassemble chunks in forward order and normalize UTF-16LE / BOMs (e.g. PowerShell redirection logs).
 	combined := make([]byte, 0, totalRead)
 	for i := len(chunks) - 1; i >= 0; i-- {
 		combined = append(combined, chunks[i]...)
 	}
+	combined = normalizeTextBytes(combined)
 
 	// Trim a single trailing newline so splitting produces exact lines.
 	combined = bytes.TrimSuffix(combined, []byte{'\n'})
@@ -89,6 +92,55 @@ func tailLinesWithStats(path string, n int) ([]string, int64, error) {
 		out = append(out, strings.TrimSuffix(string(b), "\r"))
 	}
 	return out, totalRead, nil
+}
+
+// normalizeTextBytes decodes UTF-16LE (common in Windows PowerShell redirected .out/.err logs)
+// and strips UTF-8/UTF-16 BOMs so line splitting and redaction work cleanly on plain text.
+func normalizeTextBytes(data []byte) []byte {
+	if len(data) == 0 {
+		return data
+	}
+	if bytes.HasPrefix(data, []byte{0xef, 0xbb, 0xbf}) {
+		return data[3:]
+	}
+	isUTF16LE := bytes.HasPrefix(data, []byte{0xff, 0xfe})
+	if isUTF16LE {
+		data = data[2:]
+	} else if len(data) >= 4 && bytes.IndexByte(data, 0) >= 0 {
+		// Detect BOM-less UTF-16LE (e.g. when tailing mid-file): ASCII chars have 0x00 in odd byte positions.
+		sampleLen := len(data)
+		if sampleLen > 256 {
+			sampleLen = 256
+		}
+		evenZeros, oddZeros := 0, 0
+		for i := 0; i < sampleLen; i++ {
+			if data[i] == 0 {
+				if i%2 == 0 {
+					evenZeros++
+				} else {
+					oddZeros++
+				}
+			}
+		}
+		if oddZeros > sampleLen/4 && evenZeros < oddZeros/4 {
+			isUTF16LE = true
+		} else if evenZeros > sampleLen/4 && oddZeros < evenZeros/4 {
+			// Started on an odd byte offset in a UTF-16LE file; drop the leading byte to realign.
+			data = data[1:]
+			isUTF16LE = true
+		}
+	}
+	if !isUTF16LE {
+		return data
+	}
+	if len(data)%2 == 1 {
+		data = data[:len(data)-1]
+	}
+	u16 := make([]uint16, len(data)/2)
+	for i := range u16 {
+		u16[i] = binary.LittleEndian.Uint16(data[2*i : 2*i+2])
+	}
+	return []byte(string(utf16.Decode(u16)))
 }
 
 // FollowFile prints the initial tail of path and then streams appended lines until ctx is canceled.

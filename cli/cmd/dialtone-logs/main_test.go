@@ -26,9 +26,17 @@ func TestDialtoneLogsSubcommandParsing(t *testing.T) {
 	if code := applogs.Run(context.Background(), applogs.DefaultEnv(), helpOpts, &out, &errBuf); code != 0 {
 		t.Fatalf("--help exited %d stderr=%s", code, errBuf.String())
 	}
-	for _, want := range []string{"capture", "query", "fetch", "index publish", "index import"} {
+	for _, want := range []string{"agent", "capture", "query", "fetch", "index publish", "index import"} {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("--help output missing %q:\n%s", want, out.String())
 		}
+	}
+
+	agentOpts, err := applogs.ParseArgs([]string{"agent", "--since", "5m", "--node", "legion,rosie", "--app", "agy", "--grep", "err", "-n", "10", "--json"})
+	if err != nil {
+		t.Fatalf("ParseArgs agent failed: %v", err)
+	}
+	if agentOpts.Command != "agent" || agentOpts.Agent.Since != "5m" || agentOpts.Agent.Lines != 10 || !agentOpts.Agent.JSON {
+		t.Fatalf("unexpected agent opts: %+v", agentOpts)
 	}
 }

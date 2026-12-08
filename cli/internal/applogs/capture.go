@@ -310,6 +310,11 @@ func captureOneApp(
 	firstTS, lastTS := ExtractTimestamps(redactedLines, refTime)
 	model := ExtractModel(rawForModel, redactedLines)
 
+	runID := ""
+	if spec.Name == "dialtone-agent" {
+		runID = ExtractAgentRunID(target)
+	}
+
 	rec := &ChunkRecord{
 		Host:           host,
 		App:            spec.Name,
@@ -322,6 +327,7 @@ func captureOneApp(
 		SHA256:         shaHex,
 		CapturedAt:     now.UTC().Format(time.RFC3339),
 		SourceFile:     filepath.Base(target),
+		RunID:          runID,
 	}
 
 	if dryRun {
@@ -349,13 +355,77 @@ func captureOneApp(
 	return rec, "", nil
 }
 
-func runQuery(env Env, opts Options, stdout, stderr io.Writer) int {
+func runQuery(ctx context.Context, env Env, opts Options, stdout, stderr io.Writer) int {
+	localHost := resolveHost(env, opts)
+	if node := strings.TrimSpace(opts.Query.Node); node != "" {
+		if !strings.EqualFold(node, "local") && !strings.EqualFold(node, "self") && !strings.EqualFold(node, localHost) {
+			return runRemoteQuery(ctx, env, opts, stdout, stderr)
+		}
+		if strings.TrimSpace(opts.Query.Host) == "" {
+			opts.Query.Host = localHost
+		}
+	}
+
 	store := resolveStore(env, opts)
+
+	// Line-level content search (--grep / --regex) reads live log files on disk plus any
+	// locally cached index chunk files, applying redaction before matching.
+	if isLineQuery(opts.Query) {
+		matches, err := QueryLines(env, opts, store)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "dialtone logs query: %v\n", err)
+			return 2
+		}
+		if matches == nil {
+			matches = []LogLineMatch{}
+		}
+		if opts.Query.JSON {
+			enc := json.NewEncoder(stdout)
+			enc.SetIndent("", "  ")
+			if err := enc.Encode(matches); err != nil {
+				_, _ = fmt.Fprintf(stderr, "dialtone logs query: encode json: %v\n", err)
+				return 1
+			}
+			return 0
+		}
+		if len(matches) == 0 {
+			_, _ = fmt.Fprintln(stdout, "No matching log lines found.")
+			return 0
+		}
+		for _, m := range matches {
+			_, _ = fmt.Fprintf(stdout, "[%s/%s] %s (%s) %s\n", m.Node, m.App, m.Timestamp, m.File, m.Text)
+		}
+		return 0
+	}
+
 	records, err := store.Load()
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "dialtone logs query: %v\n", err)
 		return 1
 	}
+
+	// For --run <run-id>, include matching live dialtone-agent run files on disk alongside
+	// indexed chunk records tagged with the run ID.
+	if strings.TrimSpace(opts.Query.Run) != "" {
+		liveRecs, liveErr := discoverLiveRunRecords(env, localHost, opts.Query, resolveNow(opts))
+		if liveErr == nil && len(liveRecs) > 0 {
+			seen := map[string]bool{}
+			for _, rec := range records {
+				if recordMatchesRun(rec, opts.Query.Run) {
+					k := strings.ToLower(rec.Host) + "|" + strings.ToLower(filepath.Base(rec.SourceFile))
+					seen[k] = true
+				}
+			}
+			for _, lr := range liveRecs {
+				k := strings.ToLower(lr.Host) + "|" + strings.ToLower(filepath.Base(lr.SourceFile))
+				if !seen[k] {
+					seen[k] = true
+					records = append(records, lr)
+				}
+			}
+		}
+	}
+
 	results, err := QueryRecords(records, opts.Query, resolveNow(opts))
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "dialtone logs query: %v\n", err)
@@ -384,6 +454,18 @@ func runQuery(env Env, opts Options, stdout, stderr io.Writer) int {
 		if ts == "" {
 			ts = rec.CapturedAt
 		}
+		shaCol := shortSHA(rec.SHA256)
+		if shaCol == "" {
+			if rec.RunID != "" {
+				shaCol = "run:" + rec.RunID
+			} else {
+				shaCol = "(live)"
+			}
+		}
+		ticketCol := truncateTicket(rec.BlobTicket, 48)
+		if rec.Source == "live" && rec.SourceFile != "" {
+			ticketCol = rec.SourceFile
+		}
 		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%d\t%d\t%s\t%s\n",
 			ts,
 			rec.Host,
@@ -392,8 +474,8 @@ func runQuery(env Env, opts Options, stdout, stderr io.Writer) int {
 			rec.Model,
 			rec.LineCount,
 			rec.ByteSize,
-			shortSHA(rec.SHA256),
-			truncateTicket(rec.BlobTicket, 48),
+			shaCol,
+			ticketCol,
 		)
 	}
 	_ = tw.Flush()
@@ -527,7 +609,9 @@ func runIndex(ctx context.Context, env Env, opts Options, stdout, stderr io.Writ
 			runner = defaultExecRunner
 		}
 		var remoteOut, remoteErr bytes.Buffer
-		execArgs := []string{"exec", "--node", peer, "--", "dialtone logs index publish"}
+		targetOS := lookupPeerOS(ctx, env, opts, peer)
+		remoteCmd := BuildRemoteDialtoneCommand(targetOS, []string{"logs", "index", "publish"})
+		execArgs := []string{"exec", "--node", peer, "--", remoteCmd}
 		if err := runner(ctx, dialtoneBin, execArgs, &remoteOut, &remoteErr); err != nil {
 			_, _ = fmt.Fprintf(stderr, "dialtone logs index sync: remote node %q failed: %v (%s)\n", peer, err, strings.TrimSpace(remoteErr.String()))
 			return 1

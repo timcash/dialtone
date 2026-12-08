@@ -506,7 +506,9 @@ func TestRemoteNodeForwardingAndUnreachableError(t *testing.T) {
 		t.Fatalf("expected streamed remote output, got %q", out.String())
 	}
 	joined := strings.Join(capturedArgs, " ")
-	if !strings.Contains(joined, "exec --node node-alpha -- dialtone logs claude -n 5") {
+	if !strings.Contains(joined, "exec --node node-alpha -- ") ||
+		!strings.Contains(joined, `$HOME/.dialtone/bin/dialtone`) ||
+		!strings.Contains(joined, "logs claude -n 5") {
 		t.Fatalf("unexpected exec args: %q", joined)
 	}
 
