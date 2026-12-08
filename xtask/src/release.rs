@@ -72,7 +72,8 @@ fn build(target: Option<&str>) -> R<()> {
         run(Command::new("sudo").args(["apt-get", "install", "-y", "-qq", "musl-tools"]))?;
     }
     say(&format!("Release build for {target} (dist profile)"));
-    run(cargo().args([
+    let mut cmd = cargo();
+    cmd.args([
         "build",
         "-p",
         "dialtone",
@@ -80,7 +81,16 @@ fn build(target: Option<&str>) -> R<()> {
         "dist",
         "--target",
         &target,
-    ]))?;
+    ]);
+    if target == "aarch64-unknown-linux-musl" {
+        if std::env::var_os("CC_aarch64_unknown_linux_musl").is_none() {
+            cmd.env("CC_aarch64_unknown_linux_musl", "musl-gcc");
+        }
+        if std::env::var_os("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER").is_none() {
+            cmd.env("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER", "musl-gcc");
+        }
+    }
+    run(&mut cmd)?;
     let exe = if target.contains("windows") {
         ".exe"
     } else {

@@ -18,7 +18,7 @@ const DefaultLines = 50
 
 // Options holds parsed arguments for dialtone logs.
 type Options struct {
-	Command     string // "", "capture", "query", "fetch", "index"
+	Command     string // "", "capture", "query", "fetch", "index", "test", "doctor"
 	App         string
 	Lines       int
 	Follow      bool
@@ -31,6 +31,7 @@ type Options struct {
 	Query       QueryOptions
 	Fetch       FetchOptions
 	Index       IndexOptions
+	SelfTest    SelfTestOptions
 	IndexDir    string
 	HostName    string
 	DialtoneBin string
@@ -48,6 +49,8 @@ const logsUsageText = `Usage:
   dialtone logs index publish [--json]
   dialtone logs index import <ticket> [--json]
   dialtone logs index sync --node <peer> [--json]
+  dialtone logs test [--json] [--offline]
+  dialtone logs doctor [--json]
 
 Options:
   -n, --lines <N>     Number of recent lines to print (default: 50; capture default: 200)
@@ -87,6 +90,10 @@ func ParseArgs(args []string) (Options, error) {
 			return parseFetchArgs(args[1:])
 		case "index":
 			return parseIndexArgs(args[1:])
+		case "test":
+			return parseSelfTestArgs("test", args[1:])
+		case "doctor":
+			return parseSelfTestArgs("doctor", args[1:])
 		}
 	}
 
@@ -482,6 +489,10 @@ func Run(ctx context.Context, env Env, opts Options, stdout, stderr io.Writer) i
 		return runFetch(ctx, env, opts, stdout, stderr)
 	case "index":
 		return runIndex(ctx, env, opts, stdout, stderr)
+	case "test":
+		return runSelfTest(ctx, opts, stdout, stderr)
+	case "doctor":
+		return runDoctor(env, opts, stdout, stderr)
 	}
 
 	if opts.Node != "" {
