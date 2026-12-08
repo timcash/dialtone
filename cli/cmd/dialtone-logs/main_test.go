@@ -32,7 +32,7 @@ func TestDialtoneLogsSubcommandParsing(t *testing.T) {
 		}
 	}
 
-	agentOpts, err := applogs.ParseArgs([]string{"agent", "--since", "5m", "--node", "legion,rosie", "--app", "agy", "--grep", "err", "-n", "10", "--json"})
+	agentOpts, err := applogs.ParseArgs([]string{"agent", "--since", "5m", "--node", "node-a,node-b", "--app", "agy", "--grep", "err", "-n", "10", "--json"})
 	if err != nil {
 		t.Fatalf("ParseArgs agent failed: %v", err)
 	}

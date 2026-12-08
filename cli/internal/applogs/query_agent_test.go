@@ -221,8 +221,8 @@ func TestBuildRemoteDialtoneCommandAndQuoting(t *testing.T) {
 	opts := Options{
 		App:    "agy",
 		Lines:  10,
-		Node:   "build-1",
-		PeerOS: map[string]string{"build-1": "windows"},
+		Node:   "node-c",
+		PeerOS: map[string]string{"node-c": "windows"},
 		ExecRunner: func(_ context.Context, _ string, args []string, stdout, _ io.Writer) error {
 			captured = append([]string{}, args...)
 			_, _ = fmt.Fprintln(stdout, "win-ok")
@@ -298,7 +298,7 @@ func TestQueryModesAndCombinations(t *testing.T) {
 	store := NewIndexStore(indexDir)
 	if _, _, _, err := store.Merge(
 		ChunkRecord{
-			Host:           "legion",
+			Host:           "node-a",
 			App:            "agy",
 			Provider:       "google",
 			Model:          "gemini-4-neon-high",
@@ -311,7 +311,7 @@ func TestQueryModesAndCombinations(t *testing.T) {
 			CapturedAt:     "2026-12-08T09:31:00Z",
 		},
 		ChunkRecord{
-			Host:           "rosie",
+			Host:           "node-b",
 			App:            "claude-code",
 			Provider:       "anthropic",
 			Model:          "claude-opus-4-6",
@@ -324,7 +324,7 @@ func TestQueryModesAndCombinations(t *testing.T) {
 			CapturedAt:     "2026-12-08T10:46:00Z",
 		},
 		ChunkRecord{
-			Host:           "legion",
+			Host:           "node-a",
 			App:            "dialtone-agent",
 			Provider:       "dialtone",
 			Model:          "unknown",
@@ -348,7 +348,7 @@ func TestQueryModesAndCombinations(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ParseArgs(%v): %v", full, err)
 		}
-		opts.HostName = "legion"
+		opts.HostName = "node-a"
 		opts.NowFunc = func() time.Time { return now }
 		var out, errBuf bytes.Buffer
 		code := Run(context.Background(), env, opts, &out, &errBuf)
@@ -364,9 +364,9 @@ func TestQueryModesAndCombinations(t *testing.T) {
 	if err := json.Unmarshal([]byte(outStr), &recs); err != nil {
 		t.Fatalf("decode json: %v\n%s", err, outStr)
 	}
-	// Window [10:00, 11:00] -> matches only rosie claude-code (10:45Z)
-	if len(recs) != 1 || recs[0].Host != "rosie" || recs[0].App != "claude-code" {
-		t.Fatalf("expected only rosie claude-code in [10:00, 11:00], got: %+v", recs)
+	// Window [10:00, 11:00] -> matches only node-b claude-code (10:45Z)
+	if len(recs) != 1 || recs[0].Host != "node-b" || recs[0].App != "claude-code" {
+		t.Fatalf("expected only node-b claude-code in [10:00, 11:00], got: %+v", recs)
 	}
 
 	// Invalid range (--until before --since) returns exit 2
@@ -384,7 +384,7 @@ func TestQueryModesAndCombinations(t *testing.T) {
 	if err := json.Unmarshal([]byte(outStr), &lines); err != nil {
 		t.Fatalf("decode line json: %v\n%s", err, outStr)
 	}
-	if len(lines) != 1 || lines[0].Node != "legion" || lines[0].App != "agy" || lines[0].File != "cli.log" || lines[0].Timestamp != "2026-12-08T10:15:00Z" {
+	if len(lines) != 1 || lines[0].Node != "node-a" || lines[0].App != "agy" || lines[0].File != "cli.log" || lines[0].Timestamp != "2026-12-08T10:15:00Z" {
 		t.Fatalf("unexpected grep+time matches: %+v", lines)
 	}
 	if strings.Contains(lines[0].Text, "sk-secret-must-not-match-1234567890") || !strings.Contains(lines[0].Text, "[redacted]") {
@@ -403,7 +403,7 @@ func TestQueryModesAndCombinations(t *testing.T) {
 	}
 
 	// 3. --regex + --host + --limit + --desc
-	code, outStr, errStr = runQ("--host", "legion", "--regex", `status=50[234]`, "--desc", "--limit", "2", "--json")
+	code, outStr, errStr = runQ("--host", "node-a", "--regex", `status=50[234]`, "--desc", "--limit", "2", "--json")
 	if code != 0 {
 		t.Fatalf("regex query failed: %d %s", code, errStr)
 	}
@@ -460,12 +460,12 @@ func TestQueryModesAndCombinations(t *testing.T) {
 
 	// 6. --node remote forwarding uses full-exe-path fallback
 	var capturedExec []string
-	remoteOpts, err := ParseArgs([]string{"query", "--node", "build-1", "--app", "agy", "--grep", "timeout", "-i", "--since", "2h", "--until", "30m", "--json"})
+	remoteOpts, err := ParseArgs([]string{"query", "--node", "node-c", "--app", "agy", "--grep", "timeout", "-i", "--since", "2h", "--until", "30m", "--json"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	remoteOpts.HostName = "legion"
-	remoteOpts.PeerOS = map[string]string{"build-1": "windows"}
+	remoteOpts.HostName = "node-a"
+	remoteOpts.PeerOS = map[string]string{"node-c": "windows"}
 	remoteOpts.ExecRunner = func(_ context.Context, _ string, args []string, stdout, _ io.Writer) error {
 		capturedExec = append([]string{}, args...)
 		_, _ = fmt.Fprintln(stdout, "[]")
@@ -477,9 +477,9 @@ func TestQueryModesAndCombinations(t *testing.T) {
 	}
 	joinedExec := strings.Join(capturedExec, " ")
 	for _, want := range []string{
-		"exec --node build-1 -- ",
+		"exec --node node-c -- ",
 		`$env:USERPROFILE\.dialtone\bin\dialtone.exe`,
-		"logs query --host build-1 --app agy --since 2h --until 30m --grep timeout -i --json",
+		"logs query --host node-c --app agy --since 2h --until 30m --grep timeout -i --json",
 	} {
 		if !strings.Contains(joinedExec, want) {
 			t.Fatalf("remote query exec args missing %q:\n%s", want, joinedExec)
@@ -525,14 +525,14 @@ func TestLogsAgentDefaultWindowSinceLabelingUnreachableAndJSON(t *testing.T) {
 	_ = os.WriteFile(daemonLog, []byte("2026-12-08T11:59:55Z non-agent daemon beat\n"), 0o644)
 	_ = os.Chtimes(daemonLog, now.Add(-5*time.Second), now.Add(-5*time.Second))
 
-	// Fake mesh discovery: legion (local), rosie (macos, ok), build-1 (windows, unreachable), vm-us (linux, old plugin)
+	// Fake mesh discovery: node-a (local), node-b (macos, ok), node-c (windows, unreachable), vm-us (linux, old plugin)
 	discover := func(_ context.Context, _ Env, _ Options) ([]MeshNode, string, error) {
 		return []MeshNode{
-			{Name: "legion", OS: "windows", Local: true},
-			{Name: "rosie", OS: "macos", Local: false},
-			{Name: "build-1", OS: "windows", Local: false},
+			{Name: "node-a", OS: "windows", Local: true},
+			{Name: "node-b", OS: "macos", Local: false},
+			{Name: "node-c", OS: "windows", Local: false},
 			{Name: "vm-us", OS: "linux", Local: false},
-		}, "legion", nil
+		}, "node-a", nil
 	}
 
 	var mu sync.Mutex
@@ -552,13 +552,13 @@ func TestLogsAgentDefaultWindowSinceLabelingUnreachableAndJSON(t *testing.T) {
 		mu.Unlock()
 
 		switch nodeName {
-		case "rosie":
+		case "node-b":
 			rep := AgentReport{
 				Since: "30s",
-				Nodes: []AgentNodeStatus{{Node: "rosie", Local: true, OS: "macos", Status: "ok", Lines: 1}},
+				Nodes: []AgentNodeStatus{{Node: "node-b", Local: true, OS: "macos", Status: "ok", Lines: 1}},
 				Lines: []LogLineMatch{
 					{
-						Node:       "rosie",
+						Node:       "node-b",
 						App:        "claude-code",
 						File:       "session.jsonl",
 						Timestamp:  "2026-12-08T11:59:50Z",
@@ -568,8 +568,8 @@ func TestLogsAgentDefaultWindowSinceLabelingUnreachableAndJSON(t *testing.T) {
 				},
 			}
 			return json.NewEncoder(stdout).Encode(rep)
-		case "build-1":
-			_, _ = fmt.Fprintln(stderr, "502: connect to build-1 timed out")
+		case "node-c":
+			_, _ = fmt.Fprintln(stderr, "502: connect to node-c timed out")
 			return fmt.Errorf("exit status 1")
 		case "vm-us":
 			_, _ = fmt.Fprintln(stderr, `dialtone logs: unknown app "agent"`)
@@ -584,7 +584,7 @@ func TestLogsAgentDefaultWindowSinceLabelingUnreachableAndJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	opts.HostName = "legion"
+	opts.HostName = "node-a"
 	opts.NowFunc = func() time.Time { return now }
 	opts.DiscoverNodes = discover
 	opts.ExecRunner = fakeExec
@@ -596,12 +596,12 @@ func TestLogsAgentDefaultWindowSinceLabelingUnreachableAndJSON(t *testing.T) {
 	text := out.String()
 	// Check labeling, content, redaction, and exclusions
 	for _, want := range []string{
-		"[legion/agy] 2026-12-08T11:59:45Z fresh agy line",
-		"[legion/agy-jobs] 2026-12-08T11:59:50Z untimestamped agy job progress line",
-		"[rosie/claude-code] 2026-12-08T11:59:50Z remote claude ok",
-		"[legion/dialtone-agent] 2026-12-08T11:59:52Z agent run step complete",
-		"Nodes reached (2): legion, rosie",
-		"Nodes unreachable (2): build-1 (timed out), vm-us (remote logs plugin needs upgrade (missing 'agent' subcommand))",
+		"[node-a/agy] 2026-12-08T11:59:45Z fresh agy line",
+		"[node-a/agy-jobs] 2026-12-08T11:59:50Z untimestamped agy job progress line",
+		"[node-b/claude-code] 2026-12-08T11:59:50Z remote claude ok",
+		"[node-a/dialtone-agent] 2026-12-08T11:59:52Z agent run step complete",
+		"Nodes reached (2): node-a, node-b",
+		"Nodes unreachable (2): node-c (timed out), vm-us (remote logs plugin needs upgrade (missing 'agent' subcommand))",
 	} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("agent output missing %q:\n%s", want, text)
@@ -620,11 +620,11 @@ func TestLogsAgentDefaultWindowSinceLabelingUnreachableAndJSON(t *testing.T) {
 	}
 
 	// Verify OS-appropriate full-exe-path fallback commands were constructed for each remote node.
-	if !strings.Contains(seenExecByNode["build-1"], `$env:USERPROFILE\.dialtone\bin\dialtone.exe`) {
-		t.Fatalf("expected Windows full-exe fallback for build-1, got: %s", seenExecByNode["build-1"])
+	if !strings.Contains(seenExecByNode["node-c"], `$env:USERPROFILE\.dialtone\bin\dialtone.exe`) {
+		t.Fatalf("expected Windows full-exe fallback for node-c, got: %s", seenExecByNode["node-c"])
 	}
-	if !strings.Contains(seenExecByNode["rosie"], `$HOME/.dialtone/bin/dialtone`) {
-		t.Fatalf("expected Unix full-exe fallback for rosie, got: %s", seenExecByNode["rosie"])
+	if !strings.Contains(seenExecByNode["node-b"], `$HOME/.dialtone/bin/dialtone`) {
+		t.Fatalf("expected Unix full-exe fallback for node-b, got: %s", seenExecByNode["node-b"])
 	}
 
 	// 2. --since 5m --json shape check
@@ -632,7 +632,7 @@ func TestLogsAgentDefaultWindowSinceLabelingUnreachableAndJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	jsonOpts.HostName = "legion"
+	jsonOpts.HostName = "node-a"
 	jsonOpts.NowFunc = func() time.Time { return now }
 	jsonOpts.DiscoverNodes = discover
 	jsonOpts.ExecRunner = fakeExec
@@ -656,9 +656,9 @@ func TestLogsAgentDefaultWindowSinceLabelingUnreachableAndJSON(t *testing.T) {
 	for _, n := range rep.Nodes {
 		statusByNode[n.Node] = n
 	}
-	if statusByNode["legion"].Status != "ok" || !statusByNode["legion"].Local ||
-		statusByNode["rosie"].Status != "ok" ||
-		statusByNode["build-1"].Status != "unreachable" ||
+	if statusByNode["node-a"].Status != "ok" || !statusByNode["node-a"].Local ||
+		statusByNode["node-b"].Status != "ok" ||
+		statusByNode["node-c"].Status != "unreachable" ||
 		statusByNode["vm-us"].Status != "unreachable" {
 		t.Fatalf("unexpected node statuses: %+v", statusByNode)
 	}
@@ -679,11 +679,11 @@ func TestLogsAgentDefaultWindowSinceLabelingUnreachableAndJSON(t *testing.T) {
 	}
 
 	// 3. Explicit --node (repeatable + comma), --app, --grep, -n per-source cap
-	capOpts, err := ParseArgs([]string{"agent", "--since", "5m", "--node", "legion", "--app", "agy", "-n", "1", "--json"})
+	capOpts, err := ParseArgs([]string{"agent", "--since", "5m", "--node", "node-a", "--app", "agy", "-n", "1", "--json"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	capOpts.HostName = "legion"
+	capOpts.HostName = "node-a"
 	capOpts.NowFunc = func() time.Time { return now }
 	capOpts.DiscoverNodes = discover
 	capOpts.ExecRunner = fakeExec
@@ -697,8 +697,8 @@ func TestLogsAgentDefaultWindowSinceLabelingUnreachableAndJSON(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &capRep); err != nil {
 		t.Fatal(err)
 	}
-	if len(capRep.Nodes) != 1 || capRep.Nodes[0].Node != "legion" {
-		t.Fatalf("expected only legion node, got: %+v", capRep.Nodes)
+	if len(capRep.Nodes) != 1 || capRep.Nodes[0].Node != "node-a" {
+		t.Fatalf("expected only node-a node, got: %+v", capRep.Nodes)
 	}
 	if len(capRep.Lines) != 1 || !strings.Contains(capRep.Lines[0].Text, "fresh agy line") {
 		t.Fatalf("expected -n 1 to keep newest agy line only, got: %+v", capRep.Lines)

@@ -221,7 +221,7 @@ fn lint() -> R<()> {
     }
 }
 
-const LEGACY_PUBLISHED_COMMITS: [&str; 9] = [
+const LEGACY_PUBLISHED_COMMITS: [&str; 10] = [
     "1eb98d1b098b9028ddb30ccfe84b4c5bab3d3756",
     "230a3f7665ed9997168b2abc9862b9ec7bdfc4fb",
     "429f9cde67a146dbed35edab6583b47c562d9360",
@@ -231,6 +231,7 @@ const LEGACY_PUBLISHED_COMMITS: [&str; 9] = [
     "2fbae889048730bb5ba2bafaba4f76501176f7a2",
     "6e99faf11f7df189ef0049ad634f0aded2918775",
     "b2bcf523706b72e6b0a5576b6565230efc1366f5",
+    "972454118a73688435b94b3f2426b7d5fa35b6f4",
 ];
 
 fn is_legacy_published_commit(sha: &str) -> bool {

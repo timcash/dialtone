@@ -86,9 +86,9 @@ Options:
 
 Examples:
   dialtone logs agent
-  dialtone logs agent --since 5m --node legion,rosie --grep error -i
+  dialtone logs agent --since 5m --node node-a,node-b --grep error -i
   dialtone logs query --app agy --since 2h --until 30m --grep timeout -i
-  dialtone logs query --node build-1 --run a1c3138c --json
+  dialtone logs query --node node-c --run a1c3138c --json
   dialtone logs dialtone-agent --file a1c3138c
 `
 
@@ -127,8 +127,8 @@ Flags:
   -h, --help          Show this help text
 
 Examples:
-  dialtone logs query --host legion --since 2h
-  dialtone logs query --node rosie --app claude-code --since 2026-12-08T10:00 --until 2026-12-08T12:00
+  dialtone logs query --host node-a --since 2h
+  dialtone logs query --node node-b --app claude-code --since 2026-12-08T10:00 --until 2026-12-08T12:00
   dialtone logs query --app agy --grep "rate limit" -i --since 1h
   dialtone logs query --regex "status=(4|5)[0-9]{2}" --limit 50 --json
   dialtone logs query --run a1c3138c
@@ -171,7 +171,7 @@ Flags:
 Examples:
   dialtone logs agent
   dialtone logs agent --since 5m
-  dialtone logs agent --since 10m --node legion,rosie --app agy,claude-code
+  dialtone logs agent --since 10m --node node-a,node-b --app agy,claude-code
   dialtone logs agent --since 5m --grep error -i -n 20 --json
 `
 
