@@ -467,6 +467,7 @@ pub fn run_local_sync(node_name: &str, req: &ExecRequest) -> Result<ExecResponse
             .env_remove("DIALTONE_ADMIN_EXPIRES");
     }
     crate::harden_child_stdio(&mut cmd);
+    crate::apply_no_window(&mut cmd);
     if let Some(cwd) = &req.cwd {
         cmd.current_dir(cwd);
     }

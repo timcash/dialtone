@@ -373,6 +373,7 @@ impl PersistentSession {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         crate::harden_child_stdio(&mut cmd);
+        crate::apply_no_window(&mut cmd);
         if let Some(dir) = cwd {
             let trimmed = dir.trim();
             if !trimmed.is_empty() {
@@ -720,6 +721,7 @@ impl ExternalShellProcess {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         crate::harden_child_stdio(&mut cmd);
+        crate::apply_no_window(&mut cmd);
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("spawn external shell plugin {}: {e}", bin_path.display()))?;
