@@ -259,19 +259,29 @@ dialtone link export dev --tcp 127.0.0.1:8080
 dialtone link import node-beta/dev --tcp 127.0.0.1:18080
 dialtone link list --json
 
-# Dispatch a stateless LLM turn via the installed agent plugin (preview first with --dry-run)
-dialtone agent claude --prompt "summarize git status" --dry-run
+# Dispatch, monitor, and inject messages into live LLM agents via the agent plugin
+dialtone agent claude --prompt "summarize git status" --system-prompt "Be terse." --effort high --dry-run
+dialtone agent ps --node all --json
+dialtone agent inspect <run-id> --json
+dialtone agent inject <run-id> "give me a quick status update"
 dialtone agent test --json
 dialtone agent doctor --json
 
-# Capture, redact, and query local or remote app logs via the installed logs plugin
-dialtone logs --list --node node-beta
-dialtone logs agent --since 5m
+# Inventory, pull on demand, query, and store redacted logs as blobs via the logs plugin
+dialtone logs inventory
+dialtone logs discover --node node-beta
+dialtone logs agent --since 20m
+dialtone logs store --since 20m --include-os --dry-run --json
 dialtone logs capture --apps claude --dry-run
 dialtone logs query --since 2h --limit 20 --json
 dialtone logs query --node node-beta --app agy --grep timeout -i --since 2h --until 10m
 dialtone logs query --run <run-id>
 dialtone logs test --json
+
+# Scaffold and audit plugins via template, or run 6-stage RSI optimization via loop
+dialtone template new sensor --dir ~/dialtone-sensor --runtime rust
+dialtone template check ~/dialtone-sensor
+dialtone loop init opt1 --plugin logs --repo ~/dialtone --metric "p95_ms<=200" --dry-run
 
 # Register the OS login daemon (enables signed A/B self-updates inside ~/.dialtone/bin)
 dialtone daemon install
@@ -326,24 +336,48 @@ Dialtone supports two plugin models without restarting the running `dialtone up`
 
 All plugin install, list, and channel-dispatch flows below are covered by automated Go CLI tests in [`cli/cmd/dialtone/plugin_examples_test.go`](cli/cmd/dialtone/plugin_examples_test.go) (`./dist/dialtone-cli test --only go`).
 
-### Plugin Template ("Go CLI, any runtime" based on `timcash/template`)
+### Dialtone Plugin Catalog
 
-Every standalone Dialtone plugin repo (`timcash/dialtone-<name>`) follows a single stdlib-only Go CLI wrapper pattern so one binary serves both local development (`./<name>.sh <verb>`) and installed Dialtone dispatch (`dialtone <name> <verb>`), wrapping any optional runtime code (Go, Rust, C, Python, TypeScript):
+Every plugin below conforms to the `dialtone-template` contract (Mode A Go-managed top-level tests in `cli_test.go` + Mode B installed `dialtone <plugin> test --json` and `doctor --json`, except built-in `shell`):
+
+| Plugin | Kind | Runtime | Repository | Purpose & Key Commands |
+| --- | --- | --- | --- | --- |
+| **`shell`** | `builtin-protocol` | Rust | [`timcash/dialtone`](src/shell.rs) | Persistent cross-OS `bash`/`powershell` sessions over QUIC (`dialtone/shell/1`): `new`, `send`, `capture`, `ls`, `attach`, `interrupt`, `kill` |
+| **`agent`** | `blob-binary` | Go | [`timcash/dialtone-agent`](https://github.com/timcash/dialtone-agent) | Launch and supervise `agy`, `claude`, `codex`, and `grok` with `timcash/auth` key wrapping, live task metadata (`prompt`, `system_prompt`, `provider`, `model`, `effort`), live message injection, and synced session logs: `<cli> --prompt ...`, `ps`, `inspect`, `status`, `inject`, `logs`, `test`, `doctor` |
+| **`logs`** | `blob-binary` | Go | [`timcash/dialtone`](cli/cmd/dialtone-logs/main.go) | Read-only OS & AI tool log discovery, dynamic custom-location search, on-demand redacted mesh pulls, and explicit `iroh-blobs` storage: `inventory`, `discover`, `agent`, `store`, `query`, `capture`, `fetch`, `index`, `test`, `doctor` |
+| **`template`** | `blob-binary` | Go | [`timcash/dialtone-template`](https://github.com/timcash/dialtone-template) | Canonical "Go CLI, any runtime" plugin scaffold generator and 7-check compliance auditor: `new <name> --dir <path> --runtime <go\|rust\|c\|python\|ts>`, `check <dir>`, `test`, `doctor` |
+| **`loop`** | `blob-binary` | Go | [`timcash/dialtone-loop`](https://github.com/timcash/dialtone-loop) | 6-stage recursive self-improvement (RSI) loop with locked Go verifier SHA-256 and Pareto frontier archive: `init`, `check`, `adapt`, `simplify`, `speed`, `research`, `compare`, `archive`, `promote`, `prompt`, `test`, `doctor` |
+| **`reconstruction`** | `blob-binary` | Go + Python/Rust | [`timcash/dialtone-reconstruction`](https://github.com/timcash/dialtone-reconstruction) | Multi-view / RGB-D 3D reconstruction (14 algorithms), capture batches, 3D CAD simulation hill-climbing, and 6-DOF orbital scan planning: `health`, `sources`, `run`, `batch`, `hillclimb`, `plan-orbit`, `test`, `doctor` |
+| **`robot`** | `blob-binary` | Go + C | [`timcash/dialtone-robot`](https://github.com/timcash/dialtone-robot) | Minimal pure-C deployer and controller embedding standalone ARM64 camera gateway and 250 Hz EtherCAT servo daemons: `deploy`, `status`, `reset`, `stop`, `cmd`, `test`, `doctor` |
+| **`video`** | `blob-binary` | Go + Rust | [`timcash/dialtone-video`](https://github.com/timcash/dialtone-video) | Headless multi-camera H.264/MJPEG capture, AprilTag 6-DoF pose tracking, and Iroh QUIC server (`dialtone/video/1`): `devices`, `serve`, `telemetry`, `tags`, `watch`, `test`, `doctor` |
+| **`video-view`** | `blob-binary` | Go + Rust | [`timcash/dialtone-video`](https://github.com/timcash/dialtone-video) | Pure-Rust native multi-camera desktop panel viewer with hardware decode and latency debugger: `open <ticket>`, `test`, `doctor` |
+
+### Plugin Template ("Go CLI, any runtime" via `dialtone template`)
+
+Every standalone Dialtone plugin repo (`timcash/dialtone-<name>`) is scaffolded and audited by [`timcash/dialtone-template`](https://github.com/timcash/dialtone-template). A single stdlib-only Go CLI owns metadata (as Go constants in `cli.go`, no `plugin.json` or JSON test configs), local development (`./<name>.sh <verb>`), top-level test orchestration into any wrapped runtime (`runtime/` in Go, Rust, C, Python, or TypeScript), and installed Dialtone dispatch (`dialtone <name> <verb>`):
 
 ```text
 timcash/dialtone-<name>/
-  plugin.json          # Non-secret metadata (name, version, runtime, targets)
   <name>.sh            # POSIX dev wrapper -> runs Go CLI
   <name>.ps1           # Windows PowerShell dev wrapper -> runs Go CLI
   install.sh           # Standalone release installer (POSIX)
   install.ps1          # Standalone release installer (Windows)
-  go.mod               # Stdlib-only Go module for the CLI wrapper
-  main.go / cli.go     # Command router: domain verbs + test + doctor + version + help
-  cli_test.go          # Go unit tests (and wrapper tests for any non-Go runtime)
+  go.mod               # Stdlib-only Go module (zero third-party deps)
+  main.go / cli.go     # Plugin constants + command router + repo dev verbs
+  cli_test.go          # Go top-level test inventory (invokes wrapped runtime tests)
   test_runs.go         # Mode A repo test runner (writes logs/<test-id>.{json,log} + state.json)
   selftest.go          # Mode B installed binary self-test (`dialtone <name> test --json`)
-  selftest_test.go     # Unit tests for Mode B self-test and doctor
-  README.md            # Install, help output, CLI examples, and LLM-agent instructions
+  doctor.go            # Host, daemon verification, and env isolation diagnostics
+  auth.go              # Provider-neutral non-secret auth status (exit 0/1/2)
+  runtime/             # Optional wrapped Rust, C, Python, or TypeScript implementation + tests
+  README.md            # Install, help output, CLI examples, and test instructions
+```
+
+Generate and audit a new plugin in two commands:
+
+```sh
+dialtone template new <name> --dir ~/dialtone-<name> --runtime <go|rust|c|python|ts>
+dialtone template check ~/dialtone-<name>
 ```
 
 #### Required runtime contract for `blob-binary` plugins

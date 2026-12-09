@@ -144,7 +144,11 @@ func TestREADMEVersionCapabilitiesAndHelpMatch(t *testing.T) {
 
 	// Every command shown in README fenced shell blocks using ./dist/dialtone-cli or dialtone
 	// must appear in Go CLI --help or runtime --help (or be a documented plugin dispatch).
-	allowedPlugins := map[string]bool{"task": true, "agent": true, "shell": true, "logs": true, "video": true, "robot": true}
+	allowedPlugins := map[string]bool{
+		"task": true, "agent": true, "shell": true, "logs": true,
+		"template": true, "loop": true, "reconstruction": true,
+		"robot": true, "video": true, "video-view": true,
+	}
 	reGoCLI := regexp.MustCompile(`(?m)^\s*(?:\./dist/dialtone-cli|go -C cli run \./cmd/dialtone)\s+([a-z0-9-]+)`)
 	for _, m := range reGoCLI.FindAllStringSubmatch(readme, -1) {
 		cmd := m[1]
