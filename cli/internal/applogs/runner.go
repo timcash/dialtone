@@ -49,7 +49,8 @@ type Options struct {
 const logsUsageText = `Usage:
   dialtone logs <app> [-n 50] [--follow] [--timeout <secs>] [--file <name>] [--node <name>]
   dialtone logs --list [--node <name>]
-  dialtone logs discover [--node <name>] [--category all|ai|os|cli|desktop] [--json]
+  dialtone logs inventory [--category ai|all|os|cli|desktop] [--node <name>...] [--local] [--timeout 15s] [--json]
+  dialtone logs discover [--all] [--node <name|all>...] [--category all|ai|os|cli|desktop] [--timeout 15s] [--json]
   dialtone logs agent [--since 30s] [--node <name>...] [--app <name>...] [--grep <text>] [-i] [-n 50] [--timeout 15s] [--local] [--json]
   dialtone logs store [--since 20m] [--node <name|all>...] [--app <name>...] [--grep <text>] [-i] [-n 200] [--include-os] [--local] [--dry-run] [--json]
   dialtone logs query [--node <peer>] [--host h] [--provider p] [--model m] [--app a] [--since <when>] [--until <when>] [--grep <text>] [--regex <re>] [-i] [--run <run-id>] [--sort time|host|app|provider|model] [--desc] [--limit N] [--json]
@@ -180,9 +181,9 @@ Examples:
 `
 
 const discoverUsageText = `Usage:
-  dialtone logs discover [--node <peer>] [--category all|ai|os|cli|desktop] [--json]
+  dialtone logs discover [--all] [--node <peer|all>...] [--category all|ai|os|cli|desktop] [--timeout 15s] [--json]
 
-Read-only search and index of OS and AI tool log locations on a host.
+Read-only search and index of OS and AI tool log locations on one host or across all mesh nodes.
 Discovers standard paths plus custom install locations via:
   - DIALTONE_LOGS_<APP>_DIR (per-app override)
   - App env vars (GROK_HOME, CODEX_HOME, CLAUDE_CONFIG_DIR, GROK_BOT_HOME, ANTIGRAVITY_HOME, AGY_HOME, GEMINI_HOME)
@@ -190,14 +191,38 @@ Discovers standard paths plus custom install locations via:
   - DIALTONE_LOGS_EXTRA_ROOTS (custom root directories)
   - Executable PATH sibling logs/log directories
 
-Does not copy or store any log contents.
+Does not pull, copy, or store any log contents.
 
 Flags:
-  --node <peer>       Run discovery on a remote mesh node via dialtone exec
+  --all               Scan every reachable mesh node on the active channel in parallel
+  --node <peer|all>   Run discovery on specific mesh node(s) or "all" (repeatable/comma list)
+  --local             Scan local host only without mesh fan-out
   --category <name>   Filter by category: all, ai, os, cli, desktop (default: all)
+  --timeout <dur>     Per-node remote discovery timeout when scanning the mesh (default: 15s)
   --host <name>       Override local host label
   --json              Emit structured JSON report
   -h, --help          Show this help text
+`
+
+const inventoryUsageText = `Usage:
+  dialtone logs inventory [--category ai|all|os|cli|desktop] [--node <peer>...] [--local] [--timeout 15s] [--json]
+
+List all mesh hosts that have agent (or OS) logs available along with file counts,
+latest modified timestamps, and exact on-disk locations without pulling or storing any log contents.
+
+Flags:
+  --category <name>   Filter by category: ai, all, os, cli, desktop (default: ai)
+  --node <peer>       Target specific mesh node(s) (repeatable or comma-separated)
+  --local             Inspect the local host only without mesh fan-out
+  --timeout <dur>     Per-node remote discovery timeout (default: 15s)
+  --host <name>       Override local host label
+  --json              Emit structured fleet JSON report
+  -h, --help          Show this help text
+
+Examples:
+  dialtone logs inventory
+  dialtone logs inventory --category all
+  dialtone logs inventory --node node-a,node-b --json
 `
 
 const storeUsageText = `Usage:
@@ -239,8 +264,10 @@ func ParseArgs(args []string) (Options, error) {
 		switch strings.ToLower(strings.TrimSpace(args[0])) {
 		case "agent":
 			return parseAgentArgs(args[1:])
+		case "inventory":
+			return parseDiscoverArgs("inventory", true, "ai", args[1:])
 		case "discover":
-			return parseDiscoverArgs(args[1:])
+			return parseDiscoverArgs("discover", false, "all", args[1:])
 		case "store":
 			return parseStoreArgs(args[1:])
 		case "capture":
@@ -439,13 +466,16 @@ func parseAgentArgs(args []string) (Options, error) {
 	return opts, nil
 }
 
-func parseDiscoverArgs(args []string) (Options, error) {
+func parseDiscoverArgs(cmdName string, defaultAll bool, defaultCategory string, args []string) (Options, error) {
 	opts := Options{
-		Command: "discover",
+		Command: cmdName,
 		Discover: DiscoverOptions{
-			Category: "all",
+			All:      defaultAll,
+			Category: defaultCategory,
+			Timeout:  DefaultAgentNodeTimeout,
 		},
 	}
+	var rawNodes []string
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		switch {
@@ -453,14 +483,18 @@ func parseDiscoverArgs(args []string) (Options, error) {
 			opts.Help = true
 		case arg == "--json":
 			opts.Discover.JSON = true
+		case arg == "--all" || arg == "--mesh":
+			opts.Discover.All = true
+		case arg == "--local":
+			opts.Discover.LocalOnly = true
 		case arg == "--node":
 			if i+1 >= len(args) {
 				return opts, fmt.Errorf("flag --node requires a value")
 			}
 			i++
-			opts.Discover.Node = strings.TrimSpace(args[i])
+			rawNodes = append(rawNodes, strings.TrimSpace(args[i]))
 		case strings.HasPrefix(arg, "--node="):
-			opts.Discover.Node = strings.TrimSpace(strings.TrimPrefix(arg, "--node="))
+			rawNodes = append(rawNodes, strings.TrimSpace(strings.TrimPrefix(arg, "--node=")))
 		case arg == "--category":
 			if i+1 >= len(args) {
 				return opts, fmt.Errorf("flag --category requires a value")
@@ -469,6 +503,22 @@ func parseDiscoverArgs(args []string) (Options, error) {
 			opts.Discover.Category = strings.ToLower(strings.TrimSpace(args[i]))
 		case strings.HasPrefix(arg, "--category="):
 			opts.Discover.Category = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(arg, "--category=")))
+		case arg == "--timeout":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("flag --timeout requires a value")
+			}
+			i++
+			d, err := parseTimeoutArg(args[i])
+			if err != nil {
+				return opts, err
+			}
+			opts.Discover.Timeout = d
+		case strings.HasPrefix(arg, "--timeout="):
+			d, err := parseTimeoutArg(strings.TrimPrefix(arg, "--timeout="))
+			if err != nil {
+				return opts, err
+			}
+			opts.Discover.Timeout = d
 		case arg == "--host":
 			if i+1 >= len(args) {
 				return opts, fmt.Errorf("flag --host requires a value")
@@ -478,8 +528,17 @@ func parseDiscoverArgs(args []string) (Options, error) {
 		case strings.HasPrefix(arg, "--host="):
 			opts.HostName = strings.TrimSpace(strings.TrimPrefix(arg, "--host="))
 		default:
-			return opts, fmt.Errorf("unknown discover argument %q", arg)
+			return opts, fmt.Errorf("unknown %s argument %q", cmdName, arg)
 		}
+	}
+	if len(rawNodes) == 1 && !strings.Contains(rawNodes[0], ",") && !opts.Discover.All {
+		if strings.EqualFold(rawNodes[0], "all") {
+			opts.Discover.All = true
+		} else {
+			opts.Discover.Node = rawNodes[0]
+		}
+	} else if len(rawNodes) > 0 {
+		opts.Discover.Nodes = rawNodes
 	}
 	switch opts.Discover.Category {
 	case "", "all", "ai", "os", "cli", "desktop":
@@ -957,6 +1016,8 @@ func Run(ctx context.Context, env Env, opts Options, stdout, stderr io.Writer) i
 			_, _ = io.WriteString(stdout, agentUsageText)
 		case "discover":
 			_, _ = io.WriteString(stdout, discoverUsageText)
+		case "inventory":
+			_, _ = io.WriteString(stdout, inventoryUsageText)
 		case "store":
 			_, _ = io.WriteString(stdout, storeUsageText)
 		default:
@@ -969,7 +1030,7 @@ func Run(ctx context.Context, env Env, opts Options, stdout, stderr io.Writer) i
 	switch opts.Command {
 	case "agent":
 		return runAgent(ctx, env, opts, stdout, stderr)
-	case "discover":
+	case "discover", "inventory":
 		return runDiscover(ctx, env, opts, stdout, stderr)
 	case "store":
 		return runStore(ctx, env, opts, stdout, stderr)

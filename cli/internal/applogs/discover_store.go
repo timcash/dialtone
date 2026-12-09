@@ -11,15 +11,21 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
-// DiscoverOptions holds parsed arguments for `dialtone logs discover`.
+// DiscoverOptions holds parsed arguments for `dialtone logs discover` and `dialtone logs inventory`.
 type DiscoverOptions struct {
-	Node     string
-	Category string // "all", "ai", "os", "cli", "desktop"
-	JSON     bool
+	Node      string
+	Nodes     []string
+	All       bool
+	LocalOnly bool
+	Category  string // "all", "ai", "os", "cli", "desktop"
+	Timeout   time.Duration
+	JSON      bool
 }
 
 // StoreOptions holds parsed arguments for `dialtone logs store`.
@@ -45,6 +51,7 @@ type DiscoveredSource struct {
 	Provider     string   `json:"provider"`
 	Installed    bool     `json:"installed"`
 	FileCount    int      `json:"file_count"`
+	Location     string   `json:"location,omitempty"`
 	NewestFile   string   `json:"newest_file,omitempty"`
 	LastModified string   `json:"last_modified,omitempty"`
 	DynamicPaths []string `json:"dynamic_paths,omitempty"`
@@ -58,6 +65,26 @@ type DiscoverReport struct {
 	Category    string             `json:"category"`
 	GeneratedAt string             `json:"generated_at"`
 	Sources     []DiscoveredSource `json:"sources"`
+}
+
+// FleetDiscoverNode summarizes read-only log discovery for one mesh host.
+type FleetDiscoverNode struct {
+	Node       string             `json:"node"`
+	Local      bool               `json:"local"`
+	OS         string             `json:"os,omitempty"`
+	Status     string             `json:"status"` // "ok" or "unreachable"
+	DurationMS int64              `json:"duration_ms"`
+	Error      string             `json:"error,omitempty"`
+	Sources    []DiscoveredSource `json:"sources,omitempty"`
+}
+
+// FleetDiscoverReport is the structured output of `dialtone logs inventory --json`
+// and `dialtone logs discover --all --json`.
+type FleetDiscoverReport struct {
+	Schema      string              `json:"schema"`
+	Category    string              `json:"category"`
+	GeneratedAt string              `json:"generated_at"`
+	Nodes       []FleetDiscoverNode `json:"nodes"`
 }
 
 // StoreReport is the structured output of `dialtone logs store --json`.
@@ -256,18 +283,25 @@ func runRemoteLogsSubcommand(ctx context.Context, env Env, opts Options, node st
 	return 0
 }
 
-func runDiscover(ctx context.Context, env Env, opts Options, stdout, stderr io.Writer) int {
-	if opts.Discover.Node != "" {
-		remoteArgs := []string{"discover"}
-		if opts.Discover.Category != "" && opts.Discover.Category != "all" {
-			remoteArgs = append(remoteArgs, "--category", opts.Discover.Category)
-		}
-		if opts.Discover.JSON {
-			remoteArgs = append(remoteArgs, "--json")
-		}
-		return runRemoteLogsSubcommand(ctx, env, opts, opts.Discover.Node, remoteArgs, stdout, stderr)
+func parentDirOfPath(p string) string {
+	if p == "" {
+		return ""
 	}
+	if strings.Contains(p, `\`) {
+		idx := strings.LastIndex(p, `\`)
+		if idx > 0 {
+			return p[:idx+1]
+		}
+		return p
+	}
+	idx := strings.LastIndex(p, "/")
+	if idx > 0 {
+		return p[:idx+1]
+	}
+	return p
+}
 
+func buildLocalDiscoverReport(env Env, opts Options) DiscoverReport {
 	now := resolveNow(opts)
 	host := resolveHost(env, opts)
 	cat := opts.Discover.Category
@@ -306,10 +340,31 @@ func runDiscover(ctx context.Context, env Env, opts Options, stdout, stderr io.W
 		}
 		if len(cands) > 0 {
 			src.NewestFile = cands[0].path
+			src.Location = parentDirOfPath(cands[0].path)
 			src.LastModified = cands[0].modTime.UTC().Format(time.RFC3339)
 		}
 		report.Sources = append(report.Sources, src)
 	}
+	return report
+}
+
+func runDiscover(ctx context.Context, env Env, opts Options, stdout, stderr io.Writer) int {
+	if opts.Discover.All || strings.EqualFold(strings.TrimSpace(opts.Discover.Node), "all") || len(opts.Discover.Nodes) > 0 {
+		return runFleetDiscover(ctx, env, opts, stdout, stderr)
+	}
+
+	if opts.Discover.Node != "" {
+		remoteArgs := []string{"discover"}
+		if opts.Discover.Category != "" && opts.Discover.Category != "all" {
+			remoteArgs = append(remoteArgs, "--category", opts.Discover.Category)
+		}
+		if opts.Discover.JSON {
+			remoteArgs = append(remoteArgs, "--json")
+		}
+		return runRemoteLogsSubcommand(ctx, env, opts, opts.Discover.Node, remoteArgs, stdout, stderr)
+	}
+
+	report := buildLocalDiscoverReport(env, opts)
 
 	if opts.Discover.JSON {
 		enc := json.NewEncoder(stdout)
@@ -332,6 +387,286 @@ func runDiscover(ctx context.Context, env Env, opts Options, stdout, stderr io.W
 		}
 	}
 	return 0
+}
+
+func runFleetDiscover(ctx context.Context, env Env, opts Options, stdout, stderr io.Writer) int {
+	cat := opts.Discover.Category
+	if cat == "" {
+		cat = "all"
+	}
+	perNodeTimeout := opts.Discover.Timeout
+	if perNodeTimeout <= 0 {
+		perNodeTimeout = DefaultAgentNodeTimeout
+	}
+
+	var requestedNodes []string
+	if opts.Discover.Node != "" && !strings.EqualFold(strings.TrimSpace(opts.Discover.Node), "all") {
+		requestedNodes = append(requestedNodes, opts.Discover.Node)
+	}
+	for _, raw := range opts.Discover.Nodes {
+		for _, part := range strings.Split(raw, ",") {
+			n := strings.TrimSpace(part)
+			if n == "" || strings.EqualFold(n, "all") {
+				continue
+			}
+			requestedNodes = append(requestedNodes, n)
+		}
+	}
+	expanded, err := expandNodeFlags(requestedNodes)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "dialtone logs %s: %v\n", opts.Command, err)
+		return 2
+	}
+
+	var targets []MeshNode
+	if opts.Discover.LocalOnly {
+		targets = []MeshNode{{
+			Name:  resolveHost(env, opts),
+			OS:    env.GOOS,
+			Local: true,
+		}}
+	} else {
+		meshNodes, localName, _ := DiscoverMeshNodes(ctx, env, opts)
+		if len(expanded) == 0 {
+			targets = meshNodes
+		} else {
+			byLower := map[string]MeshNode{}
+			for _, mn := range meshNodes {
+				byLower[strings.ToLower(mn.Name)] = mn
+			}
+			for _, name := range expanded {
+				if mn, ok := byLower[strings.ToLower(name)]; ok {
+					targets = append(targets, mn)
+				} else {
+					targets = append(targets, MeshNode{
+						Name:  name,
+						Local: localName != "" && strings.EqualFold(name, localName),
+					})
+				}
+			}
+		}
+	}
+
+	sort.Slice(targets, func(i, j int) bool {
+		return strings.ToLower(targets[i].Name) < strings.ToLower(targets[j].Name)
+	})
+
+	dialtoneBin := opts.DialtoneBin
+	if dialtoneBin == "" {
+		dialtoneBin = resolveDialtoneBinary()
+	}
+	runner := opts.ExecRunner
+	if runner == nil {
+		runner = defaultExecRunner
+	}
+
+	nodeResults := make([]FleetDiscoverNode, len(targets))
+	var wg sync.WaitGroup
+	for idx, target := range targets {
+		wg.Add(1)
+		go func(i int, mn MeshNode) {
+			defer wg.Done()
+			start := time.Now()
+			if mn.Local {
+				localOpts := opts
+				localOpts.HostName = mn.Name
+				rep := buildLocalDiscoverReport(env, localOpts)
+				nodeResults[i] = FleetDiscoverNode{
+					Node:       mn.Name,
+					Local:      true,
+					OS:         rep.OS,
+					Status:     "ok",
+					DurationMS: time.Since(start).Milliseconds(),
+					Sources:    rep.Sources,
+				}
+				return
+			}
+
+			nodeCtx, cancel := context.WithTimeout(ctx, perNodeTimeout)
+			defer cancel()
+			subArgs := []string{"logs", "discover", "--category", cat, "--json"}
+			remoteCmd := BuildRemoteDialtoneCommand(mn.OS, subArgs)
+			execArgs := []string{"exec", "--node", mn.Name, "--", remoteCmd}
+
+			var outBuf, errBuf bytes.Buffer
+			execErr := runner(nodeCtx, dialtoneBin, execArgs, &outBuf, &errBuf)
+			if execErr != nil {
+				msg := strings.TrimSpace(errBuf.String())
+				if msg == "" {
+					msg = strings.TrimSpace(outBuf.String())
+				}
+				if msg == "" {
+					msg = execErr.Error()
+				}
+				nodeResults[i] = FleetDiscoverNode{
+					Node:       mn.Name,
+					Local:      false,
+					OS:         mn.OS,
+					Status:     "unreachable",
+					DurationMS: time.Since(start).Milliseconds(),
+					Error:      msg,
+				}
+				return
+			}
+
+			raw := extractJSONObject(outBuf.String())
+			if raw == "" {
+				nodeResults[i] = FleetDiscoverNode{
+					Node:       mn.Name,
+					Local:      false,
+					OS:         mn.OS,
+					Status:     "unreachable",
+					DurationMS: time.Since(start).Milliseconds(),
+					Error:      "remote discover returned no JSON output",
+				}
+				return
+			}
+			var rep DiscoverReport
+			if err := json.Unmarshal([]byte(raw), &rep); err != nil {
+				nodeResults[i] = FleetDiscoverNode{
+					Node:       mn.Name,
+					Local:      false,
+					OS:         mn.OS,
+					Status:     "unreachable",
+					DurationMS: time.Since(start).Milliseconds(),
+					Error:      fmt.Sprintf("decode remote discover JSON: %v", err),
+				}
+				return
+			}
+			for j := range rep.Sources {
+				if rep.Sources[j].Location == "" && rep.Sources[j].NewestFile != "" {
+					rep.Sources[j].Location = parentDirOfPath(rep.Sources[j].NewestFile)
+				}
+			}
+			osName := rep.OS
+			if osName == "" {
+				osName = mn.OS
+			}
+			nodeResults[i] = FleetDiscoverNode{
+				Node:       mn.Name,
+				Local:      false,
+				OS:         osName,
+				Status:     "ok",
+				DurationMS: time.Since(start).Milliseconds(),
+				Sources:    rep.Sources,
+			}
+		}(idx, target)
+	}
+	wg.Wait()
+
+	fleetRep := FleetDiscoverReport{
+		Schema:      "dialtone.logs.discover.fleet.v1",
+		Category:    cat,
+		GeneratedAt: resolveNow(opts).Format(time.RFC3339),
+		Nodes:       nodeResults,
+	}
+
+	if opts.Discover.JSON {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(fleetRep)
+		return 0
+	}
+
+	renderFleetDiscoverText(stdout, fleetRep)
+	return 0
+}
+
+func renderFleetDiscoverText(w io.Writer, rep FleetDiscoverReport) {
+	_, _ = fmt.Fprintf(w, "log inventory (category=%s, read-only; no logs pulled or stored)\n", rep.Category)
+
+	var withLogs []FleetDiscoverNode
+	var withoutLogs []FleetDiscoverNode
+	var unreachable []FleetDiscoverNode
+
+	for _, n := range rep.Nodes {
+		if n.Status != "ok" {
+			unreachable = append(unreachable, n)
+			continue
+		}
+		hasFiles := false
+		for _, s := range n.Sources {
+			if s.FileCount > 0 {
+				hasFiles = true
+				break
+			}
+		}
+		if hasFiles {
+			withLogs = append(withLogs, n)
+		} else {
+			withoutLogs = append(withoutLogs, n)
+		}
+	}
+
+	if len(withLogs) > 0 {
+		_, _ = fmt.Fprintf(w, "\nHosts with logs available (%d):\n", len(withLogs))
+		for _, n := range withLogs {
+			osTag := n.OS
+			if osTag == "" {
+				osTag = "unknown"
+			}
+			_, _ = fmt.Fprintf(w, "\n  %s (%s)\n", n.Node, osTag)
+
+			var active []DiscoveredSource
+			var emptyInstalled []string
+			for _, s := range n.Sources {
+				if s.FileCount > 0 {
+					active = append(active, s)
+				} else if s.Installed {
+					emptyInstalled = append(emptyInstalled, s.App)
+				}
+			}
+			sort.Slice(active, func(i, j int) bool {
+				if active[i].LastModified != active[j].LastModified {
+					return active[i].LastModified > active[j].LastModified
+				}
+				return active[i].App < active[j].App
+			})
+
+			for _, s := range active {
+				loc := s.Location
+				if loc == "" {
+					loc = parentDirOfPath(s.NewestFile)
+				}
+				_, _ = fmt.Fprintf(w, "    %-15s [%-7s] %5d file(s)  %-20s  %s\n",
+					s.App, s.Category, s.FileCount, s.LastModified, loc)
+			}
+			if len(emptyInstalled) > 0 {
+				_, _ = fmt.Fprintf(w, "    installed (0 files): %s\n", strings.Join(emptyInstalled, ", "))
+			}
+		}
+	}
+
+	if len(withoutLogs) > 0 {
+		_, _ = fmt.Fprintf(w, "\nHosts with no log files yet (%d):\n", len(withoutLogs))
+		for _, n := range withoutLogs {
+			osTag := n.OS
+			if osTag == "" {
+				osTag = "unknown"
+			}
+			var emptyInstalled []string
+			for _, s := range n.Sources {
+				if s.Installed {
+					emptyInstalled = append(emptyInstalled, s.App)
+				}
+			}
+			if len(emptyInstalled) > 0 {
+				_, _ = fmt.Fprintf(w, "  %-16s (%s) installed (0 files): %s\n", n.Node, osTag, strings.Join(emptyInstalled, ", "))
+			} else {
+				_, _ = fmt.Fprintf(w, "  %-16s (%s) none installed\n", n.Node, osTag)
+			}
+		}
+	}
+
+	if len(unreachable) > 0 {
+		_, _ = fmt.Fprintf(w, "\nUnreachable hosts (%d):\n", len(unreachable))
+		for _, n := range unreachable {
+			_, _ = fmt.Fprintf(w, "  %-16s unreachable (%s)\n", n.Node, n.Error)
+		}
+	}
+
+	_, _ = fmt.Fprintf(w, "\nsummary: %d/%d nodes reached, %d with logs\n",
+		len(withLogs)+len(withoutLogs), len(rep.Nodes), len(withLogs))
 }
 
 // runStore pulls the requested redacted log window on demand and explicitly stores it as a Dialtone blob.

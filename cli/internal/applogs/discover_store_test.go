@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -316,5 +317,143 @@ func TestStoreCommandDryRunAndBlobStorage(t *testing.T) {
 	}
 	if len(recs) != 1 || recs[0].SHA256 != rep.SHA256 || recs[0].BlobTicket != rep.BlobTicket {
 		t.Fatalf("unexpected index records after store: %+v", recs)
+	}
+}
+
+func TestInventoryFleetReadOnlyDiscovery(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	if err := os.MkdirAll(filepath.Join(home, ".grok", "logs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".grok", "logs", "unified.jsonl"), []byte(`{"msg":"ok"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	env := Env{GOOS: "darwin", HomeDir: home}
+	fixedNow := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+
+	discoverStub := func(ctx context.Context, env Env, opts Options) ([]MeshNode, string, error) {
+		return []MeshNode{
+			{Name: "node-a", OS: "darwin", Local: true},
+			{Name: "node-b", OS: "windows", Local: false},
+			{Name: "node-c", OS: "linux", Local: false},
+			{Name: "node-d", OS: "linux", Local: false},
+		}, "node-a", nil
+	}
+
+	execStub := func(ctx context.Context, dialtoneBin string, args []string, stdout, stderr io.Writer) error {
+		node := ""
+		for i := 0; i+1 < len(args); i++ {
+			if args[i] == "--node" {
+				node = args[i+1]
+			}
+		}
+		switch node {
+		case "node-b":
+			rep := DiscoverReport{
+				Schema:      "dialtone.logs.discover.v1",
+				Host:        "node-b",
+				OS:          "windows",
+				Category:    "ai",
+				GeneratedAt: fixedNow.Format(time.RFC3339),
+				Sources: []DiscoveredSource{
+					{
+						App:          "chatgpt",
+						Category:     "desktop",
+						Provider:     "openai",
+						Installed:    true,
+						FileCount:    12,
+						NewestFile:   `C:\Users\dev\AppData\Local\Codex\Logs\codex.log`,
+						LastModified: "2026-12-08T11:55:00Z",
+					},
+				},
+			}
+			return json.NewEncoder(stdout).Encode(rep)
+		case "node-c":
+			rep := DiscoverReport{
+				Schema:      "dialtone.logs.discover.v1",
+				Host:        "node-c",
+				OS:          "linux",
+				Category:    "ai",
+				GeneratedAt: fixedNow.Format(time.RFC3339),
+				Sources: []DiscoveredSource{
+					{
+						App:       "claude-code",
+						Category:  "cli",
+						Provider:  "anthropic",
+						Installed: true,
+						FileCount: 0,
+					},
+				},
+			}
+			return json.NewEncoder(stdout).Encode(rep)
+		default:
+			_, _ = stderr.Write([]byte("peer offline"))
+			return os.ErrDeadlineExceeded
+		}
+	}
+
+	// 1. JSON mode
+	opts, err := ParseArgs([]string{"inventory", "--json"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts.DiscoverNodes = discoverStub
+	opts.ExecRunner = execStub
+	opts.NowFunc = func() time.Time { return fixedNow }
+
+	var out, errBuf bytes.Buffer
+	if code := Run(context.Background(), env, opts, &out, &errBuf); code != 0 {
+		t.Fatalf("inventory --json failed code=%d stderr=%s", code, errBuf.String())
+	}
+	var fleet FleetDiscoverReport
+	if err := json.Unmarshal(out.Bytes(), &fleet); err != nil {
+		t.Fatalf("unmarshal fleet report: %v\nraw=%s", err, out.String())
+	}
+	if fleet.Schema != "dialtone.logs.discover.fleet.v1" || fleet.Category != "ai" || len(fleet.Nodes) != 4 {
+		t.Fatalf("unexpected fleet report: %+v", fleet)
+	}
+	byNode := map[string]FleetDiscoverNode{}
+	for _, n := range fleet.Nodes {
+		byNode[n.Node] = n
+	}
+	if byNode["node-a"].Status != "ok" || byNode["node-b"].Status != "ok" || byNode["node-c"].Status != "ok" || byNode["node-d"].Status != "unreachable" {
+		t.Fatalf("unexpected node statuses: %+v", byNode)
+	}
+	if byNode["node-b"].Sources[0].Location != `C:\Users\dev\AppData\Local\Codex\Logs\` {
+		t.Fatalf("expected windows parent location, got %q", byNode["node-b"].Sources[0].Location)
+	}
+
+	// 2. Human-readable text mode
+	txtOpts, err := ParseArgs([]string{"inventory"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	txtOpts.DiscoverNodes = discoverStub
+	txtOpts.ExecRunner = execStub
+	txtOpts.NowFunc = func() time.Time { return fixedNow }
+
+	out.Reset()
+	errBuf.Reset()
+	if code := Run(context.Background(), env, txtOpts, &out, &errBuf); code != 0 {
+		t.Fatalf("inventory text failed code=%d stderr=%s", code, errBuf.String())
+	}
+	text := out.String()
+	for _, want := range []string{
+		"Hosts with logs available (2):",
+		"node-a (darwin)",
+		"grok-cli",
+		"node-b (windows)",
+		`C:\Users\dev\AppData\Local\Codex\Logs\`,
+		"Hosts with no log files yet (1):",
+		"node-c",
+		"Unreachable hosts (1):",
+		"node-d",
+		"summary: 3/4 nodes reached, 2 with logs",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("inventory text missing %q:\n%s", want, text)
+		}
 	}
 }
