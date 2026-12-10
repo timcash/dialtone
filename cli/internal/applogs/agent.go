@@ -327,7 +327,7 @@ func runAgent(ctx context.Context, env Env, opts Options, stdout, stderr io.Writ
 		localFollowWG.Add(1)
 		go func() {
 			defer localFollowWG.Done()
-			ticker := time.NewTicker(50 * time.Millisecond)
+			ticker := time.NewTicker(25 * time.Millisecond)
 			defer ticker.Stop()
 			for {
 				select {

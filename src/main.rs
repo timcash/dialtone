@@ -3572,7 +3572,7 @@ async fn main() {
                             );
                             emitted_any = true;
                         }
-                        std::thread::sleep(Duration::from_millis(100));
+                        std::thread::sleep(Duration::from_millis(50));
                     }
                     Ok(())
                 }

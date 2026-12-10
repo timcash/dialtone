@@ -443,8 +443,7 @@ fn read_bounded_sync<R: Read>(mut reader: R, limit: usize) -> String {
     text
 }
 
-/// Run a bash or PowerShell command on this host with optional timeout and output capture.
-pub fn run_local_sync(node_name: &str, req: &ExecRequest) -> Result<ExecResponse, String> {
+fn spawn_exec_command(req: &ExecRequest) -> Result<(&'static str, std::process::Child), String> {
     if req.command.trim().is_empty() {
         return Err("command must not be empty".to_string());
     }
@@ -464,8 +463,6 @@ pub fn run_local_sync(node_name: &str, req: &ExecRequest) -> Result<ExecResponse
     let refreshed_path: Option<String> = None;
 
     let (shell_label, exe, prefix_args) = resolve_shell(req.shell, refreshed_path.as_deref())?;
-    let timeout = resolve_timeout(req.timeout_secs);
-    let started = Instant::now();
 
     let mut cmd = Command::new(&exe);
     cmd.args(&prefix_args)
@@ -493,9 +490,17 @@ pub fn run_local_sync(node_name: &str, req: &ExecRequest) -> Result<ExecResponse
         cmd.current_dir(cwd);
     }
 
-    let mut child = cmd
+    let child = cmd
         .spawn()
         .map_err(|e| format!("spawn {shell_label} ({exe}): {e}"))?;
+    Ok((shell_label, child))
+}
+
+/// Run a bash or PowerShell command on this host with optional timeout and output capture.
+pub fn run_local_sync(node_name: &str, req: &ExecRequest) -> Result<ExecResponse, String> {
+    let timeout = resolve_timeout(req.timeout_secs);
+    let started = Instant::now();
+    let (shell_label, mut child) = spawn_exec_command(req)?;
     let stdout_pipe = child
         .stdout
         .take()
@@ -702,76 +707,12 @@ pub fn run_local_streaming(
     req: &ExecRequest,
     tx: tokio::sync::mpsc::UnboundedSender<ExecStreamEvent>,
 ) {
-    if req.command.trim().is_empty() {
-        let _ = tx.send(ExecStreamEvent::Error {
-            error: "command must not be empty".to_string(),
-        });
-        return;
-    }
-    if req.command.len() > MAX_REQUEST_BYTES {
-        let _ = tx.send(ExecStreamEvent::Error {
-            error: "command exceeds maximum allowed size".to_string(),
-        });
-        return;
-    }
-    if let Some(cwd) = &req.cwd {
-        let p = Path::new(cwd);
-        if !p.is_dir() {
-            let _ = tx.send(ExecStreamEvent::Error {
-                error: format!("working directory does not exist: {cwd}"),
-            });
-            return;
-        }
-    }
-
-    #[cfg(windows)]
-    let refreshed_path = win_path::refreshed_exec_path();
-    #[cfg(not(windows))]
-    let refreshed_path: Option<String> = None;
-
-    let (shell_label, exe, prefix_args) = match resolve_shell(req.shell, refreshed_path.as_deref())
-    {
+    let timeout = resolve_timeout(req.timeout_secs);
+    let started = Instant::now();
+    let (shell_label, mut child) = match spawn_exec_command(req) {
         Ok(v) => v,
         Err(error) => {
             let _ = tx.send(ExecStreamEvent::Error { error });
-            return;
-        }
-    };
-    let timeout = resolve_timeout(req.timeout_secs);
-    let started = Instant::now();
-
-    let mut cmd = Command::new(&exe);
-    cmd.args(&prefix_args)
-        .arg(&req.command)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if let Some(ref path) = refreshed_path {
-        cmd.env("PATH", path);
-    }
-    if req.admin {
-        if let Some(ref lease) = req.admin_lease {
-            cmd.env("DIALTONE_ADMIN_GRANTED", "1")
-                .env("DIALTONE_ADMIN_MODE", &lease.mode)
-                .env("DIALTONE_ADMIN_EXPIRES", lease.expires_at_unix.to_string());
-        }
-    } else {
-        cmd.env_remove("DIALTONE_ADMIN_GRANTED")
-            .env_remove("DIALTONE_ADMIN_MODE")
-            .env_remove("DIALTONE_ADMIN_EXPIRES");
-    }
-    crate::harden_child_stdio(&mut cmd);
-    crate::apply_no_window(&mut cmd);
-    if let Some(cwd) = &req.cwd {
-        cmd.current_dir(cwd);
-    }
-
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = tx.send(ExecStreamEvent::Error {
-                error: format!("spawn {shell_label} ({exe}): {e}"),
-            });
             return;
         }
     };
@@ -1379,5 +1320,116 @@ mod tests {
         };
         let resp_to = run_local_sync("test-node", &req_bounded).unwrap();
         assert!(resp_to.timed_out);
+    }
+
+    #[tokio::test]
+    async fn remote_exec_stream_delivers_before_exit_and_falls_back_to_v1() {
+        let cfg = IrohTransportConfig::local_offline();
+        let server_ep = build_endpoint_builder(&cfg)
+            .unwrap()
+            .secret_key(SecretKey::generate())
+            .bind()
+            .await
+            .unwrap();
+        let router = Router::builder(server_ep.clone())
+            .accept(ALPN, ExecHandler::new("stream-peer"))
+            .accept(STREAM_ALPN, ExecStreamHandler::new("stream-peer"))
+            .spawn();
+
+        let lookup = MemoryLookup::new();
+        lookup.add_endpoint_info(server_ep.addr());
+        let client_ep = build_endpoint_builder(&cfg)
+            .unwrap()
+            .secret_key(SecretKey::generate())
+            .address_lookup(lookup)
+            .bind()
+            .await
+            .unwrap();
+
+        let cmd = if cfg!(windows) {
+            "Write-Output STREAM_ONE; [Console]::Out.Flush(); Start-Sleep -Milliseconds 1200; Write-Output STREAM_TWO"
+        } else {
+            "echo STREAM_ONE; sleep 1.2; echo STREAM_TWO"
+        };
+        let req = ExecRequest {
+            shell: Shell::Auto,
+            command: cmd.to_string(),
+            cwd: None,
+            timeout_secs: Some(15),
+            admin: false,
+            admin_lease: None,
+        };
+        let started = Instant::now();
+        let mut t_first: Option<Instant> = None;
+        let mut t_second: Option<Instant> = None;
+        let resp = remote_stream(&client_ep, server_ep.id(), &req, |ev| {
+            if let ExecStreamEvent::Stdout { data } = ev {
+                if data.contains("STREAM_ONE") && t_first.is_none() {
+                    t_first = Some(Instant::now());
+                }
+                if data.contains("STREAM_TWO") && t_second.is_none() {
+                    t_second = Some(Instant::now());
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(resp.exit_code, 0);
+        let t1 = t_first.expect("missing STREAM_ONE");
+        let t2 = t_second.expect("missing STREAM_TWO");
+        assert!(
+            t1.duration_since(started) < Duration::from_secs(1),
+            "first chunk took {:?}",
+            t1.duration_since(started)
+        );
+        assert!(
+            t2.duration_since(t1) >= Duration::from_millis(800),
+            "expected live gap >= 800ms, got {:?}",
+            t2.duration_since(t1)
+        );
+        let _ = router.shutdown().await;
+        client_ep.close().await;
+
+        // Also confirm fallback to dialtone/exec/1 when server only registers v1 ALPN.
+        let v1_ep = build_endpoint_builder(&cfg)
+            .unwrap()
+            .secret_key(SecretKey::generate())
+            .bind()
+            .await
+            .unwrap();
+        let v1_router = Router::builder(v1_ep.clone())
+            .accept(ALPN, ExecHandler::new("v1-peer"))
+            .spawn();
+        let v1_lookup = MemoryLookup::new();
+        v1_lookup.add_endpoint_info(v1_ep.addr());
+        let v1_client = build_endpoint_builder(&cfg)
+            .unwrap()
+            .secret_key(SecretKey::generate())
+            .address_lookup(v1_lookup)
+            .bind()
+            .await
+            .unwrap();
+        let fb_req = ExecRequest {
+            shell: Shell::Auto,
+            command: "echo fallback-v1-ok".to_string(),
+            cwd: None,
+            timeout_secs: Some(10),
+            admin: false,
+            admin_lease: None,
+        };
+        let mut saw_fallback = false;
+        let fb_resp = remote_stream(&v1_client, v1_ep.id(), &fb_req, |ev| {
+            if let ExecStreamEvent::Stdout { data } = ev {
+                if data.contains("fallback-v1-ok") {
+                    saw_fallback = true;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(fb_resp.exit_code, 0);
+        assert!(saw_fallback, "v1 fallback did not emit stdout event");
+        let _ = v1_router.shutdown().await;
+        v1_client.close().await;
     }
 }

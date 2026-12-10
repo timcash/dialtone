@@ -168,7 +168,7 @@ func FollowFile(ctx context.Context, path string, initialLines int, format Outpu
 		return err
 	}
 
-	ticker := time.NewTicker(50 * time.Millisecond)
+	ticker := time.NewTicker(25 * time.Millisecond)
 	defer ticker.Stop()
 
 	var partial string

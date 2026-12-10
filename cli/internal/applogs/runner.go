@@ -490,14 +490,18 @@ func parseAgentArgs(args []string) (Options, error) {
 	if timeoutExplicit {
 		opts.Agent.FollowTimeout = opts.Agent.Timeout
 	}
-	if opts.Agent.NoFollow {
-		opts.Agent.Follow = false
-	} else if opts.Agent.JSON {
-		opts.Agent.Follow = opts.Agent.FollowExplicit
-	} else {
-		opts.Agent.Follow = true
-	}
+	opts.Agent.Follow = resolveDefaultFollow(opts.Agent.JSON, opts.Agent.FollowExplicit, opts.Agent.NoFollow)
 	return opts, nil
+}
+
+func resolveDefaultFollow(asJSON, followExplicit, noFollow bool) bool {
+	if noFollow {
+		return false
+	}
+	if asJSON {
+		return followExplicit
+	}
+	return true
 }
 
 func parseDiscoverArgs(cmdName string, defaultAll bool, defaultCategory string, args []string) (Options, error) {
@@ -709,13 +713,7 @@ func parseStoreArgs(args []string) (Options, error) {
 	if timeoutExplicit {
 		opts.Store.FollowTimeout = opts.Store.Timeout
 	}
-	if opts.Store.NoFollow {
-		opts.Store.Follow = false
-	} else if opts.Store.JSON {
-		opts.Store.Follow = opts.Store.FollowExplicit
-	} else {
-		opts.Store.Follow = true
-	}
+	opts.Store.Follow = resolveDefaultFollow(opts.Store.JSON, opts.Store.FollowExplicit, opts.Store.NoFollow)
 	return opts, nil
 }
 
@@ -962,13 +960,7 @@ func parseQueryArgs(args []string) (Options, error) {
 			return opts, fmt.Errorf("unknown query argument %q", arg)
 		}
 	}
-	if opts.Query.NoFollow {
-		opts.Query.Follow = false
-	} else if opts.Query.JSON {
-		opts.Query.Follow = opts.Query.FollowExplicit
-	} else {
-		opts.Query.Follow = true
-	}
+	opts.Query.Follow = resolveDefaultFollow(opts.Query.JSON, opts.Query.FollowExplicit, opts.Query.NoFollow)
 	return opts, nil
 }
 

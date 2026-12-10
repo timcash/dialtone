@@ -423,7 +423,7 @@ func runQuery(ctx context.Context, env Env, opts Options, stdout, stderr io.Writ
 			followCtx, cancel = context.WithTimeout(ctx, opts.Query.Timeout)
 			defer cancel()
 		}
-		ticker := time.NewTicker(50 * time.Millisecond)
+		ticker := time.NewTicker(25 * time.Millisecond)
 		defer ticker.Stop()
 		for {
 			select {
@@ -538,7 +538,7 @@ func runQuery(ctx context.Context, env Env, opts Options, stdout, stderr io.Writ
 		followCtx, cancel = context.WithTimeout(ctx, opts.Query.Timeout)
 		defer cancel()
 	}
-	ticker := time.NewTicker(100 * time.Millisecond)
+	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		select {

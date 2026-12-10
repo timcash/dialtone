@@ -483,33 +483,62 @@ func runHermeticStreamingCheck(ctx context.Context) (int64, error) {
 	}
 	env := Env{GOOS: "darwin", HomeDir: tmp}
 
-	opts, err := ParseArgs([]string{"claude", "--timeout", "120ms"})
+	opts, err := ParseArgs([]string{"claude", "--timeout", "1s"})
 	if err != nil {
 		return 0, err
 	}
 	if !opts.Follow {
 		return 0, fmt.Errorf("expected default follow mode for logs <app>")
 	}
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	started := time.Now()
+	var firstMS int64 = -1
 	var out, errBuf bytes.Buffer
-	if code := Run(ctx, env, opts, &out, &errBuf); code != 0 {
+	firstWriter := &firstByteHookWriter{
+		dst: &out,
+		onFirst: func() {
+			firstMS = time.Since(started).Milliseconds()
+			cancel()
+		},
+	}
+	if code := Run(runCtx, env, opts, firstWriter, &errBuf); code != 0 {
 		return 0, fmt.Errorf("default follow exited %d: %s", code, errBuf.String())
 	}
-	elapsed := time.Since(started).Milliseconds()
+	if firstMS < 0 {
+		return time.Since(started).Milliseconds(), fmt.Errorf("no streamed bytes received")
+	}
 	if !strings.Contains(out.String(), "selftest-initial-line") {
-		return elapsed, fmt.Errorf("missing initial line in streamed output")
+		return firstMS, fmt.Errorf("missing initial line in streamed output")
 	}
 
 	nfOpts, err := ParseArgs([]string{"claude", "--no-follow"})
 	if err != nil || nfOpts.Follow {
-		return elapsed, fmt.Errorf("--no-follow failed to disable follow")
+		return firstMS, fmt.Errorf("--no-follow failed to disable follow")
 	}
 	out.Reset()
 	errBuf.Reset()
 	if code := Run(ctx, env, nfOpts, &out, &errBuf); code != 0 {
-		return elapsed, fmt.Errorf("--no-follow exited %d: %s", code, errBuf.String())
+		return firstMS, fmt.Errorf("--no-follow exited %d: %s", code, errBuf.String())
 	}
-	return elapsed, nil
+	return firstMS, nil
+}
+
+type firstByteHookWriter struct {
+	dst     io.Writer
+	fired   bool
+	onFirst func()
+}
+
+func (w *firstByteHookWriter) Write(p []byte) (int, error) {
+	n, err := w.dst.Write(p)
+	if n > 0 && !w.fired {
+		w.fired = true
+		if w.onFirst != nil {
+			w.onFirst()
+		}
+	}
+	return n, err
 }
 
 func runHermeticLogFormatCheck() (float64, error) {
