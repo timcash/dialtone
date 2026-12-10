@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/timcash/dialtone/cli/internal/logfmt"
 )
 
 const (
@@ -28,15 +30,19 @@ const (
 
 // AgentOptions holds parsed arguments for `dialtone logs agent`.
 type AgentOptions struct {
-	Since      string
-	Nodes      []string
-	Apps       []string
-	Grep       string
-	IgnoreCase bool
-	Lines      int
-	Timeout    time.Duration
-	JSON       bool
-	LocalOnly  bool
+	Since          string
+	Nodes          []string
+	Apps           []string
+	Grep           string
+	IgnoreCase     bool
+	Lines          int
+	Timeout        time.Duration
+	FollowTimeout  time.Duration
+	JSON           bool
+	LocalOnly      bool
+	Follow         bool
+	FollowExplicit bool
+	NoFollow       bool
 }
 
 // AgentNodeStatus reports the reachability and collection outcome for one mesh node.
@@ -125,13 +131,13 @@ func runAgent(ctx context.Context, env Env, opts Options, stdout, stderr io.Writ
 	}
 	cutoff, err := ParseTimeBound(sinceRaw, now, "--since")
 	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "dialtone logs agent: %v\n", err)
+		logfmt.Error(stderr, "dialtone logs agent: %v", err)
 		return 2
 	}
 
 	specs, err := resolveAgentSpecs(opts.Agent.Apps)
 	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "dialtone logs agent: %v\n", err)
+		logfmt.Error(stderr, "dialtone logs agent: %v", err)
 		return 2
 	}
 
@@ -147,7 +153,7 @@ func runAgent(ctx context.Context, env Env, opts Options, stdout, stderr io.Writ
 
 	explicitNodes, err := expandNodeFlags(opts.Agent.Nodes)
 	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "dialtone logs agent: %v\n", err)
+		logfmt.Error(stderr, "dialtone logs agent: %v", err)
 		return 2
 	}
 
@@ -205,11 +211,50 @@ func runAgent(ctx context.Context, env Env, opts Options, stdout, stderr io.Writ
 		}
 	}
 
+	runCtx := ctx
+	var cancelFollow context.CancelFunc
+	if opts.Agent.Follow && opts.Agent.FollowTimeout > 0 {
+		runCtx, cancelFollow = context.WithTimeout(ctx, opts.Agent.FollowTimeout)
+		defer cancelFollow()
+	}
+
+	streamLive := !opts.Agent.JSON || opts.Agent.Follow
+	var emitMu sync.Mutex
+	seenLines := map[string]bool{}
+	emittedCount := 0
+	lineKey := func(m LogLineMatch) string {
+		return m.Node + "|" + m.App + "|" + m.File + "|" + m.Timestamp + "|" + m.Text
+	}
+	emitMatch := func(m LogLineMatch) {
+		k := lineKey(m)
+		emitMu.Lock()
+		defer emitMu.Unlock()
+		if seenLines[k] {
+			return
+		}
+		seenLines[k] = true
+		emittedCount++
+		if opts.Agent.JSON {
+			if b, err := json.Marshal(m); err == nil {
+				_, _ = stdout.Write(append(b, '\n'))
+			}
+		} else {
+			logfmt.Info(stdout, "[%s/%s] %s %s", m.Node, m.App, m.Timestamp, trimLeadingDuplicateTS(m.Timestamp, m.Text))
+		}
+	}
+
 	type nodeResult struct {
 		status AgentNodeStatus
 		lines  []LogLineMatch
 	}
 	results := make([]nodeResult, len(targets))
+	hasLocal := false
+	for _, t := range targets {
+		if t.Local {
+			hasLocal = true
+			break
+		}
+	}
 
 	var wg sync.WaitGroup
 	for i, target := range targets {
@@ -219,6 +264,12 @@ func runAgent(ctx context.Context, env Env, opts Options, stdout, stderr io.Writ
 			started := time.Now()
 			if node.Local {
 				lines := collectLocalAgentLines(env, opts, node.Name, specs, cutoff, perSourceCap)
+				sortLineMatches(lines, "time", false)
+				if streamLive {
+					for _, m := range lines {
+						emitMatch(m)
+					}
+				}
 				results[idx] = nodeResult{
 					status: AgentNodeStatus{
 						Node:       node.Name,
@@ -233,7 +284,7 @@ func runAgent(ctx context.Context, env Env, opts Options, stdout, stderr io.Writ
 				return
 			}
 
-			lines, rerr := collectRemoteAgentLines(ctx, opts, node, sinceRaw, specs, perSourceCap, nodeTimeout)
+			lines, rerr := collectRemoteAgentLines(runCtx, opts, node, sinceRaw, specs, perSourceCap, nodeTimeout)
 			dur := time.Since(started).Milliseconds()
 			if rerr != nil {
 				results[idx] = nodeResult{
@@ -249,6 +300,12 @@ func runAgent(ctx context.Context, env Env, opts Options, stdout, stderr io.Writ
 				}
 				return
 			}
+			sortLineMatches(lines, "time", false)
+			if streamLive {
+				for _, m := range lines {
+					emitMatch(m)
+				}
+			}
 			results[idx] = nodeResult{
 				status: AgentNodeStatus{
 					Node:       node.Name,
@@ -262,6 +319,31 @@ func runAgent(ctx context.Context, env Env, opts Options, stdout, stderr io.Writ
 			}
 		}(i, target)
 	}
+
+	// In follow mode, poll local sources concurrently while any slow remote peers finish
+	// so newly appended local lines stream within <100ms without blocking on slow peers.
+	var localFollowWG sync.WaitGroup
+	if opts.Agent.Follow && hasLocal {
+		localFollowWG.Add(1)
+		go func() {
+			defer localFollowWG.Done()
+			ticker := time.NewTicker(50 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-runCtx.Done():
+					return
+				case <-ticker.C:
+					lines := collectLocalAgentLines(env, opts, localName, specs, cutoff, perSourceCap)
+					sortLineMatches(lines, "time", false)
+					for _, m := range lines {
+						emitMatch(m)
+					}
+				}
+			}
+		}()
+	}
+
 	wg.Wait()
 
 	report := AgentReport{
@@ -285,47 +367,53 @@ func runAgent(ctx context.Context, env Env, opts Options, stdout, stderr io.Writ
 	})
 	sortLineMatches(report.Lines, "time", false)
 
-	if opts.Agent.JSON {
+	if opts.Agent.JSON && !opts.Agent.Follow {
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
 		if err := enc.Encode(report); err != nil {
-			_, _ = fmt.Fprintf(stderr, "dialtone logs agent: encode json: %v\n", err)
+			logfmt.Error(stderr, "dialtone logs agent: encode json: %v", err)
 			return 1
 		}
 		return 0
 	}
 
-	if len(report.Lines) == 0 {
-		_, _ = fmt.Fprintf(stdout, "No agent log lines found since %s.\n", sinceRaw)
-	} else {
-		for _, m := range report.Lines {
-			_, _ = fmt.Fprintf(stdout, "[%s/%s] %s %s\n", m.Node, m.App, m.Timestamp, trimLeadingDuplicateTS(m.Timestamp, m.Text))
+	emitMu.Lock()
+	if !opts.Agent.JSON {
+		if emittedCount == 0 {
+			logfmt.Info(stdout, "No agent log lines found since %s.", sinceRaw)
 		}
-	}
-
-	var reached []string
-	var unreachable []string
-	for _, n := range report.Nodes {
-		if n.Status == "ok" {
-			reached = append(reached, n.Node)
-		} else {
-			reason := n.Error
-			if reason == "" {
-				reason = "unreachable"
+		var reached []string
+		var unreachable []string
+		for _, n := range report.Nodes {
+			if n.Status == "ok" {
+				reached = append(reached, n.Node)
+			} else {
+				reason := n.Error
+				if reason == "" {
+					reason = "unreachable"
+				}
+				unreachable = append(unreachable, fmt.Sprintf("%s (%s)", n.Node, reason))
 			}
-			unreachable = append(unreachable, fmt.Sprintf("%s (%s)", n.Node, reason))
+		}
+		if len(reached) > 0 {
+			logfmt.Info(stdout, "Nodes reached (%d): %s", len(reached), strings.Join(reached, ", "))
+		} else {
+			logfmt.Info(stdout, "Nodes reached (0): none")
+		}
+		if len(unreachable) > 0 {
+			logfmt.Info(stdout, "Nodes unreachable (%d): %s", len(unreachable), strings.Join(unreachable, ", "))
+		} else {
+			logfmt.Info(stdout, "Nodes unreachable (0): none")
 		}
 	}
-	_, _ = fmt.Fprintf(stdout, "---\n")
-	if len(reached) > 0 {
-		_, _ = fmt.Fprintf(stdout, "Nodes reached (%d): %s\n", len(reached), strings.Join(reached, ", "))
-	} else {
-		_, _ = fmt.Fprintf(stdout, "Nodes reached (0): none\n")
-	}
-	if len(unreachable) > 0 {
-		_, _ = fmt.Fprintf(stdout, "Nodes unreachable (%d): %s\n", len(unreachable), strings.Join(unreachable, ", "))
-	} else {
-		_, _ = fmt.Fprintf(stdout, "Nodes unreachable (0): none\n")
+	emitMu.Unlock()
+
+	if opts.Agent.Follow {
+		if hasLocal {
+			localFollowWG.Wait()
+		} else {
+			<-runCtx.Done()
+		}
 	}
 	return 0
 }
@@ -448,7 +536,7 @@ func collectRemoteAgentLines(
 	nodeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	subArgs := []string{"logs", "agent", "--local", "--since", sinceRaw, "-n", strconv.Itoa(perSourceCap), "--json"}
+	subArgs := []string{"logs", "agent", "--local", "--no-follow", "--since", sinceRaw, "-n", strconv.Itoa(perSourceCap), "--json"}
 	if len(opts.Agent.Apps) > 0 {
 		names := make([]string, len(specs))
 		for i, s := range specs {

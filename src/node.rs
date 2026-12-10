@@ -437,7 +437,7 @@ impl EndpointHooks for AllowlistHook {
             return AfterHandshakeOutcome::accept();
         }
         if !self.allowlist.is_empty() {
-            eprintln!(
+            crate::dt_warn!(
                 "[allowlist-reject] closed QUIC connection from node_id={remote} (run 'dialtone channel allowlist add {remote}' to authorize)"
             );
         }
@@ -475,7 +475,7 @@ pub fn attach_mdns_lookup(endpoint: &Endpoint) -> Option<MdnsAddressLookup> {
             }
         }
         Err(err) => {
-            eprintln!("[mdns] local LAN discovery unavailable: {err}");
+            crate::dt_warn!("[mdns] local LAN discovery unavailable: {err}");
             None
         }
     }

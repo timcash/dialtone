@@ -1009,10 +1009,8 @@ pub fn load_mesh_config(path: &Path) -> MeshConfig {
     match try_load_mesh_config(path) {
         Ok(cfg) => cfg,
         Err(err) => {
-            eprintln!(
-                "dialtone: FATAL: {err}\n\
-                 dialtone: refusing to continue so the channel keys and allowlist in it are not overwritten.\n\
-                 dialtone: fix the file, or move it aside to start with an empty config."
+            crate::dt_error!(
+                "dialtone: FATAL: {err}; refusing to continue so the channel keys and allowlist in it are not overwritten; fix the file or move it aside to start with an empty config."
             );
             std::process::exit(78); // EX_CONFIG
         }

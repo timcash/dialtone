@@ -49,7 +49,7 @@ fn print_usage() {
          \x20 channel manifest [init|sign|show|allow <plugin>|deny <plugin>] Manage signed channel policy manifest\n\
          \x20 channel secret           Generate a new channel secret (dt-...)\n\
          \x20 channel allowlist [list|add|remove] [<node_id>] Manage the peer allowlist in ~/.dialtone/config.json\n\
-         \x20 channel log [--channel <id>] [--follow] [--json] Read the encrypted channel-scoped log\n\
+         \x20 channel log [--channel <id>] [--follow|--no-follow] [--json] Stream the encrypted channel-scoped log (follows by default)\n\
          \x20 blob [share|pull] <arg>  Share a file or text as a blob, or pull a blob by ticket\n\
          \x20 link export <name> --udp|--tcp <ip:port>    Offer a local source to peers over a direct link\n\
          \x20 link import <node>/<name> --udp|--tcp <ip:port>  Open a peer's source and deliver it here\n\
@@ -60,7 +60,7 @@ fn print_usage() {
          \x20 probe [--all]            Run one probe now: the gossip checks (MSH, NBR, BEAT; nodes run them\n\
          \x20                          every 30s), and with --all the store, pulls, programs and security\n\
          \x20                          (STO, PUL, PRC, SEC)\n\
-         \x20 exec [--node <peer>] [--shell auto|bash|powershell] [--] <cmd...>  Run a bash or PowerShell command on a node\n\
+         \x20 exec [--node <peer>] [--shell auto|bash|powershell] [--follow|--no-follow] [--] <cmd...>  Stream a bash or PowerShell command on a node\n\
          \x20 plugin [list|install <name>|share <name>|remove <name>] Manage and install blob-backed plugins\n\
          \x20 shell new <name> [--node <peer>] [--shell auto|bash|powershell] [--cwd <dir>] Start a persistent terminal session\n\
          \x20 shell send <name> [--node <peer>] [--timeout 30s] [--] <cmd...> Run a bash/ps1 command in a running session\n\
@@ -154,6 +154,7 @@ struct CliOptions {
     manifest_min_version: Option<String>,
     manifest_digest: Option<String>,
     follow: bool,
+    no_follow: bool,
     force: bool,
     json: bool,
     invite_ttl_secs: u64,
@@ -239,6 +240,7 @@ fn parse_cli(args: Vec<String>) -> Result<CliOptions, String> {
         manifest_min_version: None,
         manifest_digest: None,
         follow: false,
+        no_follow: false,
         force: false,
         json: false,
         invite_ttl_secs: 86_400,
@@ -359,8 +361,19 @@ fn parse_cli(args: Vec<String>) -> Result<CliOptions, String> {
                 opts.action = "invite".to_string();
                 action_set = true;
             }
-            "--follow" | "-f" if opts.action == "channel" && opts.channel_subcmd == "log" => {
+            "--follow" | "-f"
+                if (opts.action == "channel" && opts.channel_subcmd == "log")
+                    || opts.action == "exec" =>
+            {
                 opts.follow = true;
+                opts.no_follow = false;
+            }
+            "--no-follow"
+                if (opts.action == "channel" && opts.channel_subcmd == "log")
+                    || opts.action == "exec" =>
+            {
+                opts.no_follow = true;
+                opts.follow = false;
             }
             "--source" if opts.action == "channel" && opts.channel_subcmd == "log" => {
                 idx += 1;
@@ -836,6 +849,137 @@ fn local_daemon_http_json(
     Ok(parsed)
 }
 
+enum ExecStreamHttpError {
+    NotFound,
+    Other(String),
+}
+
+/// Stream NDJSON `ExecStreamEvent` lines from `POST /api/exec/stream` on the local daemon,
+/// flushing stdout/stderr chunks to the terminal as soon as they arrive.
+fn local_daemon_http_exec_stream(
+    listen_addr: &str,
+    body_json: &serde_json::Value,
+    api_token: &str,
+    timeout_secs: u64,
+    emit_ndjson: bool,
+) -> Result<(i32, bool), ExecStreamHttpError> {
+    use std::io::{BufRead, BufReader};
+
+    let sock_addr = listen_addr
+        .parse::<std::net::SocketAddr>()
+        .map_err(|e| ExecStreamHttpError::Other(format!("invalid listen address '{listen_addr}': {e}")))?;
+    let mut stream = TcpStream::connect_timeout(&sock_addr, Duration::from_millis(800))
+        .map_err(|e| ExecStreamHttpError::Other(format!("connect local daemon at http://{listen_addr}: {e}")))?;
+    let _ = stream.set_nodelay(true);
+    let io_timeout = (timeout_secs > 0).then(|| Duration::from_secs(timeout_secs));
+    let _ = stream.set_read_timeout(io_timeout);
+    let _ = stream.set_write_timeout(io_timeout);
+
+    let payload = serde_json::to_string(body_json).unwrap_or_default();
+    let req = format!(
+        "POST /api/exec/stream HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {api_token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        payload.len(),
+        payload
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| ExecStreamHttpError::Other(format!("write HTTP request to {listen_addr}: {e}")))?;
+    let _ = stream.flush();
+
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    reader
+        .read_line(&mut status_line)
+        .map_err(|e| ExecStreamHttpError::Other(format!("read HTTP status from {listen_addr}: {e}")))?;
+    let mut header_lines = Vec::new();
+    loop {
+        let mut h = String::new();
+        let n = reader
+            .read_line(&mut h)
+            .map_err(|e| ExecStreamHttpError::Other(format!("read HTTP headers from {listen_addr}: {e}")))?;
+        if n == 0 || h == "\r\n" || h == "\n" {
+            break;
+        }
+        header_lines.push(h);
+    }
+
+    if status_line.contains("404") {
+        let mut rest = String::new();
+        let _ = reader.read_to_string(&mut rest);
+        if rest.contains("no node ") {
+            let err_msg = serde_json::from_str::<serde_json::Value>(&rest)
+                .ok()
+                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
+                .unwrap_or(rest);
+            return Err(ExecStreamHttpError::Other(err_msg));
+        }
+        return Err(ExecStreamHttpError::NotFound);
+    }
+    if !status_line.contains("200") {
+        let mut rest = String::new();
+        let _ = reader.read_to_string(&mut rest);
+        let err_msg = serde_json::from_str::<serde_json::Value>(&rest)
+            .ok()
+            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
+            .unwrap_or_else(|| rest.clone());
+        return Err(ExecStreamHttpError::Other(format!(
+            "daemon returned error ({}): {err_msg}",
+            status_line.trim()
+        )));
+    }
+
+    let mut exit_code = 0i32;
+    let mut timed_out = false;
+    let mut line = String::new();
+    let mut stdout_handle = std::io::stdout();
+    let mut stderr_handle = std::io::stderr();
+    loop {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| ExecStreamHttpError::Other(format!("read exec stream from {listen_addr}: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let ev: dialtone::exec::ExecStreamEvent = serde_json::from_str(trimmed)
+            .map_err(|e| ExecStreamHttpError::Other(format!("decode exec stream event: {e}")))?;
+        if emit_ndjson {
+            let _ = writeln!(stdout_handle, "{trimmed}");
+            let _ = stdout_handle.flush();
+        }
+        match ev {
+            dialtone::exec::ExecStreamEvent::Stdout { data } => {
+                if !emit_ndjson {
+                    let _ = write!(stdout_handle, "{data}");
+                    let _ = stdout_handle.flush();
+                }
+            }
+            dialtone::exec::ExecStreamEvent::Stderr { data } => {
+                if !emit_ndjson {
+                    let _ = write!(stderr_handle, "{data}");
+                    let _ = stderr_handle.flush();
+                }
+            }
+            dialtone::exec::ExecStreamEvent::Error { error } => {
+                return Err(ExecStreamHttpError::Other(error));
+            }
+            dialtone::exec::ExecStreamEvent::Exit {
+                exit_code: code,
+                timed_out: to,
+                ..
+            } => {
+                exit_code = code;
+                timed_out = to;
+            }
+        }
+    }
+    Ok((exit_code, timed_out))
+}
+
 /// Send `POST /api/mesh/join` to an already-running local `dialtone` HTTP server if reachable.
 fn try_join_running_local_daemon(
     listen_addr: &str,
@@ -1039,7 +1183,7 @@ async fn run_node(mut opts: CliOptions) -> Result<(), String> {
     if owns_run_dir {
         let reaped = dialtone::supervisor::reap_stale_processes(&run_dir);
         if reaped > 0 {
-            println!("[supervisor] stopped {reaped} process tree(s) left by a previous run");
+            dialtone::dt_info!("[supervisor] stopped {reaped} process tree(s) left by a previous run");
         }
     }
 
@@ -1065,7 +1209,7 @@ async fn run_node(mut opts: CliOptions) -> Result<(), String> {
         ));
         let swept = dialtone::supervisor::sweep_run_dir(&run_dir, &keep);
         if swept > 0 {
-            println!("[supervisor] deleted {swept} staged program(s) no process uses");
+            dialtone::dt_info!("[supervisor] deleted {swept} staged program(s) no process uses");
         }
     }
     if opts.channel == DEFAULT_CHANNEL_NAME && !saved_cfg.channel.trim().is_empty() {
@@ -1093,7 +1237,7 @@ async fn run_node(mut opts: CliOptions) -> Result<(), String> {
     };
     let has_mesh_credentials = active_keys.is_some();
 
-    println!(
+    dialtone::dt_info!(
         "[BOOT 1/5] Local Runtime & Stdout Logger ................. [READY] (node={}, os={}/{})",
         opts.node,
         default_os(),
@@ -1226,24 +1370,18 @@ async fn run_node(mut opts: CliOptions) -> Result<(), String> {
             std::thread::spawn(move || {
                 let _ = serve_gateway_http_blocking(gw_listener, state_for_gw, gw_token, None);
             });
-            println!(
+            dialtone::dt_info!(
                 "[BOOT 2/5] Read-Only Gateway Listener ................. [READY] http://{gw_addr}"
             );
         }
 
-        println!(
+        dialtone::dt_info!(
             "[BOOT 2/5] Local Web HUD & Config Server ................. [READY] {local_web_url}"
         );
-        println!(
-            "================================================================================"
-        );
-        println!("  DIALTONE // LOCAL NODE STATUS HUD ONLINE (3D globe runs at dialtone.earth)");
-        println!("  -> Open Local Web UI : {local_web_url}");
-        println!("  -> Join Channel CLI  : dialtone join <SECRET>");
-        println!("  -> Survive Restarts  : dialtone daemon install");
-        println!(
-            "================================================================================"
-        );
+        dialtone::dt_info!("DIALTONE // LOCAL NODE STATUS HUD ONLINE (3D globe runs at dialtone.earth)");
+        dialtone::dt_info!("Open Local Web UI: {local_web_url}");
+        dialtone::dt_info!("Join Channel CLI: dialtone join <SECRET>");
+        dialtone::dt_info!("Survive Restarts: dialtone daemon install");
         Some(state)
     };
 
@@ -1262,7 +1400,7 @@ async fn run_node(mut opts: CliOptions) -> Result<(), String> {
             &probe_sha[..18]
         ),
     );
-    println!(
+    dialtone::dt_info!(
         "[BOOT 3/5] Content-Addressed Blob Store (iroh-blobs) ..... [READY] {} (stage blobs via Web UI or POST /api/blob)",
         blobs.dir().display()
     );
@@ -1364,6 +1502,10 @@ async fn run_node(mut opts: CliOptions) -> Result<(), String> {
             dialtone::exec::ExecHandler::new(opts.node.clone()),
         )
         .accept(
+            dialtone::exec::STREAM_ALPN,
+            dialtone::exec::ExecStreamHandler::new(opts.node.clone()),
+        )
+        .accept(
             dialtone::shell::ALPN,
             dialtone::shell::ShellHandler::new(shell_manager, blobs.clone(), plugins_dir)
                 .with_policy(policy_guard.clone()),
@@ -1440,7 +1582,7 @@ async fn run_node(mut opts: CliOptions) -> Result<(), String> {
                 .unwrap_or("LAN/WAN")
         ),
     );
-    println!(
+    dialtone::dt_info!(
         "[BOOT 4/5] Iroh 1.5 QUIC Endpoint (No-Tailnet NIC) ....... [READY] id={}.. ip={}",
         &node_id[..16],
         diagnostics
@@ -1610,7 +1752,7 @@ async fn run_node(mut opts: CliOptions) -> Result<(), String> {
                 seed_ids.len()
             ),
         );
-        println!(
+        dialtone::dt_info!(
             "[BOOT 5/5] Gossip Mesh & Channel Secret ................ [READY] channel={} fp={} peers={}",
             active_channel,
             channel_fp,
@@ -1626,12 +1768,12 @@ async fn run_node(mut opts: CliOptions) -> Result<(), String> {
                 active_channel, local_web_url
             ),
         );
-        println!("[BOOT 5/5] Gossip Mesh & Channel Secret ................ [SECRET REQUIRED]");
-        println!(
-            "           -> Enter the '{}' channel secret in the Web UI at {}",
+        dialtone::dt_info!("[BOOT 5/5] Gossip Mesh & Channel Secret ................ [SECRET REQUIRED]");
+        dialtone::dt_info!(
+            "Enter the '{}' channel secret in the Web UI at {}",
             active_channel, local_web_url
         );
-        println!("           -> Or run in terminal: dialtone join <SECRET>");
+        dialtone::dt_info!("Or run in terminal: dialtone join <SECRET>");
     }
 
     if opts.once {
@@ -1697,7 +1839,7 @@ async fn run_node(mut opts: CliOptions) -> Result<(), String> {
     );
 
     let signal_name = shutdown_signal().await;
-    println!("[shutdown] {signal_name} received; stopping processes and closing the endpoint");
+    dialtone::dt_info!("[shutdown] {signal_name} received; stopping processes and closing the endpoint");
     cancel.cancel();
     for actor in actors {
         let _ = tokio::time::timeout(Duration::from_secs(5), actor).await;
@@ -1716,7 +1858,7 @@ async fn run_node(mut opts: CliOptions) -> Result<(), String> {
         .await
         .is_err()
     {
-        eprintln!("[shutdown] the endpoint did not close within 5s; exiting anyway");
+        dialtone::dt_warn!("[shutdown] the endpoint did not close within 5s; exiting anyway");
     }
     blobs.close().await;
     Ok(())
@@ -1998,6 +2140,30 @@ async fn main() {
                 .filter(|&s| s > 0)
                 .map(|s| s.saturating_add(15))
                 .unwrap_or(0);
+            let want_stream = !opts.no_follow && (!opts.json || opts.follow);
+            if want_stream {
+                match local_daemon_http_exec_stream(
+                    &listen,
+                    &body,
+                    &api_token,
+                    http_timeout,
+                    opts.json,
+                ) {
+                    Ok((exit_code, timed_out)) => {
+                        if timed_out {
+                            return Err("command timed out".to_string());
+                        }
+                        if exit_code != 0 {
+                            std::process::exit(exit_code);
+                        }
+                        return Ok(());
+                    }
+                    Err(ExecStreamHttpError::NotFound) => {
+                        // Older local daemon without /api/exec/stream: fall back to /api/exec.
+                    }
+                    Err(ExecStreamHttpError::Other(err)) => return Err(err),
+                }
+            }
             let resp = local_daemon_http_json(
                 &listen,
                 "POST",
@@ -3343,30 +3509,43 @@ async fn main() {
                             }
                         }
                     };
+                    let effective_follow = !opts.no_follow && (!opts.json || opts.follow);
                     let print_entry = |e: &dialtone::channel_log::ChannelLogEntry| {
+                        use std::io::Write;
                         if opts.json {
                             println!("{}", serde_json::to_string(e).unwrap_or_default());
+                            let _ = std::io::stdout().flush();
                         } else {
                             let task_part = e
                                 .task_id
                                 .as_deref()
                                 .map(|t| format!(" task={t}"))
                                 .unwrap_or_default();
-                            println!(
-                                "{} [{}] {}/{}{task_part} ({}): {}",
-                                e.hlc_ms,
-                                e.channel_id,
-                                e.source,
-                                e.kind,
-                                e.author_node,
-                                e.message
+                            let ts = dialtone::logfmt::format_unix_ms_local_rfc3339(e.hlc_ms);
+                            let msg = format!(
+                                "[{}] {}/{}{task_part} ({}): {}",
+                                e.channel_id, e.source, e.kind, e.author_node, e.message
                             );
+                            let line = dialtone::logfmt::format_log_line_at(
+                                &ts,
+                                &e.level,
+                                file!(),
+                                "channel_log_print",
+                                line!(),
+                                &msg,
+                            );
+                            println!("{line}");
+                            let _ = std::io::stdout().flush();
                         }
                     };
                     let mut last_ms: Option<u64> = None;
+                    let mut seen_ids: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
+                    let mut emitted_any = false;
                     loop {
-                        let (cid, entries) = fetch_entries(last_ms)?;
-                        if opts.json && !opts.follow {
+                        let query_since = last_ms.map(|m| m.saturating_sub(1));
+                        let (cid, entries) = fetch_entries(query_since)?;
+                        if opts.json && !effective_follow {
                             println!(
                                 "{}",
                                 serde_json::to_string_pretty(&json!({
@@ -3378,13 +3557,22 @@ async fn main() {
                             break;
                         }
                         for e in &entries {
-                            print_entry(e);
+                            if seen_ids.insert(e.id.clone()) {
+                                print_entry(e);
+                                emitted_any = true;
+                            }
                             last_ms = Some(last_ms.map_or(e.hlc_ms, |m| m.max(e.hlc_ms)));
                         }
-                        if !opts.follow {
+                        if !effective_follow {
                             break;
                         }
-                        std::thread::sleep(Duration::from_millis(500));
+                        if !emitted_any {
+                            dialtone::dt_info!(
+                                "[channel-log] following channel '{cid}' (no entries yet)"
+                            );
+                            emitted_any = true;
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
                     }
                     Ok(())
                 }
@@ -3419,7 +3607,7 @@ async fn main() {
                 Ok(0) => Ok(()),
                 Ok(code) => std::process::exit(code),
                 Err(dialtone::plugin::PluginDispatchError::NotFound(msg)) => {
-                    eprintln!("dialtone: {msg}");
+                    dialtone::dt_error!("dialtone: {msg}");
                     std::process::exit(2);
                 }
                 Err(dialtone::plugin::PluginDispatchError::Refused(msg)) => Err(msg),
@@ -3429,11 +3617,11 @@ async fn main() {
     };
 
     if let Err(err) = result {
-        eprintln!("dialtone: {err}");
+        dialtone::dt_error!("dialtone: {err}");
         std::process::exit(1);
     }
     if dialtone::update::restart_requested() {
-        println!("[update] exiting so the service starts the new binary");
+        dialtone::dt_info!("[update] exiting so the service starts the new binary");
         std::process::exit(dialtone::update::EXIT_RESTART);
     }
 }

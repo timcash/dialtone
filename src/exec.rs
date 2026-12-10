@@ -19,9 +19,33 @@ use iroh::{Endpoint, EndpointId};
 use serde::{Deserialize, Serialize};
 
 pub const ALPN: &[u8] = b"dialtone/exec/1";
+pub const STREAM_ALPN: &[u8] = b"dialtone/exec-stream/1";
 const MAX_REQUEST_BYTES: usize = 64 << 10;
 const MAX_RESPONSE_BYTES: usize = 4 << 20;
 const MAX_STREAM_CAPTURE_BYTES: usize = 1 << 20;
+
+/// Incremental NDJSON event emitted by `dialtone/exec-stream/1` and `POST /api/exec/stream`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ExecStreamEvent {
+    Stdout {
+        data: String,
+    },
+    Stderr {
+        data: String,
+    },
+    Exit {
+        node: String,
+        os: String,
+        shell: String,
+        exit_code: i32,
+        timed_out: bool,
+        elapsed_ms: u64,
+    },
+    Error {
+        error: String,
+    },
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -610,6 +634,431 @@ impl ProtocolHandler for ExecHandler {
         }
         Ok(())
     }
+}
+
+fn emit_stream_chunk<R: Read>(
+    mut reader: R,
+    is_stderr: bool,
+    tx: tokio::sync::mpsc::UnboundedSender<ExecStreamEvent>,
+) {
+    let mut chunk = [0u8; 4096];
+    let mut pending: Vec<u8> = Vec::new();
+    let send_text = |text: String| {
+        if text.is_empty() {
+            return;
+        }
+        let ev = if is_stderr {
+            ExecStreamEvent::Stderr { data: text }
+        } else {
+            ExecStreamEvent::Stdout { data: text }
+        };
+        let _ = tx.send(ev);
+    };
+
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                pending.extend_from_slice(&chunk[..n]);
+                loop {
+                    match std::str::from_utf8(&pending) {
+                        Ok(valid) => {
+                            let text = valid.to_string();
+                            pending.clear();
+                            send_text(text);
+                            break;
+                        }
+                        Err(e) => {
+                            let valid_up_to = e.valid_up_to();
+                            if valid_up_to > 0 {
+                                let text = String::from_utf8_lossy(&pending[..valid_up_to])
+                                    .into_owned();
+                                send_text(text);
+                                pending.drain(..valid_up_to);
+                            }
+                            if let Some(err_len) = e.error_len() {
+                                let text = String::from_utf8_lossy(&pending[..err_len]).into_owned();
+                                send_text(text);
+                                pending.drain(..err_len);
+                            } else {
+                                // Incomplete trailing multi-byte UTF-8 sequence: wait for next read.
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !pending.is_empty() {
+        send_text(String::from_utf8_lossy(&pending).into_owned());
+    }
+}
+
+/// Run a bash or PowerShell command on this host, streaming stdout/stderr chunks immediately
+/// to `tx` before the process exits.
+pub fn run_local_streaming(
+    node_name: &str,
+    req: &ExecRequest,
+    tx: tokio::sync::mpsc::UnboundedSender<ExecStreamEvent>,
+) {
+    if req.command.trim().is_empty() {
+        let _ = tx.send(ExecStreamEvent::Error {
+            error: "command must not be empty".to_string(),
+        });
+        return;
+    }
+    if req.command.len() > MAX_REQUEST_BYTES {
+        let _ = tx.send(ExecStreamEvent::Error {
+            error: "command exceeds maximum allowed size".to_string(),
+        });
+        return;
+    }
+    if let Some(cwd) = &req.cwd {
+        let p = Path::new(cwd);
+        if !p.is_dir() {
+            let _ = tx.send(ExecStreamEvent::Error {
+                error: format!("working directory does not exist: {cwd}"),
+            });
+            return;
+        }
+    }
+
+    #[cfg(windows)]
+    let refreshed_path = win_path::refreshed_exec_path();
+    #[cfg(not(windows))]
+    let refreshed_path: Option<String> = None;
+
+    let (shell_label, exe, prefix_args) = match resolve_shell(req.shell, refreshed_path.as_deref())
+    {
+        Ok(v) => v,
+        Err(error) => {
+            let _ = tx.send(ExecStreamEvent::Error { error });
+            return;
+        }
+    };
+    let timeout = resolve_timeout(req.timeout_secs);
+    let started = Instant::now();
+
+    let mut cmd = Command::new(&exe);
+    cmd.args(&prefix_args)
+        .arg(&req.command)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(ref path) = refreshed_path {
+        cmd.env("PATH", path);
+    }
+    if req.admin {
+        if let Some(ref lease) = req.admin_lease {
+            cmd.env("DIALTONE_ADMIN_GRANTED", "1")
+                .env("DIALTONE_ADMIN_MODE", &lease.mode)
+                .env("DIALTONE_ADMIN_EXPIRES", lease.expires_at_unix.to_string());
+        }
+    } else {
+        cmd.env_remove("DIALTONE_ADMIN_GRANTED")
+            .env_remove("DIALTONE_ADMIN_MODE")
+            .env_remove("DIALTONE_ADMIN_EXPIRES");
+    }
+    crate::harden_child_stdio(&mut cmd);
+    crate::apply_no_window(&mut cmd);
+    if let Some(cwd) = &req.cwd {
+        cmd.current_dir(cwd);
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = tx.send(ExecStreamEvent::Error {
+                error: format!("spawn {shell_label} ({exe}): {e}"),
+            });
+            return;
+        }
+    };
+    let Some(stdout_pipe) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = tx.send(ExecStreamEvent::Error {
+            error: "failed to capture child stdout".to_string(),
+        });
+        return;
+    };
+    let Some(stderr_pipe) = child.stderr.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = tx.send(ExecStreamEvent::Error {
+            error: "failed to capture child stderr".to_string(),
+        });
+        return;
+    };
+
+    let tx_out = tx.clone();
+    let out_thread = thread::spawn(move || emit_stream_chunk(stdout_pipe, false, tx_out));
+    let tx_err = tx.clone();
+    let err_thread = thread::spawn(move || emit_stream_chunk(stderr_pipe, true, tx_err));
+
+    let (exit_code, timed_out) = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break (status.code().unwrap_or(-1), false),
+            Ok(None) => {
+                if let Some(limit) = timeout {
+                    if started.elapsed() >= limit {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break (-1, true);
+                    }
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_thread.join();
+                let _ = err_thread.join();
+                let _ = tx.send(ExecStreamEvent::Error {
+                    error: format!("wait for {shell_label}: {e}"),
+                });
+                return;
+            }
+        }
+    };
+
+    let _ = out_thread.join();
+    let _ = err_thread.join();
+
+    let _ = tx.send(ExecStreamEvent::Exit {
+        node: node_name.to_string(),
+        os: crate::mesh::default_os(),
+        shell: shell_label.to_string(),
+        exit_code,
+        timed_out,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    });
+}
+
+/// Answers `dialtone/exec-stream/1` QUIC requests, streaming NDJSON `ExecStreamEvent` lines
+/// as soon as bytes arrive from the child process.
+#[derive(Clone, Debug)]
+pub struct ExecStreamHandler {
+    node: String,
+    verifier: crate::admin_lease::AdminLeaseVerifier,
+}
+
+impl ExecStreamHandler {
+    pub fn new(node: impl Into<String>) -> Self {
+        Self {
+            node: node.into(),
+            verifier: crate::admin_lease::AdminLeaseVerifier::from_state_dir(None),
+        }
+    }
+
+    pub fn with_verifier(
+        node: impl Into<String>,
+        verifier: crate::admin_lease::AdminLeaseVerifier,
+    ) -> Self {
+        Self {
+            node: node.into(),
+            verifier,
+        }
+    }
+}
+
+impl ProtocolHandler for ExecStreamHandler {
+    async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        let remote_id = connection.remote_id().to_string();
+        while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+            let raw = recv
+                .read_to_end(MAX_REQUEST_BYTES)
+                .await
+                .map_err(AcceptError::from_err)?;
+            let req: ExecRequest = match serde_json::from_slice(&raw) {
+                Ok(req) => req,
+                Err(e) => {
+                    let ev = ExecStreamEvent::Error {
+                        error: format!("invalid exec request: {e}"),
+                    };
+                    if let Ok(mut line) = serde_json::to_vec(&ev) {
+                        line.push(b'\n');
+                        let _ = send.write_all(&line).await;
+                    }
+                    let _ = send.finish();
+                    continue;
+                }
+            };
+            if req.admin {
+                let err_msg = match req.admin_lease {
+                    None => Some(
+                        "admin exec requires an Ed25519-signed email approval lease (--admin)"
+                            .to_string(),
+                    ),
+                    Some(ref lease) => self
+                        .verifier
+                        .verify_and_consume(
+                            lease,
+                            &remote_id,
+                            &self.node,
+                            "exec",
+                            &req.command,
+                            crate::now_unix(),
+                        )
+                        .err()
+                        .map(|err| format!("admin approval rejected: {err}")),
+                };
+                if let Some(error) = err_msg {
+                    let ev = ExecStreamEvent::Error { error };
+                    if let Ok(mut line) = serde_json::to_vec(&ev) {
+                        line.push(b'\n');
+                        let _ = send.write_all(&line).await;
+                    }
+                    let _ = send.finish();
+                    continue;
+                }
+            }
+
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let node = self.node.clone();
+            let runner = tokio::task::spawn_blocking(move || {
+                run_local_streaming(&node, &req, tx);
+            });
+
+            while let Some(ev) = rx.recv().await {
+                if let Ok(mut line) = serde_json::to_vec(&ev) {
+                    line.push(b'\n');
+                    if send.write_all(&line).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = send.finish();
+            let _ = runner.await;
+        }
+        Ok(())
+    }
+}
+
+/// Execute a bash or PowerShell command on an admitted remote peer over QUIC (`dialtone/exec-stream/1`),
+/// invoking `on_event` immediately as each stdout/stderr chunk arrives. Falls back to `dialtone/exec/1`
+/// when talking to an older peer that does not advertise `dialtone/exec-stream/1`.
+pub async fn remote_stream<F>(
+    endpoint: &Endpoint,
+    peer: EndpointId,
+    req: &ExecRequest,
+    mut on_event: F,
+) -> Result<ExecResponse, String>
+where
+    F: FnMut(&ExecStreamEvent),
+{
+    use tokio::io::AsyncBufReadExt;
+
+    let cmd_timeout = resolve_timeout(req.timeout_secs);
+    let connect_timeout = Duration::from_secs(10);
+
+    let conn = match tokio::time::timeout(connect_timeout, endpoint.connect(peer, STREAM_ALPN))
+        .await
+    {
+        Ok(Ok(conn)) => conn,
+        Ok(Err(err)) => {
+            let msg = err.to_string().to_ascii_lowercase();
+            // Fallback for older peers that only support dialtone/exec/1.
+            if msg.contains("alpn") || msg.contains("application") || msg.contains("protocol") {
+                let resp = remote(endpoint, peer, req).await?;
+                if !resp.stdout.is_empty() {
+                    on_event(&ExecStreamEvent::Stdout {
+                        data: resp.stdout.clone(),
+                    });
+                }
+                if !resp.stderr.is_empty() {
+                    on_event(&ExecStreamEvent::Stderr {
+                        data: resp.stderr.clone(),
+                    });
+                }
+                on_event(&ExecStreamEvent::Exit {
+                    node: resp.node.clone(),
+                    os: resp.os.clone(),
+                    shell: resp.shell.clone(),
+                    exit_code: resp.exit_code,
+                    timed_out: resp.timed_out,
+                    elapsed_ms: resp.elapsed_ms,
+                });
+                return Ok(resp);
+            }
+            return Err(format!("connect to {}: {err}", peer.fmt_short()));
+        }
+        Err(_) => return Err(format!("connect to {} timed out", peer.fmt_short())),
+    };
+
+    let exchange = async {
+        let (mut send, recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
+        let payload = serde_json::to_vec(req).map_err(|e| e.to_string())?;
+        send.write_all(&payload).await.map_err(|e| e.to_string())?;
+        send.finish().map_err(|e| e.to_string())?;
+
+        let mut reader = tokio::io::BufReader::new(recv);
+        let mut line = String::new();
+        let mut stdout = String::new();
+        let mut stderr = String::new();
+        let mut final_resp: Option<ExecResponse> = None;
+
+        loop {
+            line.clear();
+            let n = reader
+                .read_line(&mut line)
+                .await
+                .map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let ev: ExecStreamEvent =
+                serde_json::from_str(trimmed).map_err(|e| format!("bad exec stream event: {e}"))?;
+            on_event(&ev);
+            match ev {
+                ExecStreamEvent::Stdout { data } => {
+                    if stdout.len() < MAX_STREAM_CAPTURE_BYTES {
+                        stdout.push_str(&data);
+                    }
+                }
+                ExecStreamEvent::Stderr { data } => {
+                    if stderr.len() < MAX_STREAM_CAPTURE_BYTES {
+                        stderr.push_str(&data);
+                    }
+                }
+                ExecStreamEvent::Error { error } => return Err(error),
+                ExecStreamEvent::Exit {
+                    node,
+                    os,
+                    shell,
+                    exit_code,
+                    timed_out,
+                    elapsed_ms,
+                } => {
+                    final_resp = Some(ExecResponse {
+                        node,
+                        os,
+                        shell,
+                        exit_code,
+                        stdout: std::mem::take(&mut stdout),
+                        stderr: std::mem::take(&mut stderr),
+                        timed_out,
+                        elapsed_ms,
+                    });
+                }
+            }
+        }
+        final_resp.ok_or_else(|| "remote exec stream ended without exit event".to_string())
+    };
+
+    let result = match cmd_timeout {
+        Some(limit) => tokio::time::timeout(limit + Duration::from_secs(10), exchange)
+            .await
+            .map_err(|_| "remote exec timed out".to_string())?,
+        None => exchange.await,
+    };
+    conn.close(0u32.into(), b"done");
+    result
 }
 
 /// Execute a bash or PowerShell command on an admitted remote peer over QUIC (`dialtone/exec/1`).

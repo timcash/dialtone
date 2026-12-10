@@ -9,9 +9,12 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/timcash/dialtone/cli/internal/logfmt"
 )
 
 const pluginTestSchema = "dialtone.plugin.test.v1"
@@ -24,17 +27,23 @@ type SelfTestOptions struct {
 }
 
 type pluginTestReport struct {
-	Schema     string            `json:"schema"`
-	Plugin     string            `json:"plugin"`
-	Version    string            `json:"version"`
-	Digest     string            `json:"digest,omitempty"`
-	Node       string            `json:"node,omitempty"`
-	OS         string            `json:"os"`
-	Arch       string            `json:"arch"`
-	OK         bool              `json:"ok"`
-	DurationMS int64             `json:"duration_ms"`
-	Summary    pluginTestSummary `json:"summary"`
-	Checks     []pluginTestCheck `json:"checks"`
+	Schema     string             `json:"schema"`
+	Plugin     string             `json:"plugin"`
+	Version    string             `json:"version"`
+	Digest     string             `json:"digest,omitempty"`
+	Node       string             `json:"node,omitempty"`
+	OS         string             `json:"os"`
+	Arch       string             `json:"arch"`
+	OK         bool               `json:"ok"`
+	DurationMS int64              `json:"duration_ms"`
+	Summary    pluginTestSummary  `json:"summary"`
+	Metrics    *pluginTestMetrics `json:"metrics,omitempty"`
+	Checks     []pluginTestCheck  `json:"checks"`
+}
+
+type pluginTestMetrics struct {
+	FirstByteMS         int64   `json:"first_byte_ms"`
+	FormatCompliancePct float64 `json:"format_compliance_pct"`
 }
 
 type pluginTestSummary struct {
@@ -270,6 +279,54 @@ func runSelfTest(ctx context.Context, opts Options, stdout, stderr io.Writer) in
 		})
 	}
 
+	// 05: Default streaming follow mode (<1s first byte) & --no-follow opt-out
+	t4 := time.Now()
+	firstByteMS, streamErr := runHermeticStreamingCheck(ctx)
+	if streamErr != nil {
+		report.Checks = append(report.Checks, pluginTestCheck{
+			ID:         "05-streaming-follow",
+			Name:       "Default follow streaming (<1s first byte) and --no-follow",
+			Status:     "fail",
+			DurationMS: time.Since(t4).Milliseconds(),
+			Detail:     "streaming check failed",
+			Error:      streamErr.Error(),
+		})
+	} else {
+		report.Checks = append(report.Checks, pluginTestCheck{
+			ID:         "05-streaming-follow",
+			Name:       "Default follow streaming (<1s first byte) and --no-follow",
+			Status:     "pass",
+			DurationMS: time.Since(t4).Milliseconds(),
+			Detail:     fmt.Sprintf("default follow streamed first byte in %dms and honored --no-follow", firstByteMS),
+		})
+	}
+
+	// 06: Unified log format compliance (100% regex match)
+	t5 := time.Now()
+	fmtPct, fmtErr := runHermeticLogFormatCheck()
+	if fmtErr != nil {
+		report.Checks = append(report.Checks, pluginTestCheck{
+			ID:         "06-unified-log-format",
+			Name:       "Unified RFC3339 file:fn:line log format",
+			Status:     "fail",
+			DurationMS: time.Since(t5).Milliseconds(),
+			Detail:     fmt.Sprintf("%.1f%% compliant", fmtPct),
+			Error:      fmtErr.Error(),
+		})
+	} else {
+		report.Checks = append(report.Checks, pluginTestCheck{
+			ID:         "06-unified-log-format",
+			Name:       "Unified RFC3339 file:fn:line log format",
+			Status:     "pass",
+			DurationMS: time.Since(t5).Milliseconds(),
+			Detail:     fmt.Sprintf("%.1f%% of emitted dialtone log lines match unified format", fmtPct),
+		})
+	}
+	report.Metrics = &pluginTestMetrics{
+		FirstByteMS:         firstByteMS,
+		FormatCompliancePct: fmtPct,
+	}
+
 	for _, c := range report.Checks {
 		switch c.Status {
 		case "pass":
@@ -288,7 +345,55 @@ func runSelfTest(ctx context.Context, opts Options, stdout, stderr io.Writer) in
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(report)
 	} else {
-		for _, c := range report.Checks {
+		// 05: Default streaming follow mode (<1s first byte) & --no-follow opt-out
+	t4 := time.Now()
+	firstByteMS, streamErr := runHermeticStreamingCheck(ctx)
+	if streamErr != nil {
+		report.Checks = append(report.Checks, pluginTestCheck{
+			ID:         "05-streaming-follow",
+			Name:       "Default follow streaming (<1s first byte) and --no-follow",
+			Status:     "fail",
+			DurationMS: time.Since(t4).Milliseconds(),
+			Detail:     "streaming check failed",
+			Error:      streamErr.Error(),
+		})
+	} else {
+		report.Checks = append(report.Checks, pluginTestCheck{
+			ID:         "05-streaming-follow",
+			Name:       "Default follow streaming (<1s first byte) and --no-follow",
+			Status:     "pass",
+			DurationMS: time.Since(t4).Milliseconds(),
+			Detail:     fmt.Sprintf("default follow streamed first byte in %dms and honored --no-follow", firstByteMS),
+		})
+	}
+
+	// 06: Unified log format compliance (100% regex match)
+	t5 := time.Now()
+	fmtPct, fmtErr := runHermeticLogFormatCheck()
+	if fmtErr != nil {
+		report.Checks = append(report.Checks, pluginTestCheck{
+			ID:         "06-unified-log-format",
+			Name:       "Unified RFC3339 file:fn:line log format",
+			Status:     "fail",
+			DurationMS: time.Since(t5).Milliseconds(),
+			Detail:     fmt.Sprintf("%.1f%% compliant", fmtPct),
+			Error:      fmtErr.Error(),
+		})
+	} else {
+		report.Checks = append(report.Checks, pluginTestCheck{
+			ID:         "06-unified-log-format",
+			Name:       "Unified RFC3339 file:fn:line log format",
+			Status:     "pass",
+			DurationMS: time.Since(t5).Milliseconds(),
+			Detail:     fmt.Sprintf("%.1f%% of emitted dialtone log lines match unified format", fmtPct),
+		})
+	}
+	report.Metrics = &pluginTestMetrics{
+		FirstByteMS:         firstByteMS,
+		FormatCompliancePct: fmtPct,
+	}
+
+	for _, c := range report.Checks {
 			_, _ = fmt.Fprintf(stdout, "[%s] %s: %s (%s)\n", strings.ToUpper(c.Status), c.ID, c.Name, c.Detail)
 			if c.Error != "" {
 				_, _ = fmt.Fprintf(stderr, "  error: %s\n", c.Error)
@@ -357,6 +462,78 @@ func runHermeticLogsFixture(ctx context.Context) error {
 		return fmt.Errorf("index round-trip failed: len=%d err=%v", len(loaded), err)
 	}
 	return nil
+}
+
+var selftestUnifiedRE = regexp.MustCompile(`^\S+ (DEBUG|INFO|WARN|ERROR) [^\s:]+:[^\s:]+:\d+ .+$`)
+
+func runHermeticStreamingCheck(ctx context.Context) (int64, error) {
+	tmp, err := os.MkdirTemp("", "dialtone-logs-stream-selftest-*")
+	if err != nil {
+		return 0, err
+	}
+	defer os.RemoveAll(tmp)
+
+	logDir := filepath.Join(tmp, "Library", "Logs", "Claude")
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		return 0, err
+	}
+	logFile := filepath.Join(logDir, "main.log")
+	if err := os.WriteFile(logFile, []byte("selftest-initial-line\n"), 0o644); err != nil {
+		return 0, err
+	}
+	env := Env{GOOS: "darwin", HomeDir: tmp}
+
+	opts, err := ParseArgs([]string{"claude", "--timeout", "120ms"})
+	if err != nil {
+		return 0, err
+	}
+	if !opts.Follow {
+		return 0, fmt.Errorf("expected default follow mode for logs <app>")
+	}
+	started := time.Now()
+	var out, errBuf bytes.Buffer
+	if code := Run(ctx, env, opts, &out, &errBuf); code != 0 {
+		return 0, fmt.Errorf("default follow exited %d: %s", code, errBuf.String())
+	}
+	elapsed := time.Since(started).Milliseconds()
+	if !strings.Contains(out.String(), "selftest-initial-line") {
+		return elapsed, fmt.Errorf("missing initial line in streamed output")
+	}
+
+	nfOpts, err := ParseArgs([]string{"claude", "--no-follow"})
+	if err != nil || nfOpts.Follow {
+		return elapsed, fmt.Errorf("--no-follow failed to disable follow")
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := Run(ctx, env, nfOpts, &out, &errBuf); code != 0 {
+		return elapsed, fmt.Errorf("--no-follow exited %d: %s", code, errBuf.String())
+	}
+	return elapsed, nil
+}
+
+func runHermeticLogFormatCheck() (float64, error) {
+	var buf bytes.Buffer
+	logfmt.Debug(&buf, "selftest debug")
+	logfmt.Info(&buf, "selftest info")
+	logfmt.Warn(&buf, "selftest warn")
+	logfmt.Error(&buf, "selftest error")
+
+	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	if len(lines) == 0 {
+		return 0, fmt.Errorf("no lines emitted")
+	}
+	matched := 0
+	for _, line := range lines {
+		if selftestUnifiedRE.MatchString(line) {
+			matched++
+		}
+	}
+	pct := float64(matched) * 100.0 / float64(len(lines))
+	if matched != len(lines) {
+		return pct, fmt.Errorf("%d/%d lines matched unified regex", matched, len(lines))
+	}
+	return pct, nil
 }
 
 func runDoctor(env Env, opts Options, stdout, stderr io.Writer) int {

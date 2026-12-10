@@ -2,18 +2,18 @@ package main
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"os/signal"
 	"syscall"
 
 	"github.com/timcash/dialtone/cli/internal/applogs"
+	"github.com/timcash/dialtone/cli/internal/logfmt"
 )
 
 func main() {
 	opts, err := applogs.ParseArgs(os.Args[1:])
 	if err != nil {
-		_, _ = fmt.Fprintf(os.Stderr, "dialtone logs: %v\n", err)
+		logfmt.Error(os.Stderr, "dialtone logs: %v", err)
 		os.Exit(2)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

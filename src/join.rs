@@ -127,11 +127,11 @@ impl ProtocolHandler for Joins {
             .map_err(AcceptError::from_err)?;
         let body = match self.answer(&request) {
             Ok(answer) => {
-                println!("[join] gave the channel keys to {}", remote.fmt_short());
+                crate::dt_info!("[join] gave the channel keys to {}", remote.fmt_short());
                 serde_json::to_vec(&answer).unwrap_or_default()
             }
             Err(err) => {
-                eprintln!("[join] refused {}: {err}", remote.fmt_short());
+                crate::dt_warn!("[join] refused {}: {err}", remote.fmt_short());
                 serde_json::to_vec(&serde_json::json!({ "error": err })).unwrap_or_default()
             }
         };

@@ -388,7 +388,7 @@ pub fn on_start(paths: &Paths) {
                     ),
                 );
             }
-            println!(
+            crate::dt_info!(
                 "[update] v{} is on trial (start {} of {MAX_TRIAL_STARTS}); it is kept once it is healthy",
                 trial.version, trial.starts
             );
@@ -419,8 +419,8 @@ fn watch_trial(paths: &Paths, trial: &Trial) {
             && (!trial.had_neighbors || NEIGHBORS.load(Ordering::Relaxed) > 0);
         if healthy && started.elapsed() >= min_up {
             match commit(paths, trial) {
-                Ok(()) => println!("[update] kept v{}: it started healthy", trial.version),
-                Err(e) => eprintln!("[update] could not record v{} as kept: {e}", trial.version),
+                Ok(()) => crate::dt_info!("[update] kept v{}: it started healthy", trial.version),
+                Err(e) => crate::dt_error!("[update] could not record v{} as kept: {e}", trial.version),
             }
             return;
         }
@@ -470,20 +470,20 @@ fn rollback(paths: &Paths, why: &str) {
     let version = state.trial.as_ref().map(|t| t.version.clone());
     let prev = paths.prev();
     if !prev.exists() {
-        eprintln!("[update] {why}, but there is no previous binary to go back to; keeping it");
+        crate::dt_warn!("[update] {why}, but there is no previous binary to go back to; keeping it");
         state.trial = None;
         let _ = paths.save(&state);
         return;
     }
-    eprintln!("[update] rolling back: {why}");
+    crate::dt_warn!("[update] rolling back: {why}");
     let _ = std::fs::remove_file(paths.bad());
     // A running binary can be renamed (also on Windows), not overwritten.
     if let Err(e) = std::fs::rename(&paths.exe, paths.bad()) {
-        eprintln!("[update] rollback failed: {e}");
+        crate::dt_error!("[update] rollback failed: {e}");
         return;
     }
     if let Err(e) = std::fs::rename(&prev, &paths.exe) {
-        eprintln!("[update] rollback failed: {e}; restoring the trial binary");
+        crate::dt_error!("[update] rollback failed: {e}; restoring the trial binary");
         let _ = std::fs::rename(paths.bad(), &paths.exe);
         return;
     }
@@ -494,7 +494,7 @@ fn rollback(paths: &Paths, why: &str) {
     }
     state.trial = None;
     let _ = paths.save(&state);
-    eprintln!("[update] the previous binary is back; exiting so the service starts it");
+    crate::dt_warn!("[update] the previous binary is back; exiting so the service starts it");
     std::process::exit(EXIT_RESTART);
 }
 

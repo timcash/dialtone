@@ -46,7 +46,7 @@ func TestLogsSelfTestAndDoctor(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &rep); err != nil {
 		t.Fatalf("unmarshal report: %v\n%s", err, out.String())
 	}
-	if rep.Schema != pluginTestSchema || !rep.OK || rep.Plugin != "logs" || rep.Summary.Pass != 4 || rep.Summary.Fail != 0 {
+	if rep.Schema != pluginTestSchema || !rep.OK || rep.Plugin != "logs" || rep.Summary.Pass != 6 || rep.Summary.Fail != 0 {
 		t.Fatalf("unexpected report: %+v", rep)
 	}
 

@@ -327,7 +327,7 @@ pub async fn keep_running(
 ) -> Result<(), String> {
     use std::time::{Duration, Instant};
     tokio::pin!(stop);
-    println!(
+    crate::dt_info!(
         "[supervisor] no service starts this node again when it exits, so this process does \
          (after an update or a crash)"
     );
@@ -340,7 +340,7 @@ pub async fn keep_running(
             Ok(child) => child,
             // The binary is being swapped; try again.
             Err(e) => {
-                eprintln!("[supervisor] start {}: {e}", exe.display());
+                crate::dt_error!("[supervisor] start {}: {e}", exe.display());
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
                     _ = &mut stop => return Ok(()),
@@ -358,7 +358,7 @@ pub async fn keep_running(
             tokio::select! {
                 status = &mut waited => break status,
                 sig = &mut stop, if !stopping => {
-                    println!("[supervisor] {sig}: stopping the node");
+                    crate::dt_info!("[supervisor] {sig}: stopping the node");
                     stopping = true;
                     #[cfg(unix)]
                     // SAFETY: kill only sends a signal to the child we started.
@@ -387,12 +387,12 @@ pub async fn keep_running(
             return Ok(());
         }
         if status.code() == Some(crate::update::EXIT_RESTART) {
-            println!(
+            crate::dt_info!(
                 "[supervisor] the node exited to restart; handing over to {}",
                 exe.display()
             );
             let err = tree::hand_over(exe, args);
-            eprintln!("[supervisor] hand over to {}: {err}", exe.display());
+            crate::dt_error!("[supervisor] hand over to {}: {err}", exe.display());
             failures = 0;
             continue;
         }
@@ -402,7 +402,7 @@ pub async fn keep_running(
             1
         };
         let delay = Duration::from_secs((2u64 << (failures - 1).min(5)).min(60));
-        eprintln!(
+        crate::dt_warn!(
             "[supervisor] the node stopped ({status}); starting it again in {}s",
             delay.as_secs()
         );

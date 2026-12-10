@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/timcash/dialtone/cli/internal/logfmt"
 )
 
 // DefaultLines is the default number of lines printed by dialtone logs.
@@ -20,9 +22,11 @@ const DefaultLines = 50
 type Options struct {
 	Command       string // "", "agent", "discover", "store", "capture", "query", "fetch", "index", "test", "doctor"
 	App           string
-	Lines         int
-	Follow        bool
-	File          string
+	Lines          int
+	Follow         bool
+	FollowExplicit bool
+	NoFollow       bool
+	File           string
 	Node          string
 	List          bool
 	Help          bool
@@ -47,13 +51,13 @@ type Options struct {
 }
 
 const logsUsageText = `Usage:
-  dialtone logs <app> [-n 50] [--follow] [--timeout <secs>] [--file <name>] [--node <name>]
+  dialtone logs <app> [-n 50] [--follow|--no-follow] [--timeout <secs>] [--file <name>] [--node <name>]
   dialtone logs --list [--node <name>]
   dialtone logs inventory [--category ai|all|os|cli|desktop] [--node <name>...] [--local] [--timeout 15s] [--json]
   dialtone logs discover [--all] [--node <name|all>...] [--category all|ai|os|cli|desktop] [--timeout 15s] [--json]
-  dialtone logs agent [--since 30s] [--node <name>...] [--app <name>...] [--grep <text>] [-i] [-n 50] [--timeout 15s] [--local] [--json]
-  dialtone logs store [--since 20m] [--node <name|all>...] [--app <name>...] [--grep <text>] [-i] [-n 200] [--include-os] [--local] [--dry-run] [--json]
-  dialtone logs query [--node <peer>] [--host h] [--provider p] [--model m] [--app a] [--since <when>] [--until <when>] [--grep <text>] [--regex <re>] [-i] [--run <run-id>] [--sort time|host|app|provider|model] [--desc] [--limit N] [--json]
+  dialtone logs agent [--since 30s] [--node <name>...] [--app <name>...] [--grep <text>] [-i] [-n 50] [--follow|--no-follow] [--timeout 15s] [--local] [--json]
+  dialtone logs store [--since 20m] [--node <name|all>...] [--app <name>...] [--grep <text>] [-i] [-n 200] [--include-os] [--follow|--no-follow] [--local] [--dry-run] [--json]
+  dialtone logs query [--node <peer>] [--host h] [--provider p] [--model m] [--app a] [--since <when>] [--until <when>] [--grep <text>] [--regex <re>] [-i] [--run <run-id>] [--sort time|host|app|provider|model] [--desc] [--limit N] [--follow|--no-follow] [--timeout <dur>] [--json]
   dialtone logs capture [--apps all|a,b] [-n 200] [--dry-run] [--every 15m] [--json]
   dialtone logs fetch <sha256-or-ticket>
   dialtone logs index publish [--json]
@@ -64,8 +68,9 @@ const logsUsageText = `Usage:
 
 Options:
   -n, --lines <N>     Number of recent lines to print (default: 50; capture default: 200)
-  -f, --follow        Stream newly appended lines until interrupted or --timeout
-  --timeout <secs>    Stop --follow after N seconds (or Go duration like 5s); per-node timeout for agent
+  -f, --follow        Stream newly appended lines until interrupted or --timeout (default for text output)
+  --no-follow         Print a finite snapshot and exit (for scripts; default when --json is set)
+  --timeout <secs>    Stop follow after N seconds (or Go duration like 5s); per-node timeout for agent
   --file <name>       Read a specific log file by base name (or run/task id for dialtone-agent)
   --node <name>       Target a remote mesh node via dialtone exec (repeatable/comma list for agent)
   --list              List all supported apps, candidate paths, and newest log file
@@ -257,7 +262,8 @@ Examples:
 // ParseArgs parses dialtone logs arguments regardless of flag/positional ordering.
 func ParseArgs(args []string) (Options, error) {
 	opts := Options{
-		Lines: DefaultLines,
+		Lines:  DefaultLines,
+		Follow: true,
 	}
 
 	if len(args) > 0 {
@@ -294,6 +300,11 @@ func ParseArgs(args []string) (Options, error) {
 			opts.List = true
 		case arg == "--follow" || arg == "-f":
 			opts.Follow = true
+			opts.FollowExplicit = true
+			opts.NoFollow = false
+		case arg == "--no-follow":
+			opts.Follow = false
+			opts.NoFollow = true
 		case arg == "-n" || arg == "--lines":
 			if i+1 >= len(args) {
 				return opts, fmt.Errorf("flag %s requires a value", arg)
@@ -358,6 +369,9 @@ func ParseArgs(args []string) (Options, error) {
 		}
 	}
 
+	if opts.List || opts.Help {
+		opts.Follow = false
+	}
 	return opts, nil
 }
 
@@ -370,6 +384,7 @@ func parseAgentArgs(args []string) (Options, error) {
 			Timeout: DefaultAgentNodeTimeout,
 		},
 	}
+	timeoutExplicit := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		switch {
@@ -377,6 +392,13 @@ func parseAgentArgs(args []string) (Options, error) {
 			opts.Help = true
 		case arg == "--json":
 			opts.Agent.JSON = true
+		case arg == "--follow" || arg == "-f":
+			opts.Agent.Follow = true
+			opts.Agent.FollowExplicit = true
+			opts.Agent.NoFollow = false
+		case arg == "--no-follow":
+			opts.Agent.Follow = false
+			opts.Agent.NoFollow = true
 		case arg == "--local":
 			opts.Agent.LocalOnly = true
 		case arg == "-i" || arg == "--ignore-case":
@@ -445,12 +467,14 @@ func parseAgentArgs(args []string) (Options, error) {
 				return opts, err
 			}
 			opts.Agent.Timeout = d
+			timeoutExplicit = true
 		case strings.HasPrefix(arg, "--timeout="):
 			d, err := parseTimeoutArg(strings.TrimPrefix(arg, "--timeout="))
 			if err != nil {
 				return opts, err
 			}
 			opts.Agent.Timeout = d
+			timeoutExplicit = true
 		case arg == "--host":
 			if i+1 >= len(args) {
 				return opts, fmt.Errorf("flag --host requires a value")
@@ -462,6 +486,16 @@ func parseAgentArgs(args []string) (Options, error) {
 		default:
 			return opts, fmt.Errorf("unknown agent argument %q", arg)
 		}
+	}
+	if timeoutExplicit {
+		opts.Agent.FollowTimeout = opts.Agent.Timeout
+	}
+	if opts.Agent.NoFollow {
+		opts.Agent.Follow = false
+	} else if opts.Agent.JSON {
+		opts.Agent.Follow = opts.Agent.FollowExplicit
+	} else {
+		opts.Agent.Follow = true
 	}
 	return opts, nil
 }
@@ -557,6 +591,7 @@ func parseStoreArgs(args []string) (Options, error) {
 			Timeout: DefaultAgentNodeTimeout,
 		},
 	}
+	timeoutExplicit := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		switch {
@@ -564,6 +599,13 @@ func parseStoreArgs(args []string) (Options, error) {
 			opts.Help = true
 		case arg == "--json":
 			opts.Store.JSON = true
+		case arg == "--follow" || arg == "-f":
+			opts.Store.Follow = true
+			opts.Store.FollowExplicit = true
+			opts.Store.NoFollow = false
+		case arg == "--no-follow":
+			opts.Store.Follow = false
+			opts.Store.NoFollow = true
 		case arg == "--local":
 			opts.Store.LocalOnly = true
 		case arg == "--dry-run":
@@ -636,12 +678,14 @@ func parseStoreArgs(args []string) (Options, error) {
 				return opts, err
 			}
 			opts.Store.Timeout = d
+			timeoutExplicit = true
 		case strings.HasPrefix(arg, "--timeout="):
 			d, err := parseTimeoutArg(strings.TrimPrefix(arg, "--timeout="))
 			if err != nil {
 				return opts, err
 			}
 			opts.Store.Timeout = d
+			timeoutExplicit = true
 		case arg == "--index-dir":
 			if i+1 >= len(args) {
 				return opts, fmt.Errorf("flag --index-dir requires a value")
@@ -661,6 +705,16 @@ func parseStoreArgs(args []string) (Options, error) {
 		default:
 			return opts, fmt.Errorf("unknown store argument %q", arg)
 		}
+	}
+	if timeoutExplicit {
+		opts.Store.FollowTimeout = opts.Store.Timeout
+	}
+	if opts.Store.NoFollow {
+		opts.Store.Follow = false
+	} else if opts.Store.JSON {
+		opts.Store.Follow = opts.Store.FollowExplicit
+	} else {
+		opts.Store.Follow = true
 	}
 	return opts, nil
 }
@@ -767,6 +821,29 @@ func parseQueryArgs(args []string) (Options, error) {
 			opts.Query.Desc = true
 		case arg == "--json":
 			opts.Query.JSON = true
+		case arg == "--follow" || arg == "-f":
+			opts.Query.Follow = true
+			opts.Query.FollowExplicit = true
+			opts.Query.NoFollow = false
+		case arg == "--no-follow":
+			opts.Query.Follow = false
+			opts.Query.NoFollow = true
+		case arg == "--timeout":
+			if i+1 >= len(args) {
+				return opts, fmt.Errorf("flag --timeout requires a value")
+			}
+			i++
+			d, err := parseTimeoutArg(args[i])
+			if err != nil {
+				return opts, err
+			}
+			opts.Query.Timeout = d
+		case strings.HasPrefix(arg, "--timeout="):
+			d, err := parseTimeoutArg(strings.TrimPrefix(arg, "--timeout="))
+			if err != nil {
+				return opts, err
+			}
+			opts.Query.Timeout = d
 		case arg == "-i" || arg == "--ignore-case":
 			opts.Query.IgnoreCase = true
 		case arg == "--host":
@@ -884,6 +961,13 @@ func parseQueryArgs(args []string) (Options, error) {
 		default:
 			return opts, fmt.Errorf("unknown query argument %q", arg)
 		}
+	}
+	if opts.Query.NoFollow {
+		opts.Query.Follow = false
+	} else if opts.Query.JSON {
+		opts.Query.Follow = opts.Query.FollowExplicit
+	} else {
+		opts.Query.Follow = true
 	}
 	return opts, nil
 }
@@ -1057,13 +1141,13 @@ func Run(ctx context.Context, env Env, opts Options, stdout, stderr io.Writer) i
 	}
 
 	if opts.App == "" {
-		_, _ = fmt.Fprintf(stderr, "dialtone logs: missing <app> name (or pass --list)\nValid apps: %s\n", strings.Join(ValidAppNames(), ", "))
+		logfmt.Error(stderr, "dialtone logs: missing <app> name (or pass --list); valid apps: %s", strings.Join(ValidAppNames(), ", "))
 		return 2
 	}
 
 	spec, ok := ResolveApp(opts.App)
 	if !ok {
-		_, _ = fmt.Fprintf(stderr, "dialtone logs: unknown app %q\nValid apps: %s (aliases: %s)\n", opts.App, strings.Join(ValidAppNames(), ", "), strings.Join(ValidAppAliases(), ", "))
+		logfmt.Error(stderr, "dialtone logs: unknown app %q; valid apps: %s (aliases: %s)", opts.App, strings.Join(ValidAppNames(), ", "), strings.Join(ValidAppAliases(), ", "))
 		return 2
 	}
 
@@ -1074,31 +1158,31 @@ func Run(ctx context.Context, env Env, opts Options, stdout, stderr io.Writer) i
 	if opts.File != "" {
 		target, err = FindSpecificLog(env, spec, opts.File)
 		if err != nil {
-			_, _ = fmt.Fprintf(stderr, "dialtone logs: %v\n", err)
+			logfmt.Error(stderr, "dialtone logs: %v", err)
 			return 1
 		}
 		if target == "" {
-			_, _ = fmt.Fprintf(stderr, "dialtone logs: file %q not found in %s log locations\n", opts.File, spec.Name)
+			logfmt.Error(stderr, "dialtone logs: file %q not found in %s log locations", opts.File, spec.Name)
 			return 1
 		}
 	} else {
 		target, err = FindNewestLog(env, spec)
 		if err != nil {
-			_, _ = fmt.Fprintf(stderr, "dialtone logs: %v\n", err)
+			logfmt.Error(stderr, "dialtone logs: %v", err)
 			return 1
 		}
 		if target == "" {
 			if IsAppInstalled(env, spec) {
-				_, _ = fmt.Fprintf(stdout, "%s: installed, but no log files found\n", spec.Name)
+				logfmt.Info(stdout, "%s: installed, but no log files found", spec.Name)
 			} else {
-				_, _ = fmt.Fprintf(stdout, "%s: not installed or no logs found\n", spec.Name)
+				logfmt.Info(stdout, "%s: not installed or no logs found", spec.Name)
 			}
 			return 0
 		}
 	}
 
 	if !IsPathSafe(target) {
-		_, _ = fmt.Fprintf(stderr, "dialtone logs: refusing to read %q (matched never-read policy)\n", target)
+		logfmt.Error(stderr, "dialtone logs: refusing to read %q (matched never-read policy)", target)
 		return 1
 	}
 
@@ -1110,7 +1194,7 @@ func Run(ctx context.Context, env Env, opts Options, stdout, stderr io.Writer) i
 			defer cancel()
 		}
 		if err := FollowFile(followCtx, target, opts.Lines, spec.Format, stdout); err != nil {
-			_, _ = fmt.Fprintf(stderr, "dialtone logs: follow %s: %v\n", target, err)
+			logfmt.Error(stderr, "dialtone logs: follow %s: %v", target, err)
 			return 1
 		}
 		return 0
@@ -1118,7 +1202,7 @@ func Run(ctx context.Context, env Env, opts Options, stdout, stderr io.Writer) i
 
 	redactor := NewLineRedactor()
 	if err := emitTailedLines(target, opts.Lines, spec.Format, redactor, stdout); err != nil {
-		_, _ = fmt.Fprintf(stderr, "dialtone logs: read %s: %v\n", target, err)
+		logfmt.Error(stderr, "dialtone logs: read %s: %v", target, err)
 		return 1
 	}
 	return 0
@@ -1157,22 +1241,22 @@ func validateNodeName(node string) error {
 
 func runRemoteNode(ctx context.Context, env Env, opts Options, stdout, stderr io.Writer) int {
 	if err := validateNodeName(opts.Node); err != nil {
-		_, _ = fmt.Fprintf(stderr, "dialtone logs: %v\n", err)
+		logfmt.Error(stderr, "dialtone logs: %v", err)
 		return 2
 	}
 	if !opts.List {
 		if opts.App == "" {
-			_, _ = fmt.Fprintf(stderr, "dialtone logs: missing <app> name (or pass --list)\nValid apps: %s\n", strings.Join(ValidAppNames(), ", "))
+			logfmt.Error(stderr, "dialtone logs: missing <app> name (or pass --list); valid apps: %s", strings.Join(ValidAppNames(), ", "))
 			return 2
 		}
 		if _, ok := ResolveApp(opts.App); !ok {
-			_, _ = fmt.Fprintf(stderr, "dialtone logs: unknown app %q\nValid apps: %s (aliases: %s)\n", opts.App, strings.Join(ValidAppNames(), ", "), strings.Join(ValidAppAliases(), ", "))
+			logfmt.Error(stderr, "dialtone logs: unknown app %q; valid apps: %s (aliases: %s)", opts.App, strings.Join(ValidAppNames(), ", "), strings.Join(ValidAppAliases(), ", "))
 			return 2
 		}
 	}
 	if opts.File != "" {
 		if err := ValidateFileFlag(opts.File); err != nil {
-			_, _ = fmt.Fprintf(stderr, "dialtone logs: %v\n", err)
+			logfmt.Error(stderr, "dialtone logs: %v", err)
 			return 1
 		}
 	}
@@ -1185,6 +1269,8 @@ func runRemoteNode(ctx context.Context, env Env, opts Options, stdout, stderr io
 		remoteSubArgs = append(remoteSubArgs, "-n", strconv.Itoa(opts.Lines))
 		if opts.Follow {
 			remoteSubArgs = append(remoteSubArgs, "--follow")
+		} else if opts.NoFollow {
+			remoteSubArgs = append(remoteSubArgs, "--no-follow")
 		}
 		if opts.Timeout > 0 {
 			remoteSubArgs = append(remoteSubArgs, "--timeout", opts.Timeout.String())
@@ -1218,7 +1304,7 @@ func runRemoteNode(ctx context.Context, env Env, opts Options, stdout, stderr io
 	}
 
 	if err := runner(ctx, dialtoneBin, execArgs, stdout, stderr); err != nil {
-		_, _ = fmt.Fprintf(stderr, "dialtone logs: remote node %q failed: %v\n", opts.Node, err)
+		logfmt.Error(stderr, "dialtone logs: remote node %q failed: %v", opts.Node, err)
 		return 1
 	}
 	return 0

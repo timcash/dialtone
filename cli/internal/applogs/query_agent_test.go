@@ -579,8 +579,8 @@ func TestLogsAgentDefaultWindowSinceLabelingUnreachableAndJSON(t *testing.T) {
 		}
 	}
 
-	// 1. Default 30s text output
-	opts, err := ParseArgs([]string{"agent"})
+	// 1. Default 30s text output (finite snapshot via --no-follow)
+	opts, err := ParseArgs([]string{"agent", "--no-follow"})
 	if err != nil {
 		t.Fatal(err)
 	}

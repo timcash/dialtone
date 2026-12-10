@@ -128,7 +128,7 @@ fn lock_store(dir: &Path, wait: Duration) -> Result<fs::File, String> {
             }
             Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
                 if !told && start.elapsed() >= Duration::from_secs(1) {
-                    eprintln!(
+                    crate::dt_warn!(
                         "[store] {} is in use; waiting up to {}s for it to be released",
                         dir.display(),
                         wait.as_secs()
@@ -220,7 +220,7 @@ impl Blobs {
             Err(err) => {
                 let private =
                     std::env::temp_dir().join(format!("dialtone-store-{}", std::process::id()));
-                eprintln!(
+                crate::dt_warn!(
                     "[store] {err}; using a private store at {}",
                     private.display()
                 );
@@ -637,7 +637,7 @@ impl Blobs {
                 Ok(bytes) if digest_of(&bytes) == format!("sha256:{hex}") => {
                     self.put(&bytes, Some(&hex)).await?;
                 }
-                _ => eprintln!("[store] skipped corrupt old blob {}", path.display()),
+                _ => crate::dt_warn!("[store] skipped corrupt old blob {}", path.display()),
             }
             let _ = fs::remove_file(&path);
             if let Some(shard) = path.parent() {

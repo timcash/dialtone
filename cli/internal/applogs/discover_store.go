@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/timcash/dialtone/cli/internal/logfmt"
 )
 
 // DiscoverOptions holds parsed arguments for `dialtone logs discover` and `dialtone logs inventory`.
@@ -30,17 +32,21 @@ type DiscoverOptions struct {
 
 // StoreOptions holds parsed arguments for `dialtone logs store`.
 type StoreOptions struct {
-	Since      string
-	Nodes      []string
-	Apps       []string
-	Grep       string
-	IgnoreCase bool
-	Lines      int
-	Timeout    time.Duration
-	IncludeOS  bool
-	LocalOnly  bool
-	DryRun     bool
-	JSON       bool
+	Since          string
+	Nodes          []string
+	Apps           []string
+	Grep           string
+	IgnoreCase     bool
+	Lines          int
+	Timeout        time.Duration
+	FollowTimeout  time.Duration
+	IncludeOS      bool
+	LocalOnly      bool
+	DryRun         bool
+	JSON           bool
+	Follow         bool
+	FollowExplicit bool
+	NoFollow       bool
 }
 
 // DiscoveredSource summarizes one indexed log source on a host without copying log contents.
@@ -700,126 +706,177 @@ func runStore(ctx context.Context, env Env, opts Options, stdout, stderr io.Writ
 		}
 	}
 
-	// Reuse runAgent's read-only mesh/local collector in JSON mode to gather the redacted slice.
-	agentOpts := opts
-	agentOpts.Command = "agent"
-	agentOpts.Agent = AgentOptions{
-		Since:      since,
-		Nodes:      targetNodes,
-		Apps:       apps,
-		Grep:       opts.Store.Grep,
-		IgnoreCase: opts.Store.IgnoreCase,
-		Lines:      lines,
-		Timeout:    opts.Store.Timeout,
-		JSON:       true,
-		LocalOnly:  opts.Store.LocalOnly,
-	}
-	var agentBuf, agentErr bytes.Buffer
-	if code := runAgent(ctx, env, agentOpts, &agentBuf, &agentErr); code != 0 {
-		if agentErr.Len() > 0 {
-			_, _ = io.Copy(stderr, &agentErr)
+	collectAndStore := func(runCtx context.Context, seen map[string]bool, emitLines bool) (StoreReport, int) {
+		// Reuse runAgent's read-only mesh/local collector in finite JSON mode to gather the redacted slice.
+		agentOpts := opts
+		agentOpts.Command = "agent"
+		agentOpts.Agent = AgentOptions{
+			Since:      since,
+			Nodes:      targetNodes,
+			Apps:       apps,
+			Grep:       opts.Store.Grep,
+			IgnoreCase: opts.Store.IgnoreCase,
+			Lines:      lines,
+			Timeout:    opts.Store.Timeout,
+			JSON:       true,
+			LocalOnly:  opts.Store.LocalOnly,
+			Follow:     false,
+			NoFollow:   true,
 		}
-		return code
-	}
-	var pulled AgentReport
-	if err := json.Unmarshal(agentBuf.Bytes(), &pulled); err != nil {
-		_, _ = fmt.Fprintf(stderr, "dialtone logs store: decode pulled logs: %v\n", err)
-		return 1
+		var agentBuf, agentErr bytes.Buffer
+		if code := runAgent(runCtx, env, agentOpts, &agentBuf, &agentErr); code != 0 {
+			if agentErr.Len() > 0 {
+				_, _ = io.Copy(stderr, &agentErr)
+			}
+			return StoreReport{}, code
+		}
+		var pulled AgentReport
+		if err := json.Unmarshal(agentBuf.Bytes(), &pulled); err != nil {
+			logfmt.Error(stderr, "dialtone logs store: decode pulled logs: %v", err)
+			return StoreReport{}, 1
+		}
+
+		var payload bytes.Buffer
+		newLines := 0
+		for _, m := range pulled.Lines {
+			ts := m.Timestamp
+			if ts == "" {
+				ts = pulled.GeneratedAt
+			}
+			_, _ = fmt.Fprintf(&payload, "[%s/%s] %s %s\n", m.Node, m.App, ts, m.Text)
+			if emitLines {
+				k := m.Node + "|" + m.App + "|" + m.File + "|" + ts + "|" + m.Text
+				if !seen[k] {
+					seen[k] = true
+					newLines++
+					if opts.Store.JSON {
+						if b, err := json.Marshal(m); err == nil {
+							_, _ = stdout.Write(append(b, '\n'))
+						}
+					} else {
+						logfmt.Info(stdout, "[%s/%s] %s %s", m.Node, m.App, ts, m.Text)
+					}
+				}
+			}
+		}
+		rawBytes := payload.Bytes()
+		sumArr := sha256.Sum256(rawBytes)
+		sumHex := hex.EncodeToString(sumArr[:])
+
+		rep := StoreReport{
+			Schema:    "dialtone.logs.store.v1",
+			Since:     since,
+			DryRun:    opts.Store.DryRun,
+			LineCount: len(pulled.Lines),
+			ByteSize:  int64(len(rawBytes)),
+			SHA256:    sumHex,
+			Nodes:     pulled.Nodes,
+		}
+
+		if !opts.Store.DryRun && len(pulled.Lines) > 0 && (!emitLines || newLines > 0) {
+			store := resolveStore(env, opts)
+			if err := os.MkdirAll(store.ChunksDir(), 0o755); err != nil {
+				logfmt.Error(stderr, "dialtone logs store: mkdir chunks: %v", err)
+				return rep, 1
+			}
+			chunkPath := filepath.Join(store.ChunksDir(), sumHex+".log")
+			if err := atomicWriteFile(chunkPath, rawBytes, 0o600); err != nil {
+				logfmt.Error(stderr, "dialtone logs store: write chunk: %v", err)
+				return rep, 1
+			}
+			rep.ChunkPath = chunkPath
+
+			client := resolveBlobClient(env, opts)
+			shareRes, err := client.Share(runCtx, chunkPath)
+			if err != nil {
+				logfmt.Error(stderr, "dialtone logs store: share blob: %v", err)
+				return rep, 1
+			}
+			rep.BlobTicket = shareRes.TicketURI
+
+			now := resolveNow(opts)
+			firstTS := now.Format(time.RFC3339)
+			lastTS := firstTS
+			if pulled.Lines[0].Timestamp != "" {
+				firstTS = pulled.Lines[0].Timestamp
+			}
+			if pulled.Lines[len(pulled.Lines)-1].Timestamp != "" {
+				lastTS = pulled.Lines[len(pulled.Lines)-1].Timestamp
+			}
+			blobHash := shareRes.Blake3Hash
+			if blobHash == "" {
+				blobHash = shareRes.Digest
+			}
+			rec := ChunkRecord{
+				SHA256:         sumHex,
+				BlobTicket:     shareRes.TicketURI,
+				BlobHash:       blobHash,
+				Host:           resolveHost(env, opts),
+				App:            "bundle",
+				Provider:       "dialtone",
+				Model:          "unknown",
+				FirstTimestamp: firstTS,
+				LastTimestamp:  lastTS,
+				CapturedAt:     now.Format(time.RFC3339),
+				LineCount:      len(pulled.Lines),
+				ByteSize:       int64(len(rawBytes)),
+				ChunkFile:      chunkPath,
+			}
+			if _, _, _, err := store.Merge(rec); err != nil {
+				logfmt.Error(stderr, "dialtone logs store: index merge: %v", err)
+				return rep, 1
+			}
+		}
+		return rep, 0
 	}
 
-	var payload bytes.Buffer
-	for _, m := range pulled.Lines {
-		ts := m.Timestamp
-		if ts == "" {
-			ts = pulled.GeneratedAt
+	if opts.Store.JSON && !opts.Store.Follow {
+		rep, code := collectAndStore(ctx, map[string]bool{}, false)
+		if code != 0 {
+			return code
 		}
-		_, _ = fmt.Fprintf(&payload, "[%s/%s] %s %s\n", m.Node, m.App, ts, m.Text)
-	}
-	rawBytes := payload.Bytes()
-	sumArr := sha256.Sum256(rawBytes)
-	sumHex := hex.EncodeToString(sumArr[:])
-
-	rep := StoreReport{
-		Schema:    "dialtone.logs.store.v1",
-		Since:     since,
-		DryRun:    opts.Store.DryRun,
-		LineCount: len(pulled.Lines),
-		ByteSize:  int64(len(rawBytes)),
-		SHA256:    sumHex,
-		Nodes:     pulled.Nodes,
-	}
-
-	if !opts.Store.DryRun && len(pulled.Lines) > 0 {
-		store := resolveStore(env, opts)
-		if err := os.MkdirAll(store.ChunksDir(), 0o755); err != nil {
-			_, _ = fmt.Fprintf(stderr, "dialtone logs store: mkdir chunks: %v\n", err)
-			return 1
-		}
-		chunkPath := filepath.Join(store.ChunksDir(), sumHex+".log")
-		if err := atomicWriteFile(chunkPath, rawBytes, 0o600); err != nil {
-			_, _ = fmt.Fprintf(stderr, "dialtone logs store: write chunk: %v\n", err)
-			return 1
-		}
-		rep.ChunkPath = chunkPath
-
-		client := resolveBlobClient(env, opts)
-		shareRes, err := client.Share(ctx, chunkPath)
-		if err != nil {
-			_, _ = fmt.Fprintf(stderr, "dialtone logs store: share blob: %v\n", err)
-			return 1
-		}
-		rep.BlobTicket = shareRes.TicketURI
-
-		now := resolveNow(opts)
-		firstTS := now.Format(time.RFC3339)
-		lastTS := firstTS
-		if pulled.Lines[0].Timestamp != "" {
-			firstTS = pulled.Lines[0].Timestamp
-		}
-		if pulled.Lines[len(pulled.Lines)-1].Timestamp != "" {
-			lastTS = pulled.Lines[len(pulled.Lines)-1].Timestamp
-		}
-		blobHash := shareRes.Blake3Hash
-		if blobHash == "" {
-			blobHash = shareRes.Digest
-		}
-		rec := ChunkRecord{
-			SHA256:         sumHex,
-			BlobTicket:     shareRes.TicketURI,
-			BlobHash:       blobHash,
-			Host:           resolveHost(env, opts),
-			App:            "bundle",
-			Provider:       "dialtone",
-			Model:          "unknown",
-			FirstTimestamp: firstTS,
-			LastTimestamp:  lastTS,
-			CapturedAt:     now.Format(time.RFC3339),
-			LineCount:      len(pulled.Lines),
-			ByteSize:       int64(len(rawBytes)),
-			ChunkFile:      chunkPath,
-		}
-		if _, _, _, err := store.Merge(rec); err != nil {
-			_, _ = fmt.Fprintf(stderr, "dialtone logs store: index merge: %v\n", err)
-			return 1
-		}
-	}
-
-	if opts.Store.JSON {
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(rep)
 		return 0
 	}
-	if opts.Store.DryRun {
-		_, _ = fmt.Fprintf(stdout, "dry-run store: %d lines (%d bytes) sha256=%s (not written to blob store)\n",
-			rep.LineCount, rep.ByteSize, rep.SHA256)
+
+	seen := map[string]bool{}
+	rep, code := collectAndStore(ctx, seen, true)
+	if code != 0 {
+		return code
+	}
+
+	if !opts.Store.JSON {
+		if opts.Store.DryRun {
+			logfmt.Info(stdout, "dry-run store: %d lines (%d bytes) sha256=%s (not written to blob store)",
+				rep.LineCount, rep.ByteSize, rep.SHA256)
+		} else if rep.LineCount == 0 {
+			logfmt.Info(stdout, "no matching log lines found for --since %s (nothing stored)", rep.Since)
+		} else {
+			logfmt.Info(stdout, "stored log blob: lines=%d bytes=%d sha256=%s",
+				rep.LineCount, rep.ByteSize, rep.SHA256)
+		}
+	}
+
+	if !opts.Store.Follow {
 		return 0
 	}
-	if rep.LineCount == 0 {
-		_, _ = fmt.Fprintf(stdout, "no matching log lines found for --since %s (nothing stored)\n", rep.Since)
-		return 0
+
+	followCtx := ctx
+	var cancel context.CancelFunc
+	if opts.Store.FollowTimeout > 0 {
+		followCtx, cancel = context.WithTimeout(ctx, opts.Store.FollowTimeout)
+		defer cancel()
 	}
-	_, _ = fmt.Fprintf(stdout, "stored log blob: lines=%d bytes=%d sha256=%s\nticket: %s\n",
-		rep.LineCount, rep.ByteSize, rep.SHA256, rep.BlobTicket)
-	return 0
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-followCtx.Done():
+			return 0
+		case <-ticker.C:
+			_, _ = collectAndStore(followCtx, seen, true)
+		}
+	}
 }

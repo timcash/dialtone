@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/timcash/dialtone/cli/internal/logfmt"
 )
 
 const maxLineQueryFileBytes int64 = 4 * 1024 * 1024
@@ -512,7 +514,7 @@ func compareRFC3339(a, b string) int {
 func runRemoteQuery(ctx context.Context, env Env, opts Options, stdout, stderr io.Writer) int {
 	node := strings.TrimSpace(opts.Query.Node)
 	if err := validateNodeName(node); err != nil {
-		_, _ = fmt.Fprintf(stderr, "dialtone logs query: %v\n", err)
+		logfmt.Error(stderr, "dialtone logs query: %v", err)
 		return 2
 	}
 
@@ -561,6 +563,14 @@ func runRemoteQuery(ctx context.Context, env Env, opts Options, stdout, stderr i
 	if opts.Query.JSON {
 		subArgs = append(subArgs, "--json")
 	}
+	if opts.Query.NoFollow {
+		subArgs = append(subArgs, "--no-follow")
+	} else if opts.Query.FollowExplicit {
+		subArgs = append(subArgs, "--follow")
+	}
+	if opts.Query.Timeout > 0 {
+		subArgs = append(subArgs, "--timeout", opts.Query.Timeout.String())
+	}
 
 	targetOS := lookupPeerOS(ctx, env, opts, node)
 	remoteCmd := BuildRemoteDialtoneCommand(targetOS, subArgs)
@@ -576,7 +586,7 @@ func runRemoteQuery(ctx context.Context, env Env, opts Options, stdout, stderr i
 	}
 
 	if err := runner(ctx, dialtoneBin, execArgs, stdout, stderr); err != nil {
-		_, _ = fmt.Fprintf(stderr, "dialtone logs query: remote node %q failed: %v\n", node, err)
+		logfmt.Error(stderr, "dialtone logs query: remote node %q failed: %v", node, err)
 		return 1
 	}
 	return 0

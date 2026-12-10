@@ -47,21 +47,25 @@ type IndexManifest struct {
 
 // QueryOptions holds filtering and sorting options for `dialtone logs query`.
 type QueryOptions struct {
-	Host       string
-	Node       string
-	Provider   string
-	Model      string
-	App        string
-	Since      string
-	Until      string
-	Grep       string
-	Regex      string
-	IgnoreCase bool
-	Run        string
-	Sort       string
-	Desc       bool
-	Limit      int
-	JSON       bool
+	Host           string
+	Node           string
+	Provider       string
+	Model          string
+	App            string
+	Since          string
+	Until          string
+	Grep           string
+	Regex          string
+	IgnoreCase     bool
+	Run            string
+	Sort           string
+	Desc           bool
+	Limit          int
+	JSON           bool
+	Follow         bool
+	FollowExplicit bool
+	NoFollow       bool
+	Timeout        time.Duration
 }
 
 // DefaultIndexDir returns ~/.dialtone/logs-index for env.

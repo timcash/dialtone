@@ -664,7 +664,7 @@ impl NodeState {
                             spec.pid.unwrap_or(0),
                             spec.path
                         );
-                        println!("[SUPERVISOR] {msg}");
+                        crate::dt_info!("[SUPERVISOR] {msg}");
                         started_logs.push((spec.name.clone(), msg));
                     }
                 } else {
@@ -1372,6 +1372,10 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<Mutex<NodeState>>) -> Re
         }
     }
 
+    if method.eq_ignore_ascii_case("POST") && path == "/api/exec/stream" {
+        return handle_exec_stream(&mut stream, &req.headers, &req.body, state);
+    }
+
     // Routes write their response into a buffer while they hold the node-state lock; the
     // socket write happens after the lock is released, so a slow client never stalls the mesh.
     let mut out = Vec::new();
@@ -1386,6 +1390,151 @@ fn handle_connection(mut stream: TcpStream, state: &Arc<Mutex<NodeState>>) -> Re
     );
     stream.write_all(&out).map_err(|e| e.to_string())?;
     routed
+}
+
+fn handle_exec_stream(
+    stream: &mut TcpStream,
+    headers: &HashMap<String, String>,
+    body_part: &str,
+    state: &Arc<Mutex<NodeState>>,
+) -> Result<(), String> {
+    let parsed: Value = serde_json::from_str(body_part).unwrap_or_else(|_| json!({}));
+    let str_field = |k: &str| {
+        parsed
+            .get(k)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+
+    let (self_node, is_local, peer, runtime, endpoint) = {
+        let mut st = state.lock().map_err(|_| "state poisoned".to_string())?;
+        if let Err(err) = validate_bearer_token(headers, &st.api_token) {
+            return write_json(stream, 401, &json!({ "error": err }));
+        }
+        let now = now_unix();
+        if let Some(self_beat) = st.self_entry_mut() {
+            self_beat.updated_at_unix = now;
+        }
+        prune_stale_peers(&mut st.nodes, now, DEFAULT_PEER_TTL_SECS);
+
+        let target = str_field("node").trim().to_string();
+        let self_node = st.node.clone();
+        let own_id = st.iroh_runtime.node_id.clone();
+        let is_local = target.is_empty()
+            || target.eq_ignore_ascii_case("local")
+            || target.eq_ignore_ascii_case("self")
+            || target == self_node
+            || (!own_id.is_empty() && target == own_id);
+        let peer = if is_local {
+            None
+        } else {
+            st.nodes
+                .iter()
+                .find(|n| n.node == target || n.node_id == target)
+                .map(|n| n.node_id.clone())
+        };
+        let runtime = st.runtime.clone();
+        let endpoint = st.store.as_ref().map(|s| s.endpoint.clone());
+        (self_node, is_local, peer, runtime, endpoint)
+    };
+
+    let command = str_field("command");
+    if command.trim().is_empty() {
+        return write_json(stream, 400, &json!({ "error": "command is required" }));
+    }
+    let shell = match crate::exec::Shell::parse(&str_field("shell")) {
+        Ok(s) => s,
+        Err(err) => return write_json(stream, 400, &json!({ "error": err })),
+    };
+    let cwd = parsed
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let timeout_secs = parsed.get("timeout_secs").and_then(Value::as_u64);
+    let admin = parsed
+        .get("admin")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let admin_lease: Option<crate::admin_lease::AdminLease> = parsed
+        .get("admin_lease")
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
+    let req = crate::exec::ExecRequest {
+        shell,
+        command,
+        cwd,
+        timeout_secs,
+        admin,
+        admin_lease,
+    };
+
+    let write_ndjson_header = |s: &mut TcpStream| -> bool {
+        let _ = s.set_nodelay(true);
+        let _ = s.set_write_timeout(None);
+        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+        s.write_all(hdr.as_bytes()).is_ok() && s.flush().is_ok()
+    };
+    let write_ev = |s: &mut TcpStream, ev: &crate::exec::ExecStreamEvent| -> bool {
+        let Ok(mut line) = serde_json::to_vec(ev) else {
+            return true;
+        };
+        line.push(b'\n');
+        s.write_all(&line).is_ok() && s.flush().is_ok()
+    };
+
+    if is_local {
+        if !write_ndjson_header(stream) {
+            return Ok(());
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let node_copy = self_node.clone();
+        let handle = std::thread::spawn(move || {
+            crate::exec::run_local_streaming(&node_copy, &req, tx);
+        });
+        while let Some(ev) = rx.blocking_recv() {
+            if !write_ev(stream, &ev) {
+                break;
+            }
+        }
+        let _ = handle.join();
+        return Ok(());
+    }
+
+    let target = str_field("node").trim().to_string();
+    let Some(peer_str) = peer else {
+        return write_json(
+            stream,
+            404,
+            &json!({ "error": format!("no node '{target}' in the mesh") }),
+        );
+    };
+    let Ok(peer_id) = peer_str.parse::<iroh::EndpointId>() else {
+        return write_json(stream, 400, &json!({ "error": "invalid peer node_id" }));
+    };
+    let (Some(rt), Some(ep)) = (runtime, endpoint) else {
+        return write_json(stream, 503, &json!({ "error": "node not running" }));
+    };
+    if !write_ndjson_header(stream) {
+        return Ok(());
+    }
+    let mut saw_error_event = false;
+    let res = rt.block_on(crate::exec::remote_stream(&ep, peer_id, &req, |ev| {
+        if matches!(ev, crate::exec::ExecStreamEvent::Error { .. }) {
+            saw_error_event = true;
+        }
+        let _ = write_ev(stream, ev);
+    }));
+    if let Err(err) = res {
+        if !saw_error_event {
+            let _ = write_ev(
+                stream,
+                &crate::exec::ExecStreamEvent::Error { error: err },
+            );
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1554,7 +1703,7 @@ fn route_request(
                 });
             }
 
-            println!(
+            crate::dt_info!(
                 "[MESH-CONFIG] Node '{}' joined channel '{}' ({}) (topic={})",
                 st.node, channel, fp, topic_id
             );
@@ -1582,7 +1731,7 @@ fn route_request(
                     st.mesh_config.daemon_service_path = Some(report.service_unit_path.clone());
                     st.mesh_config.updated_at_unix = now;
                     let _ = save_mesh_config(&default_config_path(), &st.mesh_config);
-                    println!(
+                    crate::dt_info!(
                         "[DAEMON-INSTALL] Installed persistent OS daemon for '{}': {}",
                         st.node, report.instructions
                     );
@@ -2781,7 +2930,7 @@ fn route_request(
                 self_beat.processes = procs_snapshot;
             }
 
-            println!(
+            crate::dt_info!(
                 "[SUPERVISOR] Configured blob process '{}' (digest={}, desired_state={}, status={:?}, pid={:?})",
                 spec.name, spec.digest, spec.desired_state, spec.status, spec.pid
             );

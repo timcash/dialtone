@@ -496,7 +496,7 @@ func TestIndexPublishImportSyncQueryAndFetch(t *testing.T) {
 	}
 
 	// Query by provider + host + limit + sort
-	qOpts2, _ := ParseArgs([]string{"query", "--host", "node-a", "--provider", "google", "--model", "neon", "--sort", "provider", "--limit", "1", "--index-dir", indexB})
+	qOpts2, _ := ParseArgs([]string{"query", "--host", "node-a", "--provider", "google", "--model", "neon", "--sort", "provider", "--limit", "1", "--index-dir", indexB, "--no-follow"})
 	qOpts2.NowFunc = func() time.Time { return now }
 	out.Reset()
 	errBuf.Reset()

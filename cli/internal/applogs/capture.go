@@ -11,8 +11,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"text/tabwriter"
 	"time"
+
+	"github.com/timcash/dialtone/cli/internal/logfmt"
 )
 
 // DefaultCaptureLines is the default number of lines captured per app by `dialtone logs capture`.
@@ -373,83 +374,120 @@ func runQuery(ctx context.Context, env Env, opts Options, stdout, stderr io.Writ
 	if isLineQuery(opts.Query) {
 		matches, err := QueryLines(env, opts, store)
 		if err != nil {
-			_, _ = fmt.Fprintf(stderr, "dialtone logs query: %v\n", err)
+			logfmt.Error(stderr, "dialtone logs query: %v", err)
 			return 2
 		}
 		if matches == nil {
 			matches = []LogLineMatch{}
 		}
-		if opts.Query.JSON {
+		if opts.Query.JSON && !opts.Query.Follow {
 			enc := json.NewEncoder(stdout)
 			enc.SetIndent("", "  ")
 			if err := enc.Encode(matches); err != nil {
-				_, _ = fmt.Fprintf(stderr, "dialtone logs query: encode json: %v\n", err)
+				logfmt.Error(stderr, "dialtone logs query: encode json: %v", err)
 				return 1
 			}
 			return 0
 		}
-		if len(matches) == 0 {
-			_, _ = fmt.Fprintln(stdout, "No matching log lines found.")
+		seen := map[string]bool{}
+		emitLine := func(m LogLineMatch) {
+			k := fmt.Sprintf("%s|%s|%s|%d|%s|%s", m.Node, m.App, m.File, m.LineNumber, m.Timestamp, m.Text)
+			if seen[k] {
+				return
+			}
+			seen[k] = true
+			if opts.Query.JSON {
+				if b, err := json.Marshal(m); err == nil {
+					_, _ = stdout.Write(append(b, '\n'))
+				}
+			} else {
+				logfmt.Info(stdout, "[%s/%s] %s (%s) %s", m.Node, m.App, m.Timestamp, m.File, m.Text)
+			}
+		}
+		if len(matches) == 0 && !opts.Query.Follow {
+			logfmt.Info(stdout, "No matching log lines found.")
 			return 0
 		}
 		for _, m := range matches {
-			_, _ = fmt.Fprintf(stdout, "[%s/%s] %s (%s) %s\n", m.Node, m.App, m.Timestamp, m.File, m.Text)
+			emitLine(m)
 		}
-		return 0
-	}
-
-	records, err := store.Load()
-	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "dialtone logs query: %v\n", err)
-		return 1
-	}
-
-	// For --run <run-id>, include matching live dialtone-agent run files on disk alongside
-	// indexed chunk records tagged with the run ID.
-	if strings.TrimSpace(opts.Query.Run) != "" {
-		liveRecs, liveErr := discoverLiveRunRecords(env, localHost, opts.Query, resolveNow(opts))
-		if liveErr == nil && len(liveRecs) > 0 {
-			seen := map[string]bool{}
-			for _, rec := range records {
-				if recordMatchesRun(rec, opts.Query.Run) {
-					k := strings.ToLower(rec.Host) + "|" + strings.ToLower(filepath.Base(rec.SourceFile))
-					seen[k] = true
+		if !opts.Query.Follow {
+			return 0
+		}
+		if len(matches) == 0 && !opts.Query.JSON {
+			logfmt.Info(stdout, "following query (no initial matches yet)")
+		}
+		followCtx := ctx
+		var cancel context.CancelFunc
+		if opts.Query.Timeout > 0 {
+			followCtx, cancel = context.WithTimeout(ctx, opts.Query.Timeout)
+			defer cancel()
+		}
+		ticker := time.NewTicker(50 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-followCtx.Done():
+				return 0
+			case <-ticker.C:
+				next, err := QueryLines(env, opts, store)
+				if err != nil {
+					continue
+				}
+				for _, m := range next {
+					emitLine(m)
 				}
 			}
-			for _, lr := range liveRecs {
-				k := strings.ToLower(lr.Host) + "|" + strings.ToLower(filepath.Base(lr.SourceFile))
-				if !seen[k] {
-					seen[k] = true
-					records = append(records, lr)
-				}
-			}
 		}
 	}
 
-	results, err := QueryRecords(records, opts.Query, resolveNow(opts))
+	loadRecords := func() ([]ChunkRecord, error) {
+		records, err := store.Load()
+		if err != nil {
+			return nil, err
+		}
+		// For --run <run-id>, include matching live dialtone-agent run files on disk alongside
+		// indexed chunk records tagged with the run ID.
+		if strings.TrimSpace(opts.Query.Run) != "" {
+			liveRecs, liveErr := discoverLiveRunRecords(env, localHost, opts.Query, resolveNow(opts))
+			if liveErr == nil && len(liveRecs) > 0 {
+				seen := map[string]bool{}
+				for _, rec := range records {
+					if recordMatchesRun(rec, opts.Query.Run) {
+						k := strings.ToLower(rec.Host) + "|" + strings.ToLower(filepath.Base(rec.SourceFile))
+						seen[k] = true
+					}
+				}
+				for _, lr := range liveRecs {
+					k := strings.ToLower(lr.Host) + "|" + strings.ToLower(filepath.Base(lr.SourceFile))
+					if !seen[k] {
+						seen[k] = true
+						records = append(records, lr)
+					}
+				}
+			}
+		}
+		return QueryRecords(records, opts.Query, resolveNow(opts))
+	}
+
+	results, err := loadRecords()
 	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "dialtone logs query: %v\n", err)
+		logfmt.Error(stderr, "dialtone logs query: %v", err)
 		return 2
 	}
 
-	if opts.Query.JSON {
+	if opts.Query.JSON && !opts.Query.Follow {
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
 		if err := enc.Encode(results); err != nil {
-			_, _ = fmt.Fprintf(stderr, "dialtone logs query: encode json: %v\n", err)
+			logfmt.Error(stderr, "dialtone logs query: encode json: %v", err)
 			return 1
 		}
 		return 0
 	}
 
-	if len(results) == 0 {
-		_, _ = fmt.Fprintln(stdout, "No matching log chunks found.")
-		return 0
-	}
-
-	tw := tabwriter.NewWriter(stdout, 0, 2, 2, ' ', 0)
-	_, _ = fmt.Fprintln(tw, "TIME\tHOST\tAPP\tPROVIDER\tMODEL\tLINES\tBYTES\tSHA256\tTICKET")
-	for _, rec := range results {
+	seenRec := map[string]bool{}
+	emitRec := func(rec ChunkRecord) {
 		ts := rec.LastTimestamp
 		if ts == "" {
 			ts = rec.CapturedAt
@@ -466,20 +504,56 @@ func runQuery(ctx context.Context, env Env, opts Options, stdout, stderr io.Writ
 		if rec.Source == "live" && rec.SourceFile != "" {
 			ticketCol = rec.SourceFile
 		}
-		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%d\t%d\t%s\t%s\n",
-			ts,
-			rec.Host,
-			rec.App,
-			rec.Provider,
-			rec.Model,
-			rec.LineCount,
-			rec.ByteSize,
-			shaCol,
-			ticketCol,
-		)
+		k := fmt.Sprintf("%s|%s|%s|%s|%d", rec.Host, rec.App, shaCol, ts, rec.LineCount)
+		if seenRec[k] {
+			return
+		}
+		seenRec[k] = true
+		if opts.Query.JSON {
+			if b, err := json.Marshal(rec); err == nil {
+				_, _ = stdout.Write(append(b, '\n'))
+			}
+		} else {
+			logfmt.Info(stdout, "time=%s host=%s app=%s provider=%s model=%s lines=%d bytes=%d sha256=%s ref=%s",
+				ts, rec.Host, rec.App, rec.Provider, rec.Model, rec.LineCount, rec.ByteSize, shaCol, ticketCol)
+		}
 	}
-	_ = tw.Flush()
-	return 0
+
+	if len(results) == 0 && !opts.Query.Follow {
+		logfmt.Info(stdout, "No matching log chunks found.")
+		return 0
+	}
+	for _, rec := range results {
+		emitRec(rec)
+	}
+	if !opts.Query.Follow {
+		return 0
+	}
+	if len(results) == 0 && !opts.Query.JSON {
+		logfmt.Info(stdout, "following query index (no initial chunks yet)")
+	}
+	followCtx := ctx
+	var cancel context.CancelFunc
+	if opts.Query.Timeout > 0 {
+		followCtx, cancel = context.WithTimeout(ctx, opts.Query.Timeout)
+		defer cancel()
+	}
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-followCtx.Done():
+			return 0
+		case <-ticker.C:
+			next, err := loadRecords()
+			if err != nil {
+				continue
+			}
+			for _, rec := range next {
+				emitRec(rec)
+			}
+		}
+	}
 }
 
 func runFetch(ctx context.Context, env Env, opts Options, stdout, stderr io.Writer) int {

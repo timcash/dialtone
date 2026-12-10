@@ -10,6 +10,7 @@ pub mod fetch;
 pub mod hud;
 pub mod join;
 pub mod link;
+pub mod logfmt;
 pub mod mesh;
 pub mod node;
 pub mod plugin;

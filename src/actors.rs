@@ -324,7 +324,7 @@ async fn devices_actor(ctx: Ctx) {
         let devices = match listed {
             Ok(Ok(devices)) => devices,
             Ok(Err(err)) => {
-                eprintln!("[devices] could not list devices: {err}");
+                dialtone::dt_warn!("[devices] could not list devices: {err}");
                 continue;
             }
             Err(_) => continue,
@@ -446,13 +446,13 @@ async fn allowlist_actor(ctx: Ctx) {
             Ok(disk) => {
                 ctx.allowlist.replace(&disk.allowlist);
                 ctx.with_state(|st| st.mesh_config.allowlist = disk.allowlist);
-                println!(
+                dialtone::dt_info!(
                     "[allowlist] reloaded {} NodeId(s) from {}",
                     ctx.allowlist.len(),
                     ctx.config_path.display()
                 );
             }
-            Err(err) => eprintln!(
+            Err(err) => dialtone::dt_warn!(
                 "[allowlist] NOT reloaded, keeping the current {} NodeId(s): {err}",
                 ctx.allowlist.len()
             ),
@@ -494,7 +494,7 @@ async fn probe_actor(ctx: Ctx, mut requests: mpsc::UnboundedReceiver<ProbeReques
         .await
         .unwrap_or_else(|_| Err("probe run panicked".to_string()));
         match &result {
-            Ok(report) => println!(
+            Ok(report) => dialtone::dt_info!(
                 "[probe] #{} {}/{} ok{}",
                 report.cycle,
                 report.passed_count,
@@ -506,7 +506,7 @@ async fn probe_actor(ctx: Ctx, mut requests: mpsc::UnboundedReceiver<ProbeReques
                     .map(|c| format!("; {} failed: {}", c.code, c.detail))
                     .collect::<String>()
             ),
-            Err(err) => eprintln!("[probe] could not run: {err}"),
+            Err(err) => dialtone::dt_error!("[probe] could not run: {err}"),
         }
         if let Some(reply) = reply {
             let _ = reply.send(result);
@@ -552,24 +552,24 @@ pub(crate) fn spawn_watchdog(net: Arc<dialtone::mesh::NetCounters>, restarts: bo
                 };
                 if !restarts {
                     if warned_at == 0 || now.saturating_sub(warned_at) >= 600_000 {
-                        eprintln!(
+                        dialtone::dt_warn!(
                             "[watchdog] {reason}; restart this node (nothing restarts it here)"
                         );
                         warned_at = now;
                     }
                     continue;
                 }
-                eprintln!("[watchdog] {reason}; restarting the node");
+                dialtone::dt_warn!("[watchdog] {reason}; restarting the node");
                 update::request_restart();
                 std::thread::sleep(WATCHDOG_EXIT_AFTER);
-                eprintln!(
+                dialtone::dt_error!(
                     "[watchdog] the node did not stop within {WATCHDOG_EXIT_AFTER:?}; exiting"
                 );
                 std::process::exit(update::EXIT_RESTART);
             }
         });
     if let Err(e) = spawned {
-        eprintln!("[watchdog] could not start: {e}");
+        dialtone::dt_error!("[watchdog] could not start: {e}");
     }
 }
 
@@ -739,7 +739,7 @@ fn install_copy(
     let report = match store.pull_blob_from(&deploy.ticket, false, providers) {
         Ok(report) => report,
         Err(err) => {
-            eprintln!(
+            dialtone::dt_error!(
                 "[deploy] could not pull '{}' from '{}': {err}",
                 program.name, deploy.node
             );
@@ -869,7 +869,7 @@ async fn update_actor(
     let client = match update::http_client() {
         Ok(c) => Some(c),
         Err(e) => {
-            eprintln!("[update] {e}; this node updates from peers only");
+            dialtone::dt_warn!("[update] {e}; this node updates from peers only");
             None
         }
     };
@@ -902,7 +902,7 @@ async fn update_actor(
                 match update::latest_manifest(client).await {
                     Ok(signed) => (signed, "GitHub".to_string()),
                     Err(e) => {
-                        eprintln!("[update] release check: {e}");
+                        dialtone::dt_warn!("[update] release check: {e}");
                         continue;
                     }
                 }
@@ -918,14 +918,14 @@ async fn update_actor(
                 match fetch::release(&ctx.endpoint, peer, Duration::from_secs(10)).await {
                     Ok(signed) => (signed, format!("peer {}", peer.fmt_short())),
                     Err(e) => {
-                        eprintln!("[update] {} runs v{}, but its release: {e}", peer.fmt_short(), hint.version);
+                        dialtone::dt_warn!("[update] {} runs v{}, but its release: {e}", peer.fmt_short(), hint.version);
                         continue;
                     }
                 }
             }
         };
         if let Err(e) = consider_release(&ctx, &paths, client.as_ref(), &signed, &from).await {
-            eprintln!("[update] {e}");
+            dialtone::dt_error!("[update] {e}");
         }
     }
 }
@@ -951,7 +951,7 @@ async fn consider_release(
         .asset(name)
         .ok_or_else(|| format!("v{} has no {name}", manifest.version))?
         .clone();
-    println!(
+    dialtone::dt_info!(
         "[update] v{} is out (this node runs v{running}, heard from {from}); fetching {name}",
         manifest.version
     );
@@ -973,7 +973,7 @@ async fn consider_release(
         .unwrap_or_default();
     let bytes = match binary_from_peers(ctx, &asset, providers).await {
         Ok(bytes) => {
-            println!("[update] got {name} from peers");
+            dialtone::dt_info!("[update] got {name} from peers");
             bytes
         }
         Err(peer_err) => match client {
@@ -982,7 +982,7 @@ async fn consider_release(
         },
     };
     update::install(paths, signed, &manifest, &asset, &bytes)?;
-    println!(
+    dialtone::dt_info!(
         "[update] installed v{} (v{running} kept as {}); restarting into it",
         manifest.version,
         paths.prev().display()
@@ -1048,7 +1048,7 @@ async fn share_own_binary(ctx: &Ctx, paths: &update::Paths) {
         return;
     }
     if let Err(e) = ctx.blobs.put(&bytes, Some(&digest)).await {
-        eprintln!("[update] could not share this binary with peers: {e}");
+        dialtone::dt_warn!("[update] could not share this binary with peers: {e}");
         return;
     }
     if let Some(old) = state.shared.replace(digest.clone()) {
@@ -1057,7 +1057,7 @@ async fn share_own_binary(ctx: &Ctx, paths: &update::Paths) {
         }
     }
     let _ = paths.save(&state);
-    println!("[update] this node now serves its release binary to peers");
+    dialtone::dt_info!("[update] this node now serves its release binary to peers");
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1366,7 +1366,7 @@ impl Mesh {
                             None
                         }
                         Some(Ok(GossipEvent::Lagged)) => {
-                            eprintln!("[gossip-lagged] channel '{}': this node fell behind and missed gossip events", self.channel);
+                            dialtone::dt_warn!("[gossip-lagged] channel '{}': this node fell behind and missed gossip events", self.channel);
                             None
                         }
                         Some(Ok(_)) => None,
@@ -1374,7 +1374,7 @@ impl Mesh {
                         None => Some(format!("subscription to '{}' ended", self.channel)),
                     };
                     if let Some(reason) = ended {
-                        eprintln!("[gossip-err] {reason}; re-subscribing in {:?}", self.resubscribe_backoff);
+                        dialtone::dt_warn!("[gossip-err] {reason}; re-subscribing in {:?}", self.resubscribe_backoff);
                         self.subscribed = false;
                         self.events_sender = None;
                         self.events_receiver = None;
@@ -1429,13 +1429,13 @@ impl Mesh {
                 self.subscribed = true;
                 self.resubscribe_backoff = Duration::from_secs(1);
                 self.subscribe_events().await;
-                println!("[gossip] re-subscribed to channel '{}'", self.channel);
+                dialtone::dt_info!("[gossip] re-subscribed to channel '{}'", self.channel);
                 Ok(())
             }
             Err(err) => {
                 self.resubscribe_backoff =
                     (self.resubscribe_backoff * 2).min(Duration::from_secs(30));
-                eprintln!(
+                dialtone::dt_warn!(
                     "[gossip-err] re-subscribe failed: {err}; retrying in {:?}",
                     self.resubscribe_backoff
                 );
@@ -1459,7 +1459,7 @@ impl Mesh {
                 self.events_sender = Some(sender);
                 self.events_receiver = Some(receiver);
             }
-            Err(err) => eprintln!("[gossip-err] could not subscribe to the events topic: {err}"),
+            Err(err) => dialtone::dt_warn!("[gossip-err] could not subscribe to the events topic: {err}"),
         }
     }
 
@@ -1477,7 +1477,7 @@ impl Mesh {
                 self.log_receiver = Some(receiver);
             }
             Err(err) => {
-                eprintln!("[gossip-err] could not subscribe to the channel log topic: {err}")
+                dialtone::dt_warn!("[gossip-err] could not subscribe to the channel log topic: {err}")
             }
         }
     }
@@ -1708,7 +1708,7 @@ impl Mesh {
                 .iter()
                 .filter_map(|s| s.node_id.parse().ok())
                 .collect();
-            println!(
+            dialtone::dt_info!(
                 "[mesh] saved {} seed(s): the peers this node hears",
                 seeds.len()
             );
@@ -1728,7 +1728,7 @@ impl Mesh {
         let addr_changed = self.known_peer_addrs.get(&pid) != Some(&addr);
         self.learn_peer(&addr);
         if newly_lan {
-            println!("[mdns] discovered local LAN peer {}", pid.fmt_short());
+            dialtone::dt_info!("[mdns] discovered local LAN peer {}", pid.fmt_short());
         }
         if !self.subscribed || self.keys.is_none() || (!newly_lan && !addr_changed) {
             return;
@@ -1826,7 +1826,7 @@ impl Mesh {
         }
         let dialed = self.dial_for_gossip(&relayed);
         if !dialed.is_empty() {
-            println!(
+            dialtone::dt_info!(
                 "[mesh] upgrading {} relayed LAN peer(s) to direct LAN",
                 dialed.len()
             );
@@ -1844,7 +1844,7 @@ impl Mesh {
         }
         let current_ip = detect_non_tailnet_ipv4();
         if current_ip != self.local_ipv4 {
-            println!(
+            dialtone::dt_info!(
                 "[net] local IPv4 changed ({:?} -> {:?}); refreshing endpoint network state",
                 self.local_ipv4, current_ip
             );
@@ -1872,7 +1872,7 @@ impl Mesh {
 
         if fresh_wan_peers > 0 {
             if self.wan_outage {
-                println!(
+                dialtone::dt_info!(
                     "[mesh] WAN connectivity restored ({fresh_wan_peers} remote peer(s) fresh); merged with global channel"
                 );
                 self.wan_outage = false;
@@ -1901,7 +1901,7 @@ impl Mesh {
         }
         self.last_wan_heal_at = now_ms;
         if !self.wan_outage {
-            println!(
+            dialtone::dt_warn!(
                 "[mesh] WAN peers silent (LAN stays active); probing relay and {} cached WAN peer(s) for recovery",
                 wan_targets.len()
             );
@@ -2010,7 +2010,7 @@ impl Mesh {
                     self.seed_ids = boot_ids.clone();
                     self.subscribe_events().await;
                     self.subscribe_channel_log().await;
-                    println!(
+                    dialtone::dt_info!(
                         "[GOSSIP-JOIN] Unlocked '{}' gossip channel ({}) with {} peers",
                         self.channel,
                         fingerprint,
@@ -2192,7 +2192,7 @@ impl Mesh {
             self.new_node_seen = false;
         }
         for deploy in send {
-            println!(
+            dialtone::dt_info!(
                 "[deploy] announcing '{}' ({}) to {}",
                 deploy.process.name,
                 deploy.process.desired_state,
@@ -2250,7 +2250,7 @@ impl Mesh {
                 let seeds = self.seed_ids.clone();
                 self.known_peer_addrs
                     .retain(|id, _| seeds.contains(id) || live_ids.contains(&id.to_string()));
-                println!("[mesh] pruned {pruned} peer(s) silent for over {ttl}s");
+                dialtone::dt_info!("[mesh] pruned {pruned} peer(s) silent for over {ttl}s");
             }
         }
         self.ctx.scores(PeerScores::decay);
@@ -2372,7 +2372,7 @@ impl Mesh {
         let state_dir = self.state_dir();
         match dialtone::channel_manifest::apply_incoming_manifest(&state_dir, &cid, &env.manifest) {
             Ok(true) => {
-                println!(
+                dialtone::dt_info!(
                     "[manifest] accepted signed manifest for '{}' seq={} (admin={}, allowed=[{}])",
                     cid,
                     env.manifest.seq,
@@ -2385,7 +2385,7 @@ impl Mesh {
             }
             Ok(false) => {}
             Err(reason) => {
-                eprintln!(
+                dialtone::dt_warn!(
                     "[manifest-reject] dropped manifest from {}: {reason}",
                     env.node
                 );
@@ -2400,7 +2400,7 @@ impl Mesh {
         let msg = match open_message(content, keys) {
             Ok(msg) => msg,
             Err(reason) => {
-                eprintln!(
+                dialtone::dt_warn!(
                     "[gossip-auth-reject] dropped gossip payload on channel '{}': {}",
                     self.channel, reason
                 );
@@ -2413,14 +2413,14 @@ impl Mesh {
             return Err(Rejected::Ignored);
         }
         if !self.ctx.allowlist.admits_str(&node_id) {
-            eprintln!(
+            dialtone::dt_warn!(
                 "[gossip-allowlist-reject] dropped message from unlisted node_id={node_id} on channel '{}' (run 'dialtone channel allowlist add {node_id}' to authorize)",
                 self.channel
             );
             return Err(Rejected::Invalid);
         }
         if !is_valid_node_name(msg.node()) {
-            eprintln!(
+            dialtone::dt_warn!(
                 "[gossip-auth-reject] dropped message from node_id={node_id} with an invalid node name"
             );
             return Err(Rejected::Invalid);
@@ -2433,7 +2433,7 @@ impl Mesh {
             .replay_guard
             .admit(&msg.replay_key(), msg.sent_unix_ms(), now_ms)
         {
-            eprintln!(
+            dialtone::dt_warn!(
                 "[gossip-replay-reject] dropped message from node={} node_id={node_id}: {reason}",
                 msg.node()
             );
@@ -2541,7 +2541,7 @@ impl Mesh {
                 merge_inventory(&mut st.nodes, inv);
             }
             if first_seen {
-                println!("[mesh] peer '{peer}' joined");
+                dialtone::dt_info!("[mesh] peer '{peer}' joined");
                 st.record_event(
                     "mesh.peer_joined",
                     "info",
