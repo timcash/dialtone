@@ -622,6 +622,7 @@ dependencies = [
  "libc",
  "postcard",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "sha2",

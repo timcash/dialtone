@@ -46,10 +46,11 @@ fn print_usage() {
          \x20                          install this binary and start the node at login (--once: only join)\n\
          \x20 join <secret>            Unlock (or start) a channel with its secret\n\
          \x20 channel create <name> [--allow shell,agent,logs] Create a channel and sign its seq=1 manifest\n\
-         \x20 channel manifest [init|sign|show|allow <plugin>|deny <plugin>] Manage signed channel policy manifest\n\
+         \x20 channel manifest [init|sign|show|allow <plugin>|deny <plugin>|revoke <node_id>|unrevoke <node_id>] Manage signed channel policy manifest\n\
          \x20 channel secret           Generate a new channel secret (dt-...)\n\
          \x20 channel allowlist [list|add|remove] [<node_id>] Manage the peer allowlist in ~/.dialtone/config.json\n\
          \x20 channel log [--channel <id>] [--follow|--no-follow] [--json] Stream the encrypted channel-scoped log (follows by default)\n\
+         \x20 lease --scope <scope> [--type gcp_token|cf_token|channel_join|admin_exec|admin_shell] [--ttl 30m] [--hub <url>] [--out <file>] Request a temporary 1-tap email-approved credential lease\n\
          \x20 blob [share|pull] <arg>  Share a file or text as a blob, or pull a blob by ticket\n\
          \x20 link export <name> --udp|--tcp <ip:port>    Offer a local source to peers over a direct link\n\
          \x20 link import <node>/<name> --udp|--tcp <ip:port>  Open a peer's source and deliver it here\n\
@@ -81,19 +82,23 @@ fn print_usage() {
          \x20 --gateway-token <token>  Bearer token (>= 16 chars) for --gateway-listen (or DIALTONE_GATEWAY_TOKEN / MESH_ORIGIN_TOKEN)\n\
          \x20 --channel <name>         Channel name (default: dialtone)\n\
          \x20 --secret <secret>        Channel secret (or set DIALTONE_SECRET)\n\
-         \x20 --ttl <duration>         TTL for 'dialtone invite' (e.g. 15m, 1h, 7d; default: 24h)\n\
+         \x20 --ttl <duration>         TTL for 'dialtone invite' / 'dialtone lease' (e.g. 15m, 1h, 7d)\n\
+         \x20 --hub <url>              Grants hub URL for 'dialtone lease' (default: https://dialtone.earth)\n\
+         \x20 --type <grant_type>      Grant type for 'dialtone lease' (gcp_token, cf_token, channel_join, admin_exec, admin_shell)\n\
+         \x20 --scope <scope>          Scope for 'dialtone lease' (e.g. gcp:974113796451:youtube-publish, cf:dialtone-earth-test)\n\
+         \x20 --out <file>             Output file (mode 0600) for decrypted 'dialtone lease' payload\n\
          \x20 --shell <shell>          Shell for 'dialtone exec' (auto, bash, powershell; aliases --bash, --powershell)\n\
          \x20 --cwd <dir>              Working directory for 'dialtone exec'\n\
          \x20 --timeout <duration>     Timeout for 'dialtone exec' (optional, no limit by default) / 'dialtone shell send' (default: 30s)\n\
          \x20 --ticket <uri>           Blob ticket URI for 'dialtone plugin install <plugin>'\n\
-         \x20 --repo <owner/repo>      GitHub plugin repo for 'dialtone plugin install <plugin>' (e.g. timcash/dialtone-shell)\n\
+         \x20 --repo <owner/repo>      Plugin repo override for 'dialtone plugin install <plugin>' (default: dialtone.earth registry)\n\
          \x20 --file <path>            Local blob path for 'dialtone plugin install <plugin>'\n\
          \x20 --lines <n>              Number of scrollback lines for 'dialtone shell capture' (default: 100)\n\
          \x20 --addr <ip:port>         Direct address for 'dialtone channel allowlist add' (repeatable)\n\
          \x20 --force                  Pull over QUIC even if the blob is already in the store\n\
          \x20 --udp <ip:port>          'dialtone link': where the source sends (export) or packets go (import)\n\
          \x20 --tcp <ip:port>          'dialtone link': the service to connect to (export) or listen on (import)\n\
-         \x20 --json                   Print JSON ('invite', 'link list', 'exec', 'plugin', 'channel')\n\
+         \x20 --json                   Print JSON ('invite', 'lease', 'link list', 'exec', 'plugin', 'channel')\n\
          \x20 --once                   'up': boot, beat once and exit; 'join': only join, start nothing\n\
          \x20 --all                    'dialtone probe': also test the store, pulls, programs and security\n\n\
          transport (the default: relays on, no public DNS or DHT, Tailscale addresses left out):\n\
@@ -153,6 +158,10 @@ struct CliOptions {
     channel_allow: Vec<String>,
     manifest_min_version: Option<String>,
     manifest_digest: Option<String>,
+    lease_type: Option<String>,
+    lease_scope: Option<String>,
+    lease_hub: Option<String>,
+    lease_out: Option<String>,
     follow: bool,
     no_follow: bool,
     force: bool,
@@ -239,6 +248,10 @@ fn parse_cli(args: Vec<String>) -> Result<CliOptions, String> {
         channel_allow: Vec::new(),
         manifest_min_version: None,
         manifest_digest: None,
+        lease_type: None,
+        lease_scope: None,
+        lease_hub: None,
+        lease_out: None,
         follow: false,
         no_follow: false,
         force: false,
@@ -360,6 +373,26 @@ fn parse_cli(args: Vec<String>) -> Result<CliOptions, String> {
             "invite" if !action_set => {
                 opts.action = "invite".to_string();
                 action_set = true;
+            }
+            "lease" if !action_set => {
+                opts.action = "lease".to_string();
+                action_set = true;
+            }
+            "--type" if opts.action == "lease" => {
+                idx += 1;
+                opts.lease_type = Some(args.get(idx).ok_or("missing --type value")?.clone());
+            }
+            "--scope" if opts.action == "lease" => {
+                idx += 1;
+                opts.lease_scope = Some(args.get(idx).ok_or("missing --scope value")?.clone());
+            }
+            "--hub" if opts.action == "lease" => {
+                idx += 1;
+                opts.lease_hub = Some(args.get(idx).ok_or("missing --hub value")?.clone());
+            }
+            "--out" if opts.action == "lease" => {
+                idx += 1;
+                opts.lease_out = Some(args.get(idx).ok_or("missing --out value")?.clone());
             }
             "--follow" | "-f"
                 if (opts.action == "channel" && opts.channel_subcmd == "log")
@@ -2784,6 +2817,69 @@ async fn main() {
                 if opts.all { 120 } else { 5 },
             )?;
             println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+            Ok(())
+        })(),
+        "lease" => (|| -> Result<(), String> {
+            let scope = opts
+                .lease_scope
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("usage: dialtone lease --scope <scope> [--type gcp_token|cf_token|channel_join|admin_exec|admin_shell] [--channel metal|test] [--ttl 30m] [--hub https://dialtone.earth] [--reason <text>] [--out <file>] [--json]")?
+                .to_string();
+            let grant_type = opts
+                .lease_type
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("gcp_token")
+                .to_string();
+            let state_dir = dialtone::mesh::default_state_dir();
+            let key_path = default_secret_key_path();
+            let secret_key = load_or_create_secret_key_at(&key_path)?;
+            let node_id = secret_key.public().to_string();
+            let ttl_sec = if opts.invite_ttl_secs == 86_400 {
+                1800
+            } else {
+                opts.invite_ttl_secs.clamp(60, 3600)
+            };
+            let lease_opts = dialtone::lease::LeaseRequestOpts {
+                hub_url: dialtone::lease::grants_hub_url(opts.lease_hub.as_deref()),
+                node_id,
+                node_name: opts.node.clone(),
+                channel: opts.channel.clone(),
+                grant_type,
+                scope,
+                reason: opts.exec_reason.clone().unwrap_or_default(),
+                ttl_sec,
+                timeout_sec: opts.exec_timeout_secs.unwrap_or(600),
+                out_path: opts.lease_out.as_deref().map(PathBuf::from),
+            };
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("create runtime: {e}"))?;
+            let outcome = rt.block_on(dialtone::lease::request_and_poll_grant(
+                &lease_opts,
+                &state_dir,
+            ))?;
+            if opts.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&outcome).unwrap_or_default()
+                );
+            } else {
+                println!(
+                    "approved grant {} (channel={}, type={}, scope={}, expires_at={}, lease_verified={}, payload_path={})",
+                    outcome.grant_id,
+                    outcome.channel,
+                    outcome.grant_type,
+                    outcome.scope,
+                    outcome.expires_at,
+                    outcome.lease_verified,
+                    outcome.payload_path.as_deref().unwrap_or("-")
+                );
+            }
             Ok(())
         })(),
         "invite" => (|| -> Result<(), String> {

@@ -9,6 +9,7 @@ pub mod exec;
 pub mod fetch;
 pub mod hud;
 pub mod join;
+pub mod lease;
 pub mod link;
 pub mod logfmt;
 pub mod mesh;
