@@ -105,7 +105,7 @@ The Go CLI builds three host or cross-compiled Go targets with `CGO_ENABLED=0` a
 - `logs` (`cli/cmd/dialtone-logs`) -> `dialtone-logs-<goos>-<goarch>[.exe]`
 - `dialtone-agent` (`https://github.com/timcash/dialtone-agent.git`) -> `dialtone-agent-<goos>-<goarch>[.exe]`
 
-Because `dialtone-agent` lives in the separate `timcash/dialtone-agent` repository, `build` and `tag` fetch it via `git` into `dist/.cache/dialtone-agent` at a pinned default commit SHA (`dd455b8c724ab1487cd665470a56f42d4daafde1` on `main`). Override the source with `--agent-ref` (`DIALTONE_AGENT_REF`), `--agent-repo` (`DIALTONE_AGENT_REPO`), or a local checkout via `--agent-dir` (`DIALTONE_AGENT_DIR`).
+Because `dialtone-agent` lives in the separate `timcash/dialtone-agent` repository, `build` and `tag` fetch it via `git` into `dist/.cache/dialtone-agent` at a pinned default commit SHA (`64b6c5ee7be2ee9ed951dbcaf93b6ba7d98298a9` on `main`, the merged logging work). Override the source with `--agent-ref` (`DIALTONE_AGENT_REF`), `--agent-repo` (`DIALTONE_AGENT_REPO`), or a local checkout via `--agent-dir` (`DIALTONE_AGENT_DIR`).
 
 ```sh
 # Build all three Go targets for the current host platform into dist/

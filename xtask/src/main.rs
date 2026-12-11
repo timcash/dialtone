@@ -43,6 +43,8 @@ dialtone dev tasks: ./dialtone.sh <task>
                            --tag vX.Y.Z   ... or this release
   release build [TARGET] the size-optimized release binary for TARGET (default: this machine),
                          staged in target/release-assets with its .sha256 (what GitHub CI publishes)
+  release plugins        cross-compile the Go plugins for all four release platforms into
+                         target/release-assets, named so the updater matches them
   release manifest [DIR] sign every dialtone-* binary in DIR (default target/release-assets) as the
                          Cargo.toml version with DIALTONE_RELEASE_KEY: dialtone-release.json and
                          .sig, which nodes verify updates with

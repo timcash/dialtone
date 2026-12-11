@@ -322,8 +322,12 @@ pub fn validate_plugin_repo(raw: &str) -> Result<String, String> {
 }
 
 pub fn plugin_asset_name(name: &str) -> Result<String, String> {
+    plugin_asset_name_for(name, std::env::consts::OS, std::env::consts::ARCH)
+}
+
+pub fn plugin_asset_name_for(name: &str, os: &str, arch: &str) -> Result<String, String> {
     let canonical = validate_plugin_name(name)?;
-    let suffix = match (std::env::consts::OS, std::env::consts::ARCH) {
+    let suffix = match (os, arch) {
         ("windows", "x86_64") => "windows-x86_64.exe",
         ("macos", "aarch64") => "macos-arm64",
         ("linux", "x86_64") => "linux-x86_64",
@@ -337,13 +341,21 @@ pub fn plugin_asset_name(name: &str) -> Result<String, String> {
     Ok(format!("dialtone-{canonical}-{suffix}"))
 }
 
-/// Release asset name candidates for `name` on the current platform: the canonical Rust naming
-/// (`plugin_asset_name`) followed by the Go `GOOS-GOARCH` naming used by Go-built plugins
-/// (e.g. `dialtone-logs-windows-amd64.exe`, `dialtone-agent-darwin-arm64`).
 pub fn plugin_asset_candidates(name: &str) -> Result<Vec<String>, String> {
+    plugin_asset_candidates_for(name, std::env::consts::OS, std::env::consts::ARCH)
+}
+
+/// Release asset name candidates for `name` on `os`/`arch` (`std::env::consts` names).
+/// The canonical Rust naming is first, then the Go `GOOS-GOARCH` naming the release publishes
+/// (e.g. `dialtone-logs-windows-amd64.exe`, `dialtone-agent-darwin-arm64`).
+pub fn plugin_asset_candidates_for(
+    name: &str,
+    os: &str,
+    arch: &str,
+) -> Result<Vec<String>, String> {
     let canonical = validate_plugin_name(name)?;
-    let primary = plugin_asset_name(&canonical)?;
-    let go_suffix = match (std::env::consts::OS, std::env::consts::ARCH) {
+    let primary = plugin_asset_name_for(&canonical, os, arch)?;
+    let go_suffix = match (os, arch) {
         ("windows", "x86_64") => Some("windows-amd64.exe"),
         ("macos", "aarch64") => Some("darwin-arm64"),
         ("linux", "x86_64") => Some("linux-amd64"),
@@ -1542,6 +1554,23 @@ mod tests {
     use iroh::protocol::Router;
     use iroh_blobs::BlobsProtocol;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn updater_accepts_published_go_plugin_asset_names() {
+        let cases = [
+            ("linux", "x86_64", "dialtone-logs-linux-amd64"),
+            ("linux", "aarch64", "dialtone-logs-linux-arm64"),
+            ("macos", "aarch64", "dialtone-logs-darwin-arm64"),
+            ("windows", "x86_64", "dialtone-logs-windows-amd64.exe"),
+        ];
+        for (os, arch, go_name) in cases {
+            let names = plugin_asset_candidates_for("logs", os, arch).unwrap();
+            assert!(
+                names.iter().any(|n| n == go_name),
+                "{os}/{arch} candidates {names:?} do not include {go_name}"
+            );
+        }
+    }
 
     fn temp_plugin_env(tag: &str) -> (PathBuf, PathBuf, Blobs) {
         static NEXT: AtomicU64 = AtomicU64::new(1);
