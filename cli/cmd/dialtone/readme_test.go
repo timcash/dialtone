@@ -145,7 +145,7 @@ func TestREADMEVersionCapabilitiesAndHelpMatch(t *testing.T) {
 	// Every command shown in README fenced shell blocks using ./dist/dialtone-cli or dialtone
 	// must appear in Go CLI --help or runtime --help (or be a documented plugin dispatch).
 	allowedPlugins := map[string]bool{
-		"task": true, "agent": true, "shell": true, "logs": true,
+		"task": true, "agent": true, "autoscreen": true, "shell": true, "logs": true,
 		"template": true, "loop": true, "reconstruction": true,
 		"robot": true, "video": true, "video-view": true,
 	}

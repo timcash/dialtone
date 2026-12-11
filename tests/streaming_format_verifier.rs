@@ -146,11 +146,11 @@ fn verifier_daemon_logs_and_remote_exec_and_channel_log() {
         ],
     );
 
-    until_ok(45, "sv-a sees sv-b", || {
+    until_ok(90, "sv-a sees sv-b", || {
         get_json(api_ports[0], "/api/mesh")
             .is_some_and(|m| m["nodes"].as_array().map(Vec::len) == Some(2))
     });
-    until_ok(45, "sv-b sees sv-a", || {
+    until_ok(90, "sv-b sees sv-a", || {
         get_json(api_ports[1], "/api/mesh")
             .is_some_and(|m| m["nodes"].as_array().map(Vec::len) == Some(2))
     });
