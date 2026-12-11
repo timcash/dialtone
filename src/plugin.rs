@@ -300,25 +300,48 @@ pub fn install_plugin_from_file_with_repo(
     Ok(manifest)
 }
 
+pub const DEFAULT_PLUGIN_REGISTRY_URL: &str = "https://dialtone.earth/api/plugins";
+pub const DEFAULT_RELEASES_ORIGIN: &str = "https://dialtone.earth";
+
+pub fn plugin_registry_url() -> String {
+    std::env::var("DIALTONE_PLUGIN_REGISTRY_URL")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_PLUGIN_REGISTRY_URL.to_string())
+}
+
 pub fn validate_plugin_repo(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim().trim_end_matches(".git");
-    let Some((owner, repo)) = trimmed.split_once('/') else {
-        return Err(format!(
-            "invalid plugin repo {raw:?}: expected 'owner/repo' (e.g. timcash/dialtone-shell)"
-        ));
-    };
     let valid_part = |s: &str| {
         !s.is_empty()
+            && s != "."
+            && s != ".."
             && s.len() <= 100
             && s.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
     };
-    if !valid_part(owner) || !valid_part(repo) || repo.contains('/') {
+    if let Some((owner, repo)) = trimmed.split_once('/') {
+        if !valid_part(owner) || !valid_part(repo) || repo.contains('/') {
+            return Err(format!(
+                "invalid plugin repo {raw:?}: expected '<repo>' or 'owner/repo' (e.g. dialtone-shell)"
+            ));
+        }
+        return Ok(format!("{owner}/{repo}"));
+    }
+    if !valid_part(trimmed) {
         return Err(format!(
-            "invalid plugin repo {raw:?}: expected 'owner/repo'"
+            "invalid plugin repo {raw:?}: expected '<repo>' or 'owner/repo' (e.g. dialtone-shell)"
         ));
     }
-    Ok(format!("{owner}/{repo}"))
+    Ok(trimmed.to_string())
+}
+
+pub fn plugin_repo_slug(validated: &str) -> &str {
+    validated
+        .rsplit_once('/')
+        .map(|(_, repo)| repo)
+        .unwrap_or(validated)
 }
 
 pub fn plugin_asset_name(name: &str) -> Result<String, String> {
@@ -372,9 +395,114 @@ pub fn plugin_asset_candidates_for(
     Ok(out)
 }
 
-/// Download a standalone plugin binary from its own GitHub repository (`owner/repo`),
+fn download_verified_plugin_from_urls(
+    urls: &[(String, String)],
+    asset: &str,
+) -> Result<(Vec<u8>, String), String> {
+    let candidates: Vec<(String, String)> = urls.to_vec();
+    let asset_owned = asset.to_string();
+    std::thread::spawn(move || -> Result<(Vec<u8>, String), String> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("create http runtime: {e}"))?;
+        rt.block_on(async move {
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(60))
+                .user_agent(concat!("dialtone/", env!("CARGO_PKG_VERSION")))
+                .build()
+                .map_err(|e| format!("build http client: {e}"))?;
+            let mut last_err = format!("no verified download source found for {asset_owned}");
+            for (bin_url, sha_url) in candidates {
+                let sha_resp = match client.get(&sha_url).send().await {
+                    Ok(r) if r.status().is_success() => r,
+                    Ok(r) => {
+                        last_err = format!("GET {sha_url}: HTTP {}", r.status());
+                        continue;
+                    }
+                    Err(e) => {
+                        last_err = format!("GET {sha_url}: {e}");
+                        continue;
+                    }
+                };
+                let sha_text = match sha_resp.text().await {
+                    Ok(t) => t,
+                    Err(e) => {
+                        last_err = format!("read {sha_url}: {e}");
+                        continue;
+                    }
+                };
+                let expected_sha =
+                    match crate::update::parse_sha256_checksum(&sha_text, &asset_owned) {
+                        Ok(d) => d,
+                        Err(e) => {
+                            last_err = format!("invalid checksum at {sha_url}: {e}");
+                            continue;
+                        }
+                    };
+                let bin_resp = match client.get(&bin_url).send().await {
+                    Ok(r) if r.status().is_success() => r,
+                    Ok(r) => {
+                        last_err = format!("GET {bin_url}: HTTP {}", r.status());
+                        continue;
+                    }
+                    Err(e) => {
+                        last_err = format!("GET {bin_url}: {e}");
+                        continue;
+                    }
+                };
+                let bytes = match bin_resp.bytes().await {
+                    Ok(b) => b.to_vec(),
+                    Err(e) => {
+                        last_err = format!("read {bin_url}: {e}");
+                        continue;
+                    }
+                };
+                let actual_sha = format!("sha256:{}", crate::update::sha256_hex(&bytes));
+                if actual_sha != expected_sha {
+                    return Err(format!(
+                        "SHA-256 mismatch for {bin_url}: expected {expected_sha}, got {actual_sha}"
+                    ));
+                }
+                return Ok((bytes, bin_url));
+            }
+            Err(last_err)
+        })
+    })
+    .join()
+    .map_err(|_| "plugin download thread panicked".to_string())?
+}
+
+/// Download a standalone plugin binary from the `dialtone.earth` plugin registry
+/// (`https://dialtone.earth/api/plugins/<slug>/download/<asset>` + `.sha256`),
 /// store it in Dialtone's blob store, and record its verified manifest.
-/// Supports private repos when `gh` is authenticated locally or `GH_TOKEN`/`GITHUB_TOKEN` is set.
+pub fn install_plugin_from_registry(
+    blobs: &Blobs,
+    plugins_dir: &Path,
+    name: &str,
+) -> Result<PluginManifest, String> {
+    let canonical = validate_plugin_name(name)?;
+    let slug = format!("dialtone-{canonical}");
+    install_plugin_from_repo(blobs, plugins_dir, &canonical, &slug)
+}
+
+/// Install a builtin protocol plugin if registered, otherwise fetch from the
+/// `dialtone.earth` plugin registry with SHA-256 verification.
+pub fn install_plugin_default(
+    blobs: &Blobs,
+    plugins_dir: &Path,
+    name: &str,
+) -> Result<PluginManifest, String> {
+    let canonical = validate_plugin_name(name)?;
+    if builtin_plugin_bundle(&canonical).is_ok() {
+        return install_builtin_plugin(blobs, plugins_dir, &canonical);
+    }
+    install_plugin_from_registry(blobs, plugins_dir, &canonical)
+}
+
+/// Download a standalone plugin binary from `dialtone.earth` (plugin registry or
+/// release feed — zero GitHub dependency), verify its `.sha256` checksum, store it
+/// in Dialtone's blob store, and record its verified manifest.
 pub fn install_plugin_from_repo(
     blobs: &Blobs,
     plugins_dir: &Path,
@@ -383,7 +511,20 @@ pub fn install_plugin_from_repo(
 ) -> Result<PluginManifest, String> {
     let canonical = validate_plugin_name(name)?;
     let validated_repo = validate_plugin_repo(repo)?;
-    let asset = plugin_asset_name(&canonical)?;
+    let slug = plugin_repo_slug(&validated_repo).to_string();
+    let registry_base = plugin_registry_url();
+    let releases_origin = std::env::var("DIALTONE_RELEASES_ORIGIN")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_RELEASES_ORIGIN.to_string());
+
+    let asset_candidates = plugin_asset_candidates(&canonical)?;
+    let mut slug_candidates = vec![slug.clone()];
+    if slug != canonical {
+        slug_candidates.push(canonical.clone());
+    }
+
     let tmp_dir = std::env::temp_dir().join(format!(
         "dialtone-plugin-dl-{}-{}",
         std::process::id(),
@@ -393,84 +534,41 @@ pub fn install_plugin_from_repo(
     fs::create_dir_all(&tmp_dir)
         .map_err(|e| format!("create temp dir {}: {e}", tmp_dir.display()))?;
 
-    let downloaded = tmp_dir.join(&asset);
-    let mut gh_cmd = std::process::Command::new("gh");
-    gh_cmd.args([
-        "release",
-        "download",
-        "--repo",
-        &validated_repo,
-        "--pattern",
-        &asset,
-        "--dir",
-        &tmp_dir.to_string_lossy(),
-        "--clobber",
-    ]);
-    crate::apply_no_window(&mut gh_cmd);
-    let gh_status = gh_cmd.output();
-
-    let got_via_gh = matches!(&gh_status, Ok(o) if o.status.success() && downloaded.is_file());
-    if !got_via_gh {
-        // Fallback: direct HTTPS download from latest release (with optional GH_TOKEN/GITHUB_TOKEN).
-        let url = format!("https://github.com/{validated_repo}/releases/latest/download/{asset}");
-        let token = std::env::var("GH_TOKEN")
-            .or_else(|_| std::env::var("GITHUB_TOKEN"))
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let dl_url = url.clone();
-        let body = std::thread::spawn(move || -> Result<Vec<u8>, String> {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| format!("create http runtime: {e}"))?;
-            rt.block_on(async move {
-                let client = reqwest::Client::builder()
-                    .timeout(std::time::Duration::from_secs(60))
-                    .build()
-                    .map_err(|e| format!("build http client: {e}"))?;
-                let mut req = client.get(&dl_url);
-                if let Some(tok) = token {
-                    req = req.bearer_auth(tok);
-                }
-                let resp = req
-                    .send()
-                    .await
-                    .map_err(|e| format!("download plugin from {dl_url}: {e}"))?;
-                if !resp.status().is_success() {
-                    return Err(format!("HTTP {}", resp.status()));
-                }
-                resp.bytes()
-                    .await
-                    .map(|b| b.to_vec())
-                    .map_err(|e| format!("read plugin response body: {e}"))
-            })
-        })
-        .join()
-        .map_err(|_| "plugin download thread panicked".to_string())?;
-        let body = match body {
-            Ok(b) => b,
-            Err(http_err) => {
-                let gh_hint = match gh_status {
-                    Ok(o) => String::from_utf8_lossy(&o.stderr).trim().to_string(),
-                    Err(e) => format!("gh unavailable: {e}"),
-                };
-                let _ = fs::remove_dir_all(&tmp_dir);
-                return Err(format!(
-                    "download {asset} from {validated_repo} failed ({http_err}); gh: {gh_hint}"
-                ));
+    let mut last_err = format!("download plugin '{canonical}' from {validated_repo} failed");
+    let mut downloaded_path: Option<PathBuf> = None;
+    for asset in &asset_candidates {
+        let mut urls = Vec::new();
+        for s in &slug_candidates {
+            let reg_bin = format!("{registry_base}/{s}/download/{asset}");
+            urls.push((reg_bin.clone(), format!("{reg_bin}.sha256")));
+            let rel_bin = format!("{releases_origin}/releases/{s}/latest/download/{asset}");
+            urls.push((rel_bin.clone(), format!("{rel_bin}.sha256")));
+        }
+        match download_verified_plugin_from_urls(&urls, asset) {
+            Ok((bytes, _url)) => {
+                let target = tmp_dir.join(asset);
+                fs::write(&target, &bytes)
+                    .map_err(|e| format!("write {}: {e}", target.display()))?;
+                downloaded_path = Some(target);
+                break;
             }
-        };
-        fs::write(&downloaded, &body)
-            .map_err(|e| format!("write {}: {e}", downloaded.display()))?;
+            Err(err) => {
+                last_err = err;
+            }
+        }
     }
+
+    let Some(downloaded) = downloaded_path else {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err(last_err);
+    };
 
     let res = install_plugin_from_file_with_repo(
         blobs,
         plugins_dir,
         &canonical,
         &downloaded,
-        Some(&validated_repo),
+        Some(&slug),
     );
     let _ = fs::remove_dir_all(&tmp_dir);
     res

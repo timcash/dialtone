@@ -1420,6 +1420,11 @@ async fn run_node(mut opts: CliOptions) -> Result<(), String> {
     let node_key = secret_key.clone();
     // Enforced at the QUIC handshake for every protocol, and for beats and deploys below.
     let live_allowlist = LiveAllowlist::new(&saved_cfg.allowlist);
+    let initial_cid = saved_cfg.active_channel_keys().map(|k| k.fingerprint());
+    let live_revoked = LiveAllowlist::new(&dialtone::channel_manifest::revoked_nodes_for_channel(
+        &dialtone::mesh::default_state_dir(),
+        initial_cid.as_deref(),
+    ));
     // On an open channel: NodeIds that sent a valid message, admitted to fetch, blobs, link.
     let members = LiveAllowlist::default();
     let memory_lookup = MemoryLookup::new();
@@ -1431,6 +1436,7 @@ async fn run_node(mut opts: CliOptions) -> Result<(), String> {
         .hooks(
             AllowlistHook::new(live_allowlist.clone())
                 .with_members(members.clone())
+                .with_revoked(live_revoked.clone())
                 .with_gossip_connections(gossip_conns.clone()),
         )
         .bind()
@@ -1522,6 +1528,7 @@ async fn run_node(mut opts: CliOptions) -> Result<(), String> {
         if let Ok(mut st) = st_arc.lock() {
             st.node_key = Some(node_key.clone());
             st.policy_guard = Some(policy_guard.clone());
+            st.live_revoked = live_revoked.clone();
             if let Some(ref keys) = active_keys {
                 let cid = keys.fingerprint();
                 let _ = dialtone::channel_manifest::ensure_channel_local_meta(
@@ -1811,6 +1818,7 @@ async fn run_node(mut opts: CliOptions) -> Result<(), String> {
         blobs: blobs.clone(),
         allowlist: live_allowlist.clone(),
         members,
+        revoked: live_revoked.clone(),
         blobs_proto,
         state: shared_state.clone(),
         net: shared_state
@@ -2294,7 +2302,7 @@ async fn main() {
                                     repo_slug,
                                 )
                             } else {
-                                dialtone::plugin::install_builtin_plugin(&blobs, &plugins_dir, name)
+                                dialtone::plugin::install_plugin_default(&blobs, &plugins_dir, name)
                             };
                             blobs.close().await;
                             let manifest = res?;
@@ -3380,6 +3388,88 @@ async fn main() {
                                     manifest.channel_id,
                                     manifest.seq,
                                     manifest.allowed_plugins.join(", ")
+                                );
+                            }
+                            Ok(())
+                        }
+                        "revoke" => {
+                            let target_node = opts
+                                .channel_target
+                                .as_deref()
+                                .ok_or("usage: dialtone channel manifest revoke <node_id>")?;
+                            let mut manifest =
+                                dialtone::channel_manifest::load_channel_manifest(
+                                    &state_dir,
+                                    &target_cid,
+                                )?
+                                .ok_or_else(|| {
+                                    format!(
+                                        "channel '{target_cid}' has no manifest yet; run 'dialtone channel manifest init'"
+                                    )
+                                })?;
+                            let admin_key = dialtone::channel_manifest::load_channel_admin_key(
+                                &state_dir,
+                                &target_cid,
+                            )?;
+                            manifest.revoke_node(target_node, &admin_key)?;
+                            dialtone::channel_manifest::save_channel_manifest(
+                                &state_dir,
+                                &manifest,
+                            )?;
+                            broadcast_to_daemon(&manifest);
+                            if opts.json {
+                                println!(
+                                    "{}",
+                                    serde_json::to_string_pretty(&manifest).unwrap_or_default()
+                                );
+                            } else {
+                                println!(
+                                    "revoked node '{}' on '{}' (seq={}, revoked={})",
+                                    target_node,
+                                    manifest.channel_id,
+                                    manifest.seq,
+                                    manifest.revoked_nodes.len()
+                                );
+                            }
+                            Ok(())
+                        }
+                        "unrevoke" => {
+                            let target_node = opts
+                                .channel_target
+                                .as_deref()
+                                .ok_or("usage: dialtone channel manifest unrevoke <node_id>")?;
+                            let mut manifest =
+                                dialtone::channel_manifest::load_channel_manifest(
+                                    &state_dir,
+                                    &target_cid,
+                                )?
+                                .ok_or_else(|| {
+                                    format!(
+                                        "channel '{target_cid}' has no manifest yet; run 'dialtone channel manifest init'"
+                                    )
+                                })?;
+                            let admin_key = dialtone::channel_manifest::load_channel_admin_key(
+                                &state_dir,
+                                &target_cid,
+                            )?;
+                            manifest.unrevoke_node(target_node, &admin_key)?;
+                            dialtone::channel_manifest::save_channel_manifest(
+                                &state_dir,
+                                &manifest,
+                            )?;
+                            broadcast_to_daemon(&manifest);
+                            if opts.json {
+                                println!(
+                                    "{}",
+                                    serde_json::to_string_pretty(&manifest).unwrap_or_default()
+                                );
+                            } else {
+                                println!(
+                                    "unrevoked node '{}' on '{}' (seq={}, revoked={})",
+                                    target_node,
+                                    manifest.channel_id,
+                                    manifest.seq,
+                                    manifest.revoked_nodes.len()
                                 );
                             }
                             Ok(())

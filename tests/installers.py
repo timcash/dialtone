@@ -397,7 +397,7 @@ class Installers(unittest.TestCase):
 
     def to_fixture(self, command):
         # Point an exact documented command at the fixture copy of the script.
-        source_url = f"https://raw.githubusercontent.com/timcash/dialtone/main/{self.script_name}"
+        source_url = f"https://dialtone.earth/{self.script_name}"
         self.assertEqual(command.count(source_url), 1, command)
         self.assertNotIn("\n", command.strip())
         return command.replace(source_url, f"http://127.0.0.1:{self.server.server_port}/bootstrap/{self.script_name}")
@@ -486,7 +486,7 @@ class Installers(unittest.TestCase):
         m = re.search(r"Installed (v[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9][A-Za-z0-9.-]*)?) to ", output)
         self.assertIsNotNone(m, output)
         resolved = m.group(1)
-        url = f"https://github.com/timcash/dialtone/releases/download/{resolved}/{self.asset}.sha256"
+        url = f"https://dialtone.earth/releases/dialtone/download/{resolved}/{self.asset}.sha256"
         with urllib.request.urlopen(url, timeout=60) as response:
             record = response.read().decode("ascii")
         self.assertEqual(record, f"{hashlib.sha256(self.installed.read_bytes()).hexdigest()}  {self.asset}\n")

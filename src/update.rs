@@ -33,7 +33,7 @@ use sha2::{Digest, Sha256};
 /// The public key releases are signed with (`./dialtone.sh release pubkey`).
 const RELEASE_PUBLIC_KEY: &str = "56a08fa0ae8a8a9601e2725b891af2d9dbba7598e80121b7074613b2a6c5e473";
 /// Where releases are published; `DIALTONE_RELEASE_URL` points elsewhere (a mirror, a test).
-pub const DEFAULT_RELEASES_URL: &str = "https://github.com/timcash/dialtone/releases";
+pub const DEFAULT_RELEASES_URL: &str = "https://dialtone.earth/releases/dialtone";
 pub const MANIFEST_NAME: &str = "dialtone-release.json";
 pub const MANIFEST_SCHEMA: &str = "dialtone.release.v1";
 /// The exit code a node stops with to have its service start the binary now at its path.
@@ -621,12 +621,25 @@ pub fn http_client() -> Result<reqwest::Client, String> {
 }
 
 pub fn releases_url() -> String {
-    std::env::var("DIALTONE_RELEASE_URL")
-        .ok()
-        .filter(|u| !u.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_RELEASES_URL.to_string())
-        .trim_end_matches('/')
-        .to_string()
+    if let Ok(explicit) = std::env::var("DIALTONE_RELEASE_URL") {
+        let trimmed = explicit.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if let Ok(channel) = std::env::var("DIALTONE_UPDATE_CHANNEL") {
+        let ch = channel.trim().to_ascii_lowercase();
+        if !ch.is_empty()
+            && ch != "latest"
+            && ch.len() <= 32
+            && ch
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return format!("{DEFAULT_RELEASES_URL}/channel/{ch}");
+        }
+    }
+    DEFAULT_RELEASES_URL.to_string()
 }
 
 async fn get_bytes(
@@ -779,7 +792,8 @@ fn plugin_repo_releases_url(repo: &str) -> String {
             }
         }
     }
-    format!("https://github.com/{repo}/releases")
+    let slug = crate::plugin::plugin_repo_slug(repo);
+    format!("https://dialtone.earth/releases/{slug}")
 }
 
 /// Parse a `sha256sum`-format file (`<64-hex>  <filename>` or bare `<64-hex>`) for `asset_name`.

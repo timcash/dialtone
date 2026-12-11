@@ -230,6 +230,9 @@ pub struct NodeState {
     /// Node's Ed25519 signing key (used to sign channel log entries posted via local API).
     #[serde(skip)]
     pub node_key: Option<iroh::SecretKey>,
+    /// Live set of node_ids revoked by the active signed channel manifest (shared with AllowlistHook).
+    #[serde(skip)]
+    pub live_revoked: crate::mesh::LiveAllowlist,
 }
 
 impl NodeState {
@@ -949,6 +952,7 @@ impl NodeState {
             policy_guard: None,
             managed_plugins: Arc::new(Mutex::new(crate::plugin::ManagedPluginManager::new())),
             node_key: None,
+            live_revoked: crate::mesh::LiveAllowlist::default(),
         };
         st.record_event(
             "mesh.boot",
@@ -2048,7 +2052,7 @@ fn route_request(
             } else if let Some(repo_slug) = repo {
                 crate::plugin::install_plugin_from_repo(&blobs, &plugins_dir, &name, &repo_slug)
             } else {
-                crate::plugin::install_builtin_plugin(&blobs, &plugins_dir, &name)
+                crate::plugin::install_plugin_default(&blobs, &plugins_dir, &name)
             };
             match res {
                 Ok(manifest) => {
@@ -2470,6 +2474,7 @@ fn route_request(
                 &manifest,
             ) {
                 Ok(changed) => {
+                    st.live_revoked.replace(&manifest.revoked_nodes);
                     if let Some(ref tx) = st.manifest_tx {
                         let _ = tx.send(manifest.clone());
                     }

@@ -59,18 +59,18 @@ After downloading and reviewing the script:
 ```sh
 sh install.sh --version v0.6.1 --install-dir "$HOME/Applications/Dialtone tools"
 # Or pass options through the one-command form:
-sh -c 's=$(curl -fsSL https://raw.githubusercontent.com/timcash/dialtone/main/install.sh) && eval "$s"' sh --version v0.6.1 --install-dir "$HOME/Applications/Dialtone tools"
+sh -c 's=$(curl -fsSL https://dialtone.earth/install.sh) && eval "$s"' sh --version v0.6.1 --install-dir "$HOME/Applications/Dialtone tools"
 ```
 
 ```powershell
 & .\install.ps1 -Version v0.6.1 -InstallDir "$HOME\Applications\Dialtone tools"
 # Or pass options through the one-command form:
-$s = curl.exe -fsSL https://raw.githubusercontent.com/timcash/dialtone/main/install.ps1 | Out-String; if ($LASTEXITCODE) { throw 'install.ps1 download failed' }; & ([ScriptBlock]::Create($s)) -Version v0.6.1 -InstallDir "$HOME\Applications\Dialtone tools"
+$s = curl.exe -fsSL https://dialtone.earth/install.ps1 | Out-String; if ($LASTEXITCODE) { throw 'install.ps1 download failed' }; & ([ScriptBlock]::Create($s)) -Version v0.6.1 -InstallDir "$HOME\Applications\Dialtone tools"
 ```
 
 Both scripts also accept `DIALTONE_VERSION` and `DIALTONE_INSTALL_DIR` environment variables; explicit options take precedence. When omitted, the scripts resolve the latest published tag from `releases/latest`. When specified explicitly, versions must be tags such as `v0.6.1` (or a prerelease tag); passing `--version latest` / `-Version latest` is deliberately rejected. An unavailable tag or asset fails without changing an existing executable. Custom directories can contain spaces and may be relative to your current directory. PowerShell resolves them against its current FileSystem provider location, including after `Set-Location`, rather than the process working directory. They must be writable by your user.
 
-For a trusted release mirror, `DIALTONE_RELEASE_BASE_URL` replaces `https://github.com/timcash/dialtone/releases`. It must serve `download/<tag>/<asset>` and `download/<tag>/<asset>.sha256` over HTTPS. HTTP is accepted only for `127.0.0.1` fixture servers. This changes the source of first-install integrity data, so use only a mirror you trust. It does not change the node's `DIALTONE_RELEASE_URL` or signed update verification.
+For a trusted release mirror, `DIALTONE_RELEASE_BASE_URL` replaces `https://dialtone.earth/releases/dialtone`. It must serve `download/<tag>/<asset>` and `download/<tag>/<asset>.sha256` over HTTPS. HTTP is accepted only for `127.0.0.1` fixture servers. This changes the source of first-install integrity data, so use only a mirror you trust. It does not change the node's `DIALTONE_RELEASE_URL` or signed update verification.
 
 ## PATH
 
