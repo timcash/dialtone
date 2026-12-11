@@ -47,6 +47,12 @@ impl Releases {
     /// Publish this build as release `version` (with `marker` at its end) as the latest
     /// release; returns its SHA-256.
     fn publish(&self, version: &str, marker: &str) -> String {
+        self.publish_with_extras(version, marker, &[])
+    }
+
+    /// Publish this build plus optional extra signed assets (e.g. plugin binaries) as release
+    /// `version`; returns the main binary's SHA-256.
+    fn publish_with_extras(&self, version: &str, marker: &str, extras: &[(&str, &[u8])]) -> String {
         let asset = own_asset().expect("a release target");
         let mut bytes = fs::read(BIN).unwrap();
         bytes.extend_from_slice(format!("\ndialtone test release v{version} {marker}").as_bytes());
@@ -54,15 +60,25 @@ impl Releases {
         let dir = self.root.join(format!("download/v{version}"));
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join(asset), &bytes).unwrap();
+        let mut assets = vec![json!({
+            "name": asset,
+            "sha256": sha,
+            "blake3": iroh_blobs::Hash::new(&bytes).to_hex(),
+            "size": bytes.len(),
+        })];
+        for (extra_name, extra_bytes) in extras {
+            fs::write(dir.join(extra_name), extra_bytes).unwrap();
+            assets.push(json!({
+                "name": extra_name,
+                "sha256": sha256_hex(extra_bytes),
+                "blake3": iroh_blobs::Hash::new(extra_bytes).to_hex(),
+                "size": extra_bytes.len(),
+            }));
+        }
         let manifest = json!({
             "schema": MANIFEST_SCHEMA,
             "version": version,
-            "assets": [{
-                "name": asset,
-                "sha256": sha,
-                "blake3": iroh_blobs::Hash::new(&bytes).to_hex(),
-                "size": bytes.len(),
-            }],
+            "assets": assets,
         })
         .to_string();
         let sig = hex::encode(self.key.sign(manifest.as_bytes()).to_bytes());
@@ -238,6 +254,13 @@ fn is_bad(state: &Path, version: &str) -> bool {
 
 fn committed(state: &Path) -> String {
     update_state(state)["committed"]["version"]
+        .as_str()
+        .unwrap_or("")
+        .to_string()
+}
+
+fn plugins_updated_for(state: &Path) -> String {
+    update_state(state)["plugins_updated_for"]
         .as_str()
         .unwrap_or("")
         .to_string()
@@ -568,4 +591,224 @@ fn a_node_without_a_service_restarts_itself() {
         "n-a did not restart itself:\n{text}"
     );
     println!("    6. With no service, the node restarted itself into a healthy release");
+}
+
+fn fake_plugin_binary(tag: &str) -> Vec<u8> {
+    let mut bytes = if cfg!(windows) {
+        b"MZ\x90\x00\x03\x00\x00\x00".to_vec()
+    } else {
+        b"\x7fELF\x02\x01\x01\x00".to_vec()
+    };
+    bytes.extend_from_slice(tag.as_bytes());
+    bytes
+}
+
+fn seed_plugin_binary(
+    blobs: &dialtone::blob::Blobs,
+    plugins_dir: &Path,
+    name: &str,
+    version: &str,
+    bytes: &[u8],
+) -> dialtone::plugin::PluginManifest {
+    fs::create_dir_all(plugins_dir).unwrap();
+    let tmp = plugins_dir.join(format!(".seed-{name}.bin"));
+    fs::write(&tmp, bytes).unwrap();
+    let mut manifest =
+        dialtone::plugin::install_plugin_from_file(blobs, plugins_dir, name, &tmp).unwrap();
+    let _ = fs::remove_file(&tmp);
+    manifest.version = version.to_string();
+    fs::write(
+        plugins_dir.join(name).join("manifest.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    manifest
+}
+
+#[test]
+#[cfg_attr(target_os = "macos", ignore = "test releases are unsigned copies")]
+fn plugin_autoupdate_runs_only_after_healthy_main_and_not_after_rollback() {
+    let t = TempDir::new("update-plugins");
+    let releases = Releases::new(t.join("releases"));
+    let url = serve(releases.root.clone());
+    let key = releases.public_key();
+    let state = t.join("u-p");
+    let exe = install(&state);
+    let original = sha_of(&exe);
+    let log = t.join("u-p.log");
+
+    // Configure subscribed channel "metal" with a signed manifest allowing logs, loop, shell,
+    // and uninstalled-agent (but NOT rogue).
+    let channel_keys = dialtone::mesh::derive_channel_keys_v2("metal", SECRET);
+    let cid = channel_keys.fingerprint();
+    let admin_key = iroh::SecretKey::generate();
+    let cm = dialtone::channel_manifest::ChannelManifest::new_signed(
+        &cid,
+        "metal",
+        &[
+            "logs".to_string(),
+            "loop".to_string(),
+            "shell".to_string(),
+            "uninstalled-agent".to_string(),
+        ],
+        &admin_key,
+    )
+    .unwrap();
+    dialtone::channel_manifest::save_channel_manifest(&state, &cm).unwrap();
+
+    // Seed installed plugins in the node's store before starting the daemon.
+    let store_dir = state.join("blobs");
+    let plugins_dir = state.join("plugins");
+    let blobs = dialtone::blob::Blobs::open_blocking(&store_dir).unwrap();
+    let mut shell_before =
+        dialtone::plugin::install_builtin_plugin(&blobs, &plugins_dir, "shell").unwrap();
+    shell_before.version = "0.5.5".to_string();
+    fs::write(
+        plugins_dir.join("shell").join("manifest.json"),
+        serde_json::to_vec_pretty(&shell_before).unwrap(),
+    )
+    .unwrap();
+    let logs_old = fake_plugin_binary("logs-v0.6.4");
+    let loop_cur = fake_plugin_binary("loop-v96.0.0-current");
+    let rogue_old = fake_plugin_binary("rogue-v0.1.0");
+    let logs_before = seed_plugin_binary(&blobs, &plugins_dir, "logs", "0.6.4", &logs_old);
+    let loop_before = seed_plugin_binary(&blobs, &plugins_dir, "loop", "96.0.0", &loop_cur);
+    let rogue_before = seed_plugin_binary(&blobs, &plugins_dir, "rogue", "0.1.0", &rogue_old);
+    blobs.close_blocking();
+
+    let _node = Service::start(
+        &exe,
+        &state,
+        &log,
+        18935,
+        &[
+            "up",
+            "--node",
+            "u-p",
+            "--listen",
+            "127.0.0.1:18935",
+            "--private-mesh",
+            "--quic-port",
+            "19535",
+            "--channel",
+            "metal",
+            "--secret",
+            SECRET,
+        ],
+        &node_env(&url, &key),
+    );
+    until_ok(60, "u-p API up", || get_json(18935, "/api/mesh").is_some());
+    let back_on_original = || sha_of(&exe) == original && get_json(18935, "/api/mesh").is_some();
+
+    let logs_asset = dialtone::plugin::plugin_asset_name("logs").unwrap();
+    let loop_asset = dialtone::plugin::plugin_asset_name("loop").unwrap();
+    let rogue_asset = dialtone::plugin::plugin_asset_name("rogue").unwrap();
+    let uninst_asset = dialtone::plugin::plugin_asset_name("uninstalled-agent").unwrap();
+
+    // 1. A bad main release that rolls back must NEVER update any plugin.
+    let logs_v95 = fake_plugin_binary("logs-v95.0.0-bad-main");
+    let rogue_v95 = fake_plugin_binary("rogue-v95.0.0-bad-main");
+    releases.publish_with_extras(
+        "95.0.0",
+        "DIALTONE-TEST-PANIC",
+        &[(&logs_asset, &logs_v95), (&rogue_asset, &rogue_v95)],
+    );
+    wait(240, "bad release v95.0.0 rolls back", &[&log], || {
+        is_bad(&state, "95.0.0")
+    });
+    wait(120, "original binary runs again", &[&log], back_on_original);
+    assert_eq!(plugins_updated_for(&state), "");
+    assert_eq!(
+        dialtone::plugin::load_plugin_manifest(&plugins_dir, "shell")
+            .unwrap()
+            .version,
+        "0.5.5"
+    );
+    assert_eq!(
+        dialtone::plugin::load_plugin_manifest(&plugins_dir, "logs").unwrap(),
+        logs_before
+    );
+    assert!(!dialtone::plugin::prev_manifest_path(&plugins_dir, "logs").exists());
+    assert!(!dialtone::plugin::prev_manifest_path(&plugins_dir, "shell").exists());
+
+    // 2. A healthy main release updates allowed behind plugins after commit, leaves up-to-date
+    //    and disallowed plugins untouched, and never installs uninstalled plugins.
+    let logs_v96 = fake_plugin_binary("logs-v96.0.0-healthy");
+    let loop_v96 = fake_plugin_binary("loop-v96.0.0-should-not-replace");
+    let rogue_v96 = fake_plugin_binary("rogue-v96.0.0-disallowed");
+    let uninst_v96 = fake_plugin_binary("uninstalled-agent-v96.0.0");
+    let good_main = releases.publish_with_extras(
+        "96.0.0",
+        "",
+        &[
+            (&logs_asset, &logs_v96),
+            (&loop_asset, &loop_v96),
+            (&rogue_asset, &rogue_v96),
+            (&uninst_asset, &uninst_v96),
+        ],
+    );
+    wait(240, "healthy main v96.0.0 is kept", &[&log], || {
+        committed(&state) == "96.0.0"
+    });
+    assert_eq!(sha_of(&exe), good_main);
+    wait(
+        120,
+        "post-healthy plugin auto-update completes for v96.0.0",
+        &[&log],
+        || plugins_updated_for(&state) == "96.0.0",
+    );
+
+    // shell (builtin-protocol) updated 0.5.5 -> 96.0.0 with previous manifest kept.
+    let shell_after = dialtone::plugin::load_plugin_manifest(&plugins_dir, "shell").unwrap();
+    assert_eq!(shell_after.version, "96.0.0");
+    assert!(dialtone::plugin::prev_manifest_path(&plugins_dir, "shell").is_file());
+
+    // logs (blob-binary) updated 0.6.4 -> 96.0.0, verified on disk, previous manifest kept.
+    let logs_after = dialtone::plugin::load_plugin_manifest(&plugins_dir, "logs").unwrap();
+    assert_eq!(logs_after.version, "96.0.0");
+    assert_eq!(logs_after.blob_digest, dialtone::blob::digest_of(&logs_v96));
+    assert!(dialtone::plugin::prev_manifest_path(&plugins_dir, "logs").is_file());
+    let resolved_logs = dialtone::plugin::resolve_plugin_binary(&plugins_dir, "logs").unwrap();
+    assert_eq!(resolved_logs.manifest.version, "96.0.0");
+
+    // loop (already 96.0.0) left completely untouched.
+    assert_eq!(
+        dialtone::plugin::load_plugin_manifest(&plugins_dir, "loop").unwrap(),
+        loop_before
+    );
+    assert!(!dialtone::plugin::prev_manifest_path(&plugins_dir, "loop").exists());
+
+    // rogue (not in allowed_plugins) skipped and left untouched.
+    assert_eq!(
+        dialtone::plugin::load_plugin_manifest(&plugins_dir, "rogue").unwrap(),
+        rogue_before
+    );
+    assert!(!dialtone::plugin::prev_manifest_path(&plugins_dir, "rogue").exists());
+
+    // uninstalled-agent (allowed, not installed) never installed.
+    assert!(dialtone::plugin::load_plugin_manifest(&plugins_dir, "uninstalled-agent").is_err());
+
+    // Verify unified log format lines for plugin auto-update decisions.
+    let log_text = fs::read_to_string(&log).unwrap_or_default();
+    let plugin_lines: Vec<&str> = log_text
+        .lines()
+        .filter(|l| l.contains("[plugin-update]"))
+        .collect();
+    assert!(
+        !plugin_lines.is_empty(),
+        "expected [plugin-update] lines in log:\n{log_text}"
+    );
+    for line in &plugin_lines {
+        let parts: Vec<&str> = line.splitn(4, ' ').collect();
+        assert_eq!(parts.len(), 4, "bad unified log format: {line:?}");
+        assert!(
+            matches!(parts[1], "DEBUG" | "INFO" | "WARN" | "ERROR"),
+            "bad level in {line:?}"
+        );
+        assert_eq!(
+            parts[2].split(':').count(),
+            3,
+            "expected file:func:line in {line:?}"
+        );
+    }
 }

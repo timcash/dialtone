@@ -741,7 +741,8 @@ fn install_copy(
         Err(err) => {
             dialtone::dt_error!(
                 "[deploy] could not pull '{}' from '{}': {err}",
-                program.name, deploy.node
+                program.name,
+                deploy.node
             );
             return;
         }
@@ -889,8 +890,14 @@ async fn update_actor(
     loop {
         let (signed, from) = tokio::select! {
             _ = ctx.cancel.cancelled() => return,
+            _ = update::healthy_commit_notify().notified() => {
+                share_own_binary(&ctx, &paths).await;
+                maybe_update_plugins(&ctx, &paths, client.as_ref()).await;
+                continue;
+            }
             _ = share_tick.tick() => {
                 share_own_binary(&ctx, &paths).await;
+                maybe_update_plugins(&ctx, &paths, client.as_ref()).await;
                 continue;
             }
             _ = tokio::time::sleep_until(next_check) => {
@@ -956,22 +963,8 @@ async fn consider_release(
         manifest.version
     );
     // Peers that run it on this OS and architecture hold the binary in their stores.
-    let own = ctx.node_id.clone();
-    let providers: Vec<EndpointId> = ctx
-        .with_state(|st| {
-            st.nodes
-                .iter()
-                .filter(|n| {
-                    n.node_id != own
-                        && n.version == manifest.version
-                        && n.os == std::env::consts::OS
-                        && n.arch == std::env::consts::ARCH
-                })
-                .filter_map(|n| n.node_id.parse().ok())
-                .collect()
-        })
-        .unwrap_or_default();
-    let bytes = match binary_from_peers(ctx, &asset, providers).await {
+    let providers = same_platform_providers(ctx, &manifest.version);
+    let bytes = match binary_from_peers(ctx, &asset, providers, UPDATE_PEER_FETCH).await {
         Ok(bytes) => {
             dialtone::dt_info!("[update] got {name} from peers");
             bytes
@@ -991,11 +984,29 @@ async fn consider_release(
     Ok(())
 }
 
+fn same_platform_providers(ctx: &Ctx, version: &str) -> Vec<EndpointId> {
+    let own = ctx.node_id.clone();
+    ctx.with_state(|st| {
+        st.nodes
+            .iter()
+            .filter(|n| {
+                n.node_id != own
+                    && n.version == version
+                    && n.os == std::env::consts::OS
+                    && n.arch == std::env::consts::ARCH
+            })
+            .filter_map(|n| n.node_id.parse().ok())
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
 /// The release binary from peers' stores, by its BLAKE3 hash, checked against its SHA-256.
 async fn binary_from_peers(
     ctx: &Ctx,
     asset: &update::Asset,
     providers: Vec<EndpointId>,
+    timeout: Duration,
 ) -> Result<Vec<u8>, String> {
     if providers.is_empty() {
         return Err("no peer runs it on this OS and architecture".into());
@@ -1008,17 +1019,82 @@ async fn binary_from_peers(
         .with_state(|st| st.store.clone())
         .flatten()
         .ok_or("no store")?;
-    tokio::time::timeout(
-        UPDATE_PEER_FETCH,
-        store.downloader.download(hash, providers),
-    )
-    .await
-    .map_err(|_| "timed out".to_string())?
-    .map_err(|e| e.to_string())?;
+    tokio::time::timeout(timeout, store.downloader.download(hash, providers))
+        .await
+        .map_err(|_| "timed out".to_string())?
+        .map_err(|e| e.to_string())?;
     store
         .blobs
         .adopt(hash, &format!("sha256:{}", asset.sha256))
         .await
+}
+
+/// After a main binary update has been verified healthy (`commit` cleared `trial` and set
+/// `pending_plugin_update`), check and update every already-installed plugin allowed by any
+/// subscribed channel on this node.
+async fn maybe_update_plugins(ctx: &Ctx, paths: &update::Paths, client: Option<&reqwest::Client>) {
+    let state = paths.load();
+    if state.trial.is_some() {
+        return;
+    }
+    let Some(target_version) = state.pending_plugin_update else {
+        return;
+    };
+    let active_cid = ctx.with_state(|st| st.active_channel_id()).flatten();
+    let plugins_dir = dialtone::plugin::plugins_dir_for_store(ctx.blobs.dir());
+    let fetch_asset = |manifest: update::Manifest, asset: update::Asset| async move {
+        let providers = same_platform_providers(ctx, &manifest.version);
+        match binary_from_peers(ctx, &asset, providers, Duration::from_secs(60)).await {
+            Ok(bytes) => Ok((bytes, format!("peers ({})", asset.name))),
+            Err(peer_err) => match client {
+                Some(http_client) => {
+                    let bytes = update::download_asset(http_client, &manifest, &asset).await?;
+                    Ok((bytes, format!("signed release ({})", asset.name)))
+                }
+                None => Err(format!("{} from peers: {peer_err}", asset.name)),
+            },
+        }
+    };
+
+    let report = update::auto_update_plugins_after_healthy_main(
+        paths,
+        &ctx.blobs,
+        &plugins_dir,
+        active_cid.as_deref(),
+        &target_version,
+        fetch_asset,
+        client,
+        None,
+    )
+    .await;
+
+    let mut fresh = paths.load();
+    if fresh.pending_plugin_update.as_deref() == Some(target_version.as_str()) {
+        fresh.pending_plugin_update = None;
+        fresh.plugins_updated_for = Some(target_version.clone());
+        if let Err(e) = paths.save(&fresh) {
+            dialtone::dt_warn!("[plugin-update] could not record completion in update.json: {e}");
+        }
+    }
+    ctx.with_state(|st| st.reconcile_managed_plugins());
+
+    let updated = report
+        .outcomes
+        .iter()
+        .filter(|o| matches!(o, update::PluginUpdateOutcome::Updated { .. }))
+        .count();
+    let failed = report
+        .outcomes
+        .iter()
+        .filter(|o| matches!(o, update::PluginUpdateOutcome::FailedRolledBack { .. }))
+        .count();
+    dialtone::dt_info!(
+        "[plugin-update] finished post-healthy check for v{}: {} updated, {} failed/rolled back, {} total checked",
+        report.target_version,
+        updated,
+        failed,
+        report.outcomes.len()
+    );
 }
 
 /// Keep the release binary this node runs in its store, so peers on the same OS and
@@ -1459,7 +1535,9 @@ impl Mesh {
                 self.events_sender = Some(sender);
                 self.events_receiver = Some(receiver);
             }
-            Err(err) => dialtone::dt_warn!("[gossip-err] could not subscribe to the events topic: {err}"),
+            Err(err) => {
+                dialtone::dt_warn!("[gossip-err] could not subscribe to the events topic: {err}")
+            }
         }
     }
 
@@ -1477,7 +1555,9 @@ impl Mesh {
                 self.log_receiver = Some(receiver);
             }
             Err(err) => {
-                dialtone::dt_warn!("[gossip-err] could not subscribe to the channel log topic: {err}")
+                dialtone::dt_warn!(
+                    "[gossip-err] could not subscribe to the channel log topic: {err}"
+                )
             }
         }
     }
@@ -1846,7 +1926,8 @@ impl Mesh {
         if current_ip != self.local_ipv4 {
             dialtone::dt_info!(
                 "[net] local IPv4 changed ({:?} -> {:?}); refreshing endpoint network state",
-                self.local_ipv4, current_ip
+                self.local_ipv4,
+                current_ip
             );
             self.local_ipv4 = current_ip;
             self.ctx.endpoint.network_change().await;
@@ -2402,7 +2483,8 @@ impl Mesh {
             Err(reason) => {
                 dialtone::dt_warn!(
                     "[gossip-auth-reject] dropped gossip payload on channel '{}': {}",
-                    self.channel, reason
+                    self.channel,
+                    reason
                 );
                 return Err(Rejected::Invalid);
             }

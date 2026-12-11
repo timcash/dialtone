@@ -121,7 +121,19 @@ fn manifest_path(plugins_dir: &Path, name: &str) -> PathBuf {
     plugins_dir.join(name).join("manifest.json")
 }
 
+/// Backup of the previous plugin manifest, kept so a failed plugin update can roll back.
+pub fn prev_manifest_path(plugins_dir: &Path, name: &str) -> PathBuf {
+    plugins_dir.join(name).join("manifest.prev.json")
+}
+
 pub fn builtin_plugin_bundle(name: &str) -> Result<(String, String, Vec<String>, Vec<u8>), String> {
+    builtin_plugin_bundle_for_version(name, crate::update::running_version())
+}
+
+pub fn builtin_plugin_bundle_for_version(
+    name: &str,
+    version: &str,
+) -> Result<(String, String, Vec<String>, Vec<u8>), String> {
     let canonical = validate_plugin_name(name)?;
     match canonical.as_str() {
         SHELL_PLUGIN_NAME => {
@@ -132,7 +144,7 @@ pub fn builtin_plugin_bundle(name: &str) -> Result<(String, String, Vec<String>,
             let bundle = BuiltinPluginBundle {
                 schema: PLUGIN_MANIFEST_SCHEMA.to_string(),
                 name: canonical,
-                version: env!("CARGO_PKG_VERSION").to_string(),
+                version: version.trim().to_string(),
                 kind: "builtin-protocol".to_string(),
                 description: description.clone(),
                 protocols: protocols.clone(),
@@ -323,6 +335,29 @@ pub fn plugin_asset_name(name: &str) -> Result<String, String> {
         }
     };
     Ok(format!("dialtone-{canonical}-{suffix}"))
+}
+
+/// Release asset name candidates for `name` on the current platform: the canonical Rust naming
+/// (`plugin_asset_name`) followed by the Go `GOOS-GOARCH` naming used by Go-built plugins
+/// (e.g. `dialtone-logs-windows-amd64.exe`, `dialtone-agent-darwin-arm64`).
+pub fn plugin_asset_candidates(name: &str) -> Result<Vec<String>, String> {
+    let canonical = validate_plugin_name(name)?;
+    let primary = plugin_asset_name(&canonical)?;
+    let go_suffix = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "x86_64") => Some("windows-amd64.exe"),
+        ("macos", "aarch64") => Some("darwin-arm64"),
+        ("linux", "x86_64") => Some("linux-amd64"),
+        ("linux", "aarch64") => Some("linux-arm64"),
+        _ => None,
+    };
+    let mut out = vec![primary];
+    if let Some(s) = go_suffix {
+        let alt = format!("dialtone-{canonical}-{s}");
+        if !out.contains(&alt) {
+            out.push(alt);
+        }
+    }
+    Ok(out)
 }
 
 /// Download a standalone plugin binary from its own GitHub repository (`owner/repo`),
@@ -587,18 +622,217 @@ fn inspect_bundle_metadata(name: &str, bytes: &[u8]) -> (String, String, Vec<Str
     )
 }
 
-fn write_manifest(plugins_dir: &Path, manifest: &PluginManifest) -> Result<(), String> {
-    let dir = plugins_dir.join(&manifest.name);
-    fs::create_dir_all(&dir).map_err(|e| format!("create plugin dir {}: {e}", dir.display()))?;
+fn write_manifest_at(path: &Path, manifest: &PluginManifest) -> Result<(), String> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| format!("invalid manifest path {}", path.display()))?;
+    fs::create_dir_all(dir).map_err(|e| format!("create plugin dir {}: {e}", dir.display()))?;
     let body = serde_json::to_vec_pretty(manifest)
         .map_err(|e| format!("serialize plugin manifest: {e}"))?;
-    let path = manifest_path(plugins_dir, &manifest.name);
-    let tmp = dir.join(format!("manifest.json.tmp.{}", std::process::id()));
+    let fname = path
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "manifest.json".to_string());
+    let tmp = dir.join(format!("{fname}.tmp.{}", std::process::id()));
     fs::write(&tmp, body).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    fs::rename(&tmp, &path).map_err(|e| {
+    fs::rename(&tmp, path).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("install manifest {}: {e}", path.display())
     })
+}
+
+fn write_manifest(plugins_dir: &Path, manifest: &PluginManifest) -> Result<(), String> {
+    write_manifest_at(&manifest_path(plugins_dir, &manifest.name), manifest)
+}
+
+/// Restore `<plugins_dir>/<name>/manifest.prev.json` back to `manifest.json`.
+pub fn rollback_installed_plugin(plugins_dir: &Path, name: &str) -> Result<PluginManifest, String> {
+    let canonical = validate_plugin_name(name)?;
+    let prev_path = prev_manifest_path(plugins_dir, &canonical);
+    let raw = fs::read_to_string(&prev_path).map_err(|e| {
+        format!(
+            "no previous plugin manifest for '{canonical}' at {}: {e}",
+            prev_path.display()
+        )
+    })?;
+    let prev: PluginManifest = serde_json::from_str(&raw).map_err(|e| {
+        format!(
+            "corrupt previous plugin manifest {}: {e}",
+            prev_path.display()
+        )
+    })?;
+    if prev.schema != PLUGIN_MANIFEST_SCHEMA || prev.name != canonical {
+        return Err(format!(
+            "previous plugin manifest mismatch for '{canonical}' at {}",
+            prev_path.display()
+        ));
+    }
+    write_manifest(plugins_dir, &prev)?;
+    Ok(prev)
+}
+
+/// Parameters for verifying and atomically updating an already-installed plugin with rollback.
+pub struct PluginUpdatePayload<'a> {
+    pub target_version: &'a str,
+    pub bytes: &'a [u8],
+    pub expected_sha256: Option<&'a str>,
+    pub expected_blake3: Option<&'a str>,
+    pub expected_size: Option<u64>,
+    pub source_repo: Option<String>,
+}
+
+/// Optional post-install verification callback invoked after writing the updated plugin
+/// manifest and staging its binary, before finalizing the update. Returning `Err` triggers
+/// an immediate rollback to the previous plugin manifest.
+pub type PluginVerifyHook<'a> =
+    &'a (dyn Fn(&PluginManifest, Option<&Path>) -> Result<(), String> + Sync);
+
+/// Atomically update an already-installed plugin from verified `payload` bytes, preserving the
+/// previous plugin manifest (`manifest.prev.json`), previous blob, and previous binary on disk.
+/// If staging, manifest installation, integrity verification, or `verify_hook` fails, the plugin
+/// is immediately rolled back to `current` and the error is returned.
+pub fn update_installed_plugin_from_bytes(
+    blobs: &Blobs,
+    plugins_dir: &Path,
+    current: &PluginManifest,
+    payload: &PluginUpdatePayload<'_>,
+    verify_hook: Option<PluginVerifyHook<'_>>,
+) -> Result<PluginManifest, String> {
+    let canonical = validate_plugin_name(&current.name)?;
+    let bytes = payload.bytes;
+    if bytes.is_empty() || bytes.len() > MAX_PLUGIN_BYTES {
+        return Err(format!(
+            "plugin '{canonical}' update size {} bytes is out of bounds (1..={MAX_PLUGIN_BYTES})",
+            bytes.len()
+        ));
+    }
+    if let Some(exp_size) = payload.expected_size {
+        if bytes.len() as u64 != exp_size {
+            return Err(format!(
+                "plugin '{canonical}' update size mismatch: expected {exp_size}, observed {}",
+                bytes.len()
+            ));
+        }
+    }
+    let observed_digest = digest_of(bytes);
+    if let Some(exp_sha) = payload.expected_sha256 {
+        let expected_digest = normalize_digest(exp_sha)?;
+        if observed_digest != expected_digest {
+            return Err(format!(
+                "plugin '{canonical}' update SHA-256 mismatch: expected {expected_digest}, observed {observed_digest}"
+            ));
+        }
+    }
+    let observed_blake3 = iroh_blobs::Hash::new(bytes).to_hex().to_string();
+    if let Some(exp_b3) = payload.expected_blake3 {
+        let exp_clean = exp_b3.trim().to_ascii_lowercase();
+        if !exp_clean.is_empty() && observed_blake3 != exp_clean {
+            return Err(format!(
+                "plugin '{canonical}' update BLAKE3 mismatch: expected {exp_clean}, observed {observed_blake3}"
+            ));
+        }
+    }
+
+    let (kind, description, protocols) = inspect_bundle_metadata(&canonical, bytes);
+    if current.kind == "blob-binary" && kind != "blob-binary" {
+        return Err(format!(
+            "plugin '{canonical}' update payload is not a valid executable binary (detected kind='{kind}')"
+        ));
+    }
+    if current.kind == "builtin-protocol" && kind != "builtin-protocol" {
+        return Err(format!(
+            "plugin '{canonical}' update payload is not a builtin-protocol bundle (detected kind='{kind}')"
+        ));
+    }
+
+    // Preserve the previous plugin manifest before mutating anything.
+    let prev_path = prev_manifest_path(plugins_dir, &canonical);
+    write_manifest_at(&prev_path, current)?;
+
+    let old_staged = if current.kind == "blob-binary" {
+        Some(staged_plugin_binary_path(plugins_dir, current).1)
+    } else {
+        None
+    };
+
+    // Store the new blob in iroh-blobs (verifying SHA-256 on put).
+    let (digest, hash) = {
+        let blobs = blobs.clone();
+        let bytes_owned = bytes.to_vec();
+        let expected_owned = observed_digest.clone();
+        if tokio::runtime::Handle::try_current().is_ok() {
+            std::thread::spawn(move || {
+                futures_lite::future::block_on(blobs.put(&bytes_owned, Some(&expected_owned)))
+            })
+            .join()
+            .map_err(|_| "plugin blob update thread panicked".to_string())??
+        } else {
+            futures_lite::future::block_on(blobs.put(&bytes_owned, Some(&expected_owned)))?
+        }
+    };
+
+    let mut new_manifest = PluginManifest {
+        schema: PLUGIN_MANIFEST_SCHEMA.to_string(),
+        name: canonical.clone(),
+        version: payload.target_version.trim().to_string(),
+        kind,
+        description,
+        protocols,
+        blob_digest: digest,
+        blake3_hash: hash.to_string(),
+        bytes: bytes.len() as u64,
+        entrypoint: None,
+        ticket_uri: None,
+        source_repo: payload
+            .source_repo
+            .clone()
+            .or_else(|| current.source_repo.clone()),
+        installed_at_unix: now_unix(),
+    };
+
+    let mut new_staged: Option<PathBuf> = None;
+    let apply_res: Result<(), String> = (|| {
+        if new_manifest.kind == "blob-binary" {
+            let staged_path = stage_plugin_binary_bytes(plugins_dir, &new_manifest, bytes)?;
+            let short_hex = new_manifest
+                .blob_digest
+                .strip_prefix("sha256:")
+                .unwrap_or(&new_manifest.blob_digest);
+            let short = &short_hex[..short_hex.len().min(12)];
+            let ext = if cfg!(windows) { ".exe" } else { "" };
+            // Set content-addressed entrypoint so any older fixed-path binary in the plugin dir
+            // never shadows the updated binary and stays intact for rollback.
+            new_manifest.entrypoint = Some(format!("bin/dialtone-{canonical}-{short}{ext}"));
+            new_staged = Some(staged_path);
+        }
+        write_manifest(plugins_dir, &new_manifest)?;
+        verify_installed_plugin(blobs, plugins_dir, &canonical)?;
+        if new_manifest.kind == "blob-binary" {
+            resolve_plugin_binary(plugins_dir, &canonical).map_err(|e| e.to_string())?;
+        }
+        if let Some(hook) = verify_hook {
+            hook(&new_manifest, new_staged.as_deref())?;
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = apply_res {
+        // Roll back to previous manifest and remove any failed newly staged binary.
+        if let Err(rb_err) = rollback_installed_plugin(plugins_dir, &canonical) {
+            let _ = write_manifest(plugins_dir, current);
+            crate::dt_warn!(
+                "[plugin-update] rollback helper for '{canonical}' fell back to in-memory manifest: {rb_err}"
+            );
+        }
+        if let Some(ref staged) = new_staged {
+            if old_staged.as_deref() != Some(staged.as_path()) {
+                let _ = fs::remove_file(staged);
+            }
+        }
+        return Err(err);
+    }
+
+    Ok(new_manifest)
 }
 
 pub fn load_plugin_manifest(plugins_dir: &Path, name: &str) -> Result<PluginManifest, String> {

@@ -744,6 +744,166 @@ impl ChannelPolicyGuard {
     }
 }
 
+/// Discover all channel IDs this node is subscribed to: the active channel (from argument
+/// or `<state_dir>/config.json`) plus every valid channel directory under
+/// `<state_dir>/channels/<channel_id>/` containing `config.json` or `manifest.json`.
+pub fn subscribed_channel_ids(state_dir: &Path, active_channel_id: Option<&str>) -> Vec<String> {
+    let mut ordered_ids: Vec<String> = Vec::new();
+    let active = is_configured_channel_id(active_channel_id).or_else(|| {
+        let cfg = crate::mesh::try_load_mesh_config(&state_dir.join("config.json")).ok()?;
+        cfg.active_channel_keys()
+            .map(|k| k.fingerprint())
+            .or_else(|| is_configured_channel_id(Some(&cfg.channel_fingerprint)))
+    });
+    if let Some(cid) = active {
+        if validate_channel_id(&cid).is_ok() {
+            ordered_ids.push(cid);
+        }
+    }
+    let channels_root = state_dir.join("channels");
+    if let Ok(entries) = fs::read_dir(&channels_root) {
+        let mut extra: Vec<String> = entries
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .filter_map(|e| {
+                let id = e.file_name().to_string_lossy().to_string();
+                let p = e.path();
+                if validate_channel_id(&id).is_ok()
+                    && (p.join("config.json").is_file() || p.join("manifest.json").is_file())
+                {
+                    Some(id)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        extra.sort();
+        for id in extra {
+            if !ordered_ids.iter().any(|x| x.eq_ignore_ascii_case(&id)) {
+                ordered_ids.push(id);
+            }
+        }
+    }
+    ordered_ids
+}
+
+/// Aggregated verified `allowed_plugins` policy across all channels a node is subscribed to.
+/// Only manifests that parse and pass `verify_for_channel` contribute allowed plugins.
+#[derive(Clone, Debug, Default)]
+pub struct SubscribedChannelPolicies {
+    pub subscribed_channels: Vec<String>,
+    /// Canonical plugin name -> verified channel manifests that include it in `allowed_plugins`.
+    pub allowed_plugins: BTreeMap<String, Vec<ChannelManifest>>,
+    /// Subscribed channels whose manifest was missing, unreadable, or failed signature checks.
+    pub skipped_channels: Vec<(String, String)>,
+}
+
+impl SubscribedChannelPolicies {
+    pub fn allows_plugin(&self, plugin_name: &str) -> bool {
+        let Ok(canonical) = validate_plugin_name(plugin_name) else {
+            return false;
+        };
+        self.allowed_plugins.contains_key(&canonical)
+    }
+
+    pub fn allowing_channels(&self, plugin_name: &str) -> Vec<&str> {
+        let Ok(canonical) = validate_plugin_name(plugin_name) else {
+            return Vec::new();
+        };
+        self.allowed_plugins
+            .get(&canonical)
+            .map(|list| list.iter().map(|m| m.channel_id.as_str()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Enforce `plugin_constraints` across every verified subscribed channel manifest that
+    /// allows `plugin_name`. Fails closed if no subscribed channel allows `plugin_name`.
+    pub fn check_constraints(
+        &self,
+        plugin_name: &str,
+        version: Option<&str>,
+        blob_digest: Option<&str>,
+    ) -> Result<(), String> {
+        let canonical = validate_plugin_name(plugin_name)?;
+        let Some(manifests) = self.allowed_plugins.get(&canonical) else {
+            return Err(format!(
+                "plugin '{canonical}' is not in allowed_plugins of any subscribed channel"
+            ));
+        };
+        for manifest in manifests {
+            manifest.check_plugin_constraints(&canonical, version, blob_digest)?;
+        }
+        Ok(())
+    }
+
+    /// Return a pinned SHA-256 digest (if any) from a verified allowing channel manifest for the
+    /// current platform (`blob_digests[os-arch]` or `blob_digest`).
+    pub fn pinned_digest(&self, plugin_name: &str) -> Option<String> {
+        let canonical = validate_plugin_name(plugin_name).ok()?;
+        let manifests = self.allowed_plugins.get(&canonical)?;
+        let platform_key = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+        for manifest in manifests {
+            if let Some(c) = manifest.plugin_constraints.get(&canonical) {
+                if let Some(d) = c.blob_digests.get(&platform_key) {
+                    if let Ok(norm) = normalize_digest(d) {
+                        return Some(norm);
+                    }
+                }
+                if let Some(ref d) = c.blob_digest {
+                    if let Ok(norm) = normalize_digest(d) {
+                        return Some(norm);
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Load and verify signed manifests for every channel this node is subscribed to.
+/// Channels with missing, malformed, or tampered manifests are recorded in `skipped_channels`
+/// and grant zero plugin permissions (fail-closed for auto-update).
+pub fn load_subscribed_channel_policies(
+    state_dir: &Path,
+    active_channel_id: Option<&str>,
+) -> SubscribedChannelPolicies {
+    let subscribed_channels = subscribed_channel_ids(state_dir, active_channel_id);
+    let mut allowed_plugins: BTreeMap<String, Vec<ChannelManifest>> = BTreeMap::new();
+    let mut skipped_channels: Vec<(String, String)> = Vec::new();
+
+    for cid in &subscribed_channels {
+        match load_channel_manifest(state_dir, cid) {
+            Ok(Some(manifest)) => {
+                if let Err(err) = manifest.verify_for_channel(cid) {
+                    skipped_channels
+                        .push((cid.clone(), format!("manifest verification failed: {err}")));
+                    continue;
+                }
+                for raw_plugin in &manifest.allowed_plugins {
+                    if let Ok(canonical) = validate_plugin_name(raw_plugin) {
+                        allowed_plugins
+                            .entry(canonical)
+                            .or_default()
+                            .push(manifest.clone());
+                    }
+                }
+            }
+            Ok(None) => {
+                skipped_channels.push((cid.clone(), "no signed channel manifest".to_string()));
+            }
+            Err(err) => {
+                skipped_channels.push((cid.clone(), format!("invalid manifest: {err}")));
+            }
+        }
+    }
+
+    SubscribedChannelPolicies {
+        subscribed_channels,
+        allowed_plugins,
+        skipped_channels,
+    }
+}
+
 /// Discover per-plugin local RPC address and data directory for `GET /api/channels`.
 pub fn discover_plugin_local_info(
     state_dir: &Path,
@@ -938,6 +1098,50 @@ mod tests {
             check_plugin_allowed(&dir, Some(cid), "task", Some("0.5.0"), Some(&bad_digest))
                 .unwrap_err();
         assert!(dig_err.contains("pinned digest"), "{dig_err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subscribed_channel_policies_union_verified_and_ignore_tampered_or_missing() {
+        let dir = temp_state_dir("subscribed-policies");
+        let cid_a = "ch-111111111111";
+        let cid_b = "ch-222222222222";
+        let cid_bad = "ch-333333333333";
+        let cid_legacy = "ch-444444444444";
+
+        let admin_a = iroh::SecretKey::generate();
+        let admin_b = iroh::SecretKey::generate();
+        let admin_bad = iroh::SecretKey::generate();
+
+        let ma =
+            ChannelManifest::new_signed(cid_a, "alpha", &["logs".into(), "shell".into()], &admin_a)
+                .unwrap();
+        let mb = ChannelManifest::new_signed(cid_b, "beta", &["loop".into()], &admin_b).unwrap();
+        let mut mbad =
+            ChannelManifest::new_signed(cid_bad, "bad", &["evil".into()], &admin_bad).unwrap();
+        save_channel_manifest(&dir, &ma).unwrap();
+        save_channel_manifest(&dir, &mb).unwrap();
+        // Write tampered manifest for cid_bad
+        mbad.allowed_plugins.push("super-evil".into());
+        let bad_path = channel_manifest_path(&dir, cid_bad);
+        fs::create_dir_all(bad_path.parent().unwrap()).unwrap();
+        fs::write(&bad_path, serde_json::to_vec_pretty(&mbad).unwrap()).unwrap();
+        // Legacy channel with config.json only (no manifest.json)
+        ensure_channel_local_meta(&dir, cid_legacy, "legacy", 1_795_000_000).unwrap();
+
+        let policies = load_subscribed_channel_policies(&dir, Some(cid_a));
+        assert!(policies.allows_plugin("logs"));
+        assert!(policies.allows_plugin("shell"));
+        assert!(policies.allows_plugin("loop"));
+        assert!(!policies.allows_plugin("evil"));
+        assert!(!policies.allows_plugin("super-evil"));
+        assert!(!policies.allows_plugin("rogue"));
+        assert!(policies.skipped_channels.iter().any(|(c, _)| c == cid_bad));
+        assert!(policies
+            .skipped_channels
+            .iter()
+            .any(|(c, _)| c == cid_legacy));
 
         let _ = fs::remove_dir_all(&dir);
     }
