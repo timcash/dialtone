@@ -2819,7 +2819,7 @@ async fn main() {
             println!("{}", serde_json::to_string_pretty(&resp).unwrap());
             Ok(())
         })(),
-        "lease" => (|| -> Result<(), String> {
+        "lease" => (async {
             let scope = opts
                 .lease_scope
                 .as_deref()
@@ -2855,14 +2855,7 @@ async fn main() {
                 timeout_sec: opts.exec_timeout_secs.unwrap_or(600),
                 out_path: opts.lease_out.as_deref().map(PathBuf::from),
             };
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|e| format!("create runtime: {e}"))?;
-            let outcome = rt.block_on(dialtone::lease::request_and_poll_grant(
-                &lease_opts,
-                &state_dir,
-            ))?;
+            let outcome = dialtone::lease::request_and_poll_grant(&lease_opts, &state_dir).await?;
             if opts.json {
                 println!(
                     "{}",
@@ -2880,8 +2873,9 @@ async fn main() {
                     outcome.payload_path.as_deref().unwrap_or("-")
                 );
             }
-            Ok(())
-        })(),
+            Ok::<(), String>(())
+        })
+        .await,
         "invite" => (|| -> Result<(), String> {
             // The running node makes the invite: it is the member a new node presents it to.
             let cfg = load_mesh_config(&default_config_path());
