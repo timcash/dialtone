@@ -741,7 +741,8 @@ fn install_copy(
         Err(err) => {
             dialtone::dt_error!(
                 "[deploy] could not pull '{}' from '{}': {err}",
-                program.name, deploy.node
+                program.name,
+                deploy.node
             );
             return;
         }
@@ -1459,7 +1460,9 @@ impl Mesh {
                 self.events_sender = Some(sender);
                 self.events_receiver = Some(receiver);
             }
-            Err(err) => dialtone::dt_warn!("[gossip-err] could not subscribe to the events topic: {err}"),
+            Err(err) => {
+                dialtone::dt_warn!("[gossip-err] could not subscribe to the events topic: {err}")
+            }
         }
     }
 
@@ -1477,7 +1480,9 @@ impl Mesh {
                 self.log_receiver = Some(receiver);
             }
             Err(err) => {
-                dialtone::dt_warn!("[gossip-err] could not subscribe to the channel log topic: {err}")
+                dialtone::dt_warn!(
+                    "[gossip-err] could not subscribe to the channel log topic: {err}"
+                )
             }
         }
     }
@@ -1846,7 +1851,8 @@ impl Mesh {
         if current_ip != self.local_ipv4 {
             dialtone::dt_info!(
                 "[net] local IPv4 changed ({:?} -> {:?}); refreshing endpoint network state",
-                self.local_ipv4, current_ip
+                self.local_ipv4,
+                current_ip
             );
             self.local_ipv4 = current_ip;
             self.ctx.endpoint.network_change().await;
@@ -2402,7 +2408,8 @@ impl Mesh {
             Err(reason) => {
                 dialtone::dt_warn!(
                     "[gossip-auth-reject] dropped gossip payload on channel '{}': {}",
-                    self.channel, reason
+                    self.channel,
+                    reason
                 );
                 return Err(Rejected::Invalid);
             }

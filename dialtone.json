@@ -5,7 +5,7 @@
   "runtime_path": ".",
   "runtime_binary": "dialtone",
   "cli_version": "0.1.0",
-  "runtime_version": "0.6.4",
+  "runtime_version": "0.6.5",
   "protocol_version": 1,
   "has_site": true,
   "site_path": "src/hud",

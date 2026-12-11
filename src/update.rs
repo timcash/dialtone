@@ -420,7 +420,9 @@ fn watch_trial(paths: &Paths, trial: &Trial) {
         if healthy && started.elapsed() >= min_up {
             match commit(paths, trial) {
                 Ok(()) => crate::dt_info!("[update] kept v{}: it started healthy", trial.version),
-                Err(e) => crate::dt_error!("[update] could not record v{} as kept: {e}", trial.version),
+                Err(e) => {
+                    crate::dt_error!("[update] could not record v{} as kept: {e}", trial.version)
+                }
             }
             return;
         }
@@ -470,7 +472,9 @@ fn rollback(paths: &Paths, why: &str) {
     let version = state.trial.as_ref().map(|t| t.version.clone());
     let prev = paths.prev();
     if !prev.exists() {
-        crate::dt_warn!("[update] {why}, but there is no previous binary to go back to; keeping it");
+        crate::dt_warn!(
+            "[update] {why}, but there is no previous binary to go back to; keeping it"
+        );
         state.trial = None;
         let _ = paths.save(&state);
         return;

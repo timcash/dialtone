@@ -676,13 +676,14 @@ fn emit_stream_chunk<R: Read>(
                         Err(e) => {
                             let valid_up_to = e.valid_up_to();
                             if valid_up_to > 0 {
-                                let text = String::from_utf8_lossy(&pending[..valid_up_to])
-                                    .into_owned();
+                                let text =
+                                    String::from_utf8_lossy(&pending[..valid_up_to]).into_owned();
                                 send_text(text);
                                 pending.drain(..valid_up_to);
                             }
                             if let Some(err_len) = e.error_len() {
-                                let text = String::from_utf8_lossy(&pending[..err_len]).into_owned();
+                                let text =
+                                    String::from_utf8_lossy(&pending[..err_len]).into_owned();
                                 send_text(text);
                                 pending.drain(..err_len);
                             } else {
@@ -894,39 +895,38 @@ where
     let cmd_timeout = resolve_timeout(req.timeout_secs);
     let connect_timeout = Duration::from_secs(10);
 
-    let conn = match tokio::time::timeout(connect_timeout, endpoint.connect(peer, STREAM_ALPN))
-        .await
-    {
-        Ok(Ok(conn)) => conn,
-        Ok(Err(err)) => {
-            let msg = err.to_string().to_ascii_lowercase();
-            // Fallback for older peers that only support dialtone/exec/1.
-            if msg.contains("alpn") || msg.contains("application") || msg.contains("protocol") {
-                let resp = remote(endpoint, peer, req).await?;
-                if !resp.stdout.is_empty() {
-                    on_event(&ExecStreamEvent::Stdout {
-                        data: resp.stdout.clone(),
+    let conn =
+        match tokio::time::timeout(connect_timeout, endpoint.connect(peer, STREAM_ALPN)).await {
+            Ok(Ok(conn)) => conn,
+            Ok(Err(err)) => {
+                let msg = err.to_string().to_ascii_lowercase();
+                // Fallback for older peers that only support dialtone/exec/1.
+                if msg.contains("alpn") || msg.contains("application") || msg.contains("protocol") {
+                    let resp = remote(endpoint, peer, req).await?;
+                    if !resp.stdout.is_empty() {
+                        on_event(&ExecStreamEvent::Stdout {
+                            data: resp.stdout.clone(),
+                        });
+                    }
+                    if !resp.stderr.is_empty() {
+                        on_event(&ExecStreamEvent::Stderr {
+                            data: resp.stderr.clone(),
+                        });
+                    }
+                    on_event(&ExecStreamEvent::Exit {
+                        node: resp.node.clone(),
+                        os: resp.os.clone(),
+                        shell: resp.shell.clone(),
+                        exit_code: resp.exit_code,
+                        timed_out: resp.timed_out,
+                        elapsed_ms: resp.elapsed_ms,
                     });
+                    return Ok(resp);
                 }
-                if !resp.stderr.is_empty() {
-                    on_event(&ExecStreamEvent::Stderr {
-                        data: resp.stderr.clone(),
-                    });
-                }
-                on_event(&ExecStreamEvent::Exit {
-                    node: resp.node.clone(),
-                    os: resp.os.clone(),
-                    shell: resp.shell.clone(),
-                    exit_code: resp.exit_code,
-                    timed_out: resp.timed_out,
-                    elapsed_ms: resp.elapsed_ms,
-                });
-                return Ok(resp);
+                return Err(format!("connect to {}: {err}", peer.fmt_short()));
             }
-            return Err(format!("connect to {}: {err}", peer.fmt_short()));
-        }
-        Err(_) => return Err(format!("connect to {} timed out", peer.fmt_short())),
-    };
+            Err(_) => return Err(format!("connect to {} timed out", peer.fmt_short())),
+        };
 
     let exchange = async {
         let (mut send, recv) = conn.open_bi().await.map_err(|e| e.to_string())?;

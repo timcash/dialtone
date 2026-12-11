@@ -105,9 +105,7 @@ fn format_rfc3339_parts(
     let abs = offset_mins.unsigned_abs();
     let oh = abs / 60;
     let om = abs % 60;
-    format!(
-        "{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}{sign}{oh:02}:{om:02}"
-    )
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}{sign}{oh:02}:{om:02}")
 }
 
 fn format_utc_fallback(unix_secs: i64, offset_mins: i32) -> String {
@@ -311,9 +309,6 @@ mod tests {
             extract_parent_fn_name("dialtone::exec::run_local_sync::f"),
             "run_local_sync"
         );
-        assert_eq!(
-            normalize_file_path(r"src\exec.rs"),
-            "src/exec.rs"
-        );
+        assert_eq!(normalize_file_path(r"src\exec.rs"), "src/exec.rs");
     }
 }
