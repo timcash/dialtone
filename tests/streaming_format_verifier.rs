@@ -100,11 +100,11 @@ fn verifier_daemon_logs_and_remote_exec_and_channel_log() {
             .unwrap_or("127.0.0.1")
             .to_string();
     }
-    for i in 0..2 {
+    for (i, dir) in dirs.iter().enumerate() {
         let j = 1 - i;
         let addr = format!("{ip}:{}", quic_ports[j]);
         run_ok(
-            Some(&dirs[i]),
+            Some(dir),
             &["channel", "allowlist", "add", &ids[j], "--addr", &addr],
         );
     }
@@ -165,7 +165,10 @@ fn verifier_daemon_logs_and_remote_exec_and_channel_log() {
             }
             count += 1;
             if let Err(err) = check_unified_log_line(line) {
-                panic!("{label} line {} failed unified format ({err}): {line:?}", idx + 1);
+                panic!(
+                    "{label} line {} failed unified format ({err}): {line:?}",
+                    idx + 1
+                );
             }
         }
         assert!(count > 0, "{label} had no log lines");
@@ -179,18 +182,15 @@ fn verifier_daemon_logs_and_remote_exec_and_channel_log() {
     } else {
         "echo FIRST_STREAM_BYTE; sleep 2; echo SECOND_STREAM_BYTE"
     };
-    let shell_flag = if cfg!(windows) { "--powershell" } else { "--bash" };
+    let shell_flag = if cfg!(windows) {
+        "--powershell"
+    } else {
+        "--bash"
+    };
     let started = Instant::now();
     let mut child = Command::new(BIN)
         .args([
-            "exec",
-            "--node",
-            "sv-b",
-            "--listen",
-            &listen_a,
-            shell_flag,
-            "--",
-            remote_cmd,
+            "exec", "--node", "sv-b", "--listen", &listen_a, shell_flag, "--", remote_cmd,
         ])
         .env("DIALTONE_STATE_DIR", &dirs[0])
         .stdin(Stdio::null())
@@ -265,7 +265,8 @@ fn verifier_daemon_logs_and_remote_exec_and_channel_log() {
         api_ports[0],
         "/api/channel/log",
         &tok_a,
-        &json!({"source": "verify", "kind": "test", "level": "info", "message": "CHLOG_FIRST"}).to_string(),
+        &json!({"source": "verify", "kind": "test", "level": "info", "message": "CHLOG_FIRST"})
+            .to_string(),
     );
     assert!(body.is_some(), "post channel log failed");
 
@@ -275,13 +276,19 @@ fn verifier_daemon_logs_and_remote_exec_and_channel_log() {
         &["channel", "log", "--listen", &listen_a, "--no-follow"],
     );
     assert!(ok_nf, "channel log --no-follow failed: {out_nf}{err_nf}");
-    assert!(out_nf.contains("CHLOG_FIRST"), "missing CHLOG_FIRST: {out_nf}");
+    assert!(
+        out_nf.contains("CHLOG_FIRST"),
+        "missing CHLOG_FIRST: {out_nf}"
+    );
     for (idx, line) in out_nf.lines().enumerate() {
         if line.trim().is_empty() {
             continue;
         }
         if let Err(err) = check_unified_log_line(line) {
-            panic!("channel log line {} failed unified format ({err}): {line:?}", idx + 1);
+            panic!(
+                "channel log line {} failed unified format ({err}): {line:?}",
+                idx + 1
+            );
         }
     }
 
@@ -350,7 +357,10 @@ fn verifier_daemon_logs_and_remote_exec_and_channel_log() {
     }
     let _ = cl_child.kill();
     let _ = cl_child.wait();
-    assert!(saw_second, "default channel log did not stream CHLOG_LIVE_SECOND in follow mode");
+    assert!(
+        saw_second,
+        "default channel log did not stream CHLOG_LIVE_SECOND in follow mode"
+    );
 
     node_a.stop();
     node_b.stop();

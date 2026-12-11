@@ -1528,10 +1528,7 @@ fn handle_exec_stream(
     }));
     if let Err(err) = res {
         if !saw_error_event {
-            let _ = write_ev(
-                stream,
-                &crate::exec::ExecStreamEvent::Error { error: err },
-            );
+            let _ = write_ev(stream, &crate::exec::ExecStreamEvent::Error { error: err });
         }
     }
     Ok(())
@@ -1705,7 +1702,10 @@ fn route_request(
 
             crate::dt_info!(
                 "[MESH-CONFIG] Node '{}' joined channel '{}' ({}) (topic={})",
-                st.node, channel, fp, topic_id
+                st.node,
+                channel,
+                fp,
+                topic_id
             );
 
             let resp = json!({
@@ -1733,7 +1733,8 @@ fn route_request(
                     let _ = save_mesh_config(&default_config_path(), &st.mesh_config);
                     crate::dt_info!(
                         "[DAEMON-INSTALL] Installed persistent OS daemon for '{}': {}",
-                        st.node, report.instructions
+                        st.node,
+                        report.instructions
                     );
                     write_json(&mut stream, 200, &report)
                 }

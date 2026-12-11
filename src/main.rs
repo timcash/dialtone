@@ -865,11 +865,13 @@ fn local_daemon_http_exec_stream(
 ) -> Result<(i32, bool), ExecStreamHttpError> {
     use std::io::{BufRead, BufReader};
 
-    let sock_addr = listen_addr
-        .parse::<std::net::SocketAddr>()
-        .map_err(|e| ExecStreamHttpError::Other(format!("invalid listen address '{listen_addr}': {e}")))?;
-    let mut stream = TcpStream::connect_timeout(&sock_addr, Duration::from_millis(800))
-        .map_err(|e| ExecStreamHttpError::Other(format!("connect local daemon at http://{listen_addr}: {e}")))?;
+    let sock_addr = listen_addr.parse::<std::net::SocketAddr>().map_err(|e| {
+        ExecStreamHttpError::Other(format!("invalid listen address '{listen_addr}': {e}"))
+    })?;
+    let mut stream =
+        TcpStream::connect_timeout(&sock_addr, Duration::from_millis(800)).map_err(|e| {
+            ExecStreamHttpError::Other(format!("connect local daemon at http://{listen_addr}: {e}"))
+        })?;
     let _ = stream.set_nodelay(true);
     let io_timeout = (timeout_secs > 0).then(|| Duration::from_secs(timeout_secs));
     let _ = stream.set_read_timeout(io_timeout);
@@ -881,22 +883,22 @@ fn local_daemon_http_exec_stream(
         payload.len(),
         payload
     );
-    stream
-        .write_all(req.as_bytes())
-        .map_err(|e| ExecStreamHttpError::Other(format!("write HTTP request to {listen_addr}: {e}")))?;
+    stream.write_all(req.as_bytes()).map_err(|e| {
+        ExecStreamHttpError::Other(format!("write HTTP request to {listen_addr}: {e}"))
+    })?;
     let _ = stream.flush();
 
     let mut reader = BufReader::new(stream);
     let mut status_line = String::new();
-    reader
-        .read_line(&mut status_line)
-        .map_err(|e| ExecStreamHttpError::Other(format!("read HTTP status from {listen_addr}: {e}")))?;
+    reader.read_line(&mut status_line).map_err(|e| {
+        ExecStreamHttpError::Other(format!("read HTTP status from {listen_addr}: {e}"))
+    })?;
     let mut header_lines = Vec::new();
     loop {
         let mut h = String::new();
-        let n = reader
-            .read_line(&mut h)
-            .map_err(|e| ExecStreamHttpError::Other(format!("read HTTP headers from {listen_addr}: {e}")))?;
+        let n = reader.read_line(&mut h).map_err(|e| {
+            ExecStreamHttpError::Other(format!("read HTTP headers from {listen_addr}: {e}"))
+        })?;
         if n == 0 || h == "\r\n" || h == "\n" {
             break;
         }
@@ -935,9 +937,9 @@ fn local_daemon_http_exec_stream(
     let mut stderr_handle = std::io::stderr();
     loop {
         line.clear();
-        let n = reader
-            .read_line(&mut line)
-            .map_err(|e| ExecStreamHttpError::Other(format!("read exec stream from {listen_addr}: {e}")))?;
+        let n = reader.read_line(&mut line).map_err(|e| {
+            ExecStreamHttpError::Other(format!("read exec stream from {listen_addr}: {e}"))
+        })?;
         if n == 0 {
             break;
         }
@@ -1183,7 +1185,9 @@ async fn run_node(mut opts: CliOptions) -> Result<(), String> {
     if owns_run_dir {
         let reaped = dialtone::supervisor::reap_stale_processes(&run_dir);
         if reaped > 0 {
-            dialtone::dt_info!("[supervisor] stopped {reaped} process tree(s) left by a previous run");
+            dialtone::dt_info!(
+                "[supervisor] stopped {reaped} process tree(s) left by a previous run"
+            );
         }
     }
 
@@ -1378,7 +1382,9 @@ async fn run_node(mut opts: CliOptions) -> Result<(), String> {
         dialtone::dt_info!(
             "[BOOT 2/5] Local Web HUD & Config Server ................. [READY] {local_web_url}"
         );
-        dialtone::dt_info!("DIALTONE // LOCAL NODE STATUS HUD ONLINE (3D globe runs at dialtone.earth)");
+        dialtone::dt_info!(
+            "DIALTONE // LOCAL NODE STATUS HUD ONLINE (3D globe runs at dialtone.earth)"
+        );
         dialtone::dt_info!("Open Local Web UI: {local_web_url}");
         dialtone::dt_info!("Join Channel CLI: dialtone join <SECRET>");
         dialtone::dt_info!("Survive Restarts: dialtone daemon install");
@@ -1768,10 +1774,13 @@ async fn run_node(mut opts: CliOptions) -> Result<(), String> {
                 active_channel, local_web_url
             ),
         );
-        dialtone::dt_info!("[BOOT 5/5] Gossip Mesh & Channel Secret ................ [SECRET REQUIRED]");
+        dialtone::dt_info!(
+            "[BOOT 5/5] Gossip Mesh & Channel Secret ................ [SECRET REQUIRED]"
+        );
         dialtone::dt_info!(
             "Enter the '{}' channel secret in the Web UI at {}",
-            active_channel, local_web_url
+            active_channel,
+            local_web_url
         );
         dialtone::dt_info!("Or run in terminal: dialtone join <SECRET>");
     }
@@ -1839,7 +1848,9 @@ async fn run_node(mut opts: CliOptions) -> Result<(), String> {
     );
 
     let signal_name = shutdown_signal().await;
-    dialtone::dt_info!("[shutdown] {signal_name} received; stopping processes and closing the endpoint");
+    dialtone::dt_info!(
+        "[shutdown] {signal_name} received; stopping processes and closing the endpoint"
+    );
     cancel.cancel();
     for actor in actors {
         let _ = tokio::time::timeout(Duration::from_secs(5), actor).await;
