@@ -812,3 +812,258 @@ fn plugin_autoupdate_runs_only_after_healthy_main_and_not_after_rollback() {
         );
     }
 }
+
+/// Compile a tiny standalone native executable with `rustc` that prints its own plugin name,
+/// version, and CLI arguments so E2E verification tests real plugin execution through `dialtone`.
+fn compile_runnable_plugin(dir: &Path, name: &str, version: &str) -> Vec<u8> {
+    fs::create_dir_all(dir).unwrap();
+    let safe_ver = version.replace('.', "_");
+    let src_path = dir.join(format!("{name}_{safe_ver}.rs"));
+    let out_path = dir.join(format!("{name}_{safe_ver}{}", std::env::consts::EXE_SUFFIX));
+    let src = format!(
+        "fn main() {{\n\
+         \tlet args: Vec<String> = std::env::args().skip(1).collect();\n\
+         \tprintln!(\"plugin={name} version={version} args={{}}\", args.join(\" \"));\n\
+         }}\n"
+    );
+    fs::write(&src_path, src).unwrap();
+    let out = Command::new("rustc")
+        .args(["-C", "opt-level=0", "-o"])
+        .arg(&out_path)
+        .arg(&src_path)
+        .output()
+        .expect("invoke rustc to build test plugin executable");
+    assert!(
+        out.status.success(),
+        "rustc failed building test plugin {name} v{version}:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    fs::read(&out_path).unwrap()
+}
+
+/// End-to-end verification in an isolated temp directory with its own dialtone home:
+/// installs the built `dialtone` binary, self-updates to a signed healthy release, and verifies
+/// through each plugin's own executed CLI output and the node's unified logs that:
+/// - the main binary is confirmed healthy before any plugin update runs,
+/// - an allowed out-of-date plugin updates automatically (verified by `dialtone allowed-tool --version`),
+/// - a plugin not allowed by any subscribed channel is left untouched (verified by executing its
+///   resolved binary and checking channel policy refusal).
+#[test]
+#[cfg_attr(target_os = "macos", ignore = "test releases are unsigned copies")]
+fn e2e_verified_plugin_behavior_after_healthy_main_update() {
+    let t = TempDir::new("update-plugin-behavior");
+    let releases = Releases::new(t.join("releases"));
+    let url = serve(releases.root.clone());
+    let key = releases.public_key();
+    let state = t.join("dialtone-home");
+    let exe = install(&state);
+    let log = t.join("node.log");
+    let build_dir = t.join("plugin-builds");
+
+    // Compile real native plugin executables for old (0.6.3) and new (97.0.0) versions.
+    let allowed_old = compile_runnable_plugin(&build_dir, "allowed-tool", "0.6.3");
+    let allowed_new = compile_runnable_plugin(&build_dir, "allowed-tool", "97.0.0");
+    let denied_old = compile_runnable_plugin(&build_dir, "denied-tool", "0.6.3");
+    let denied_new = compile_runnable_plugin(&build_dir, "denied-tool", "97.0.0");
+
+    // Configure subscribed channel "metal" with a signed manifest allowing only
+    // `allowed-tool` and `shell` (explicitly NOT `denied-tool`).
+    let channel_keys = dialtone::mesh::derive_channel_keys_v2("metal", SECRET);
+    let cid = channel_keys.fingerprint();
+    let admin_key = iroh::SecretKey::generate();
+    let cm = dialtone::channel_manifest::ChannelManifest::new_signed(
+        &cid,
+        "metal",
+        &["allowed-tool".to_string(), "shell".to_string()],
+        &admin_key,
+    )
+    .unwrap();
+    dialtone::channel_manifest::save_channel_manifest(&state, &cm).unwrap();
+
+    // Seed plugins into the isolated dialtone home before starting the node.
+    let store_dir = state.join("blobs");
+    let plugins_dir = state.join("plugins");
+    let blobs = dialtone::blob::Blobs::open_blocking(&store_dir).unwrap();
+    let mut shell_before =
+        dialtone::plugin::install_builtin_plugin(&blobs, &plugins_dir, "shell").unwrap();
+    shell_before.version = "0.5.5".to_string();
+    fs::write(
+        plugins_dir.join("shell").join("manifest.json"),
+        serde_json::to_vec_pretty(&shell_before).unwrap(),
+    )
+    .unwrap();
+    let allowed_before =
+        seed_plugin_binary(&blobs, &plugins_dir, "allowed-tool", "0.6.3", &allowed_old);
+    let denied_before =
+        seed_plugin_binary(&blobs, &plugins_dir, "denied-tool", "0.6.3", &denied_old);
+    blobs.close_blocking();
+
+    // Verify BEFORE update: `dialtone allowed-tool --version` runs the 0.6.3 binary.
+    let run_cli = |args: &[&str]| {
+        Command::new(&exe)
+            .args(args)
+            .env("DIALTONE_STATE_DIR", &state)
+            .env("DIALTONE_HOME", &state)
+            .output()
+            .expect("run isolated dialtone CLI")
+    };
+    let before_allowed_out = run_cli(&["allowed-tool", "--version"]);
+    assert!(
+        before_allowed_out.status.success(),
+        "allowed-tool before update failed: {}",
+        String::from_utf8_lossy(&before_allowed_out.stderr)
+    );
+    let before_allowed_stdout = String::from_utf8_lossy(&before_allowed_out.stdout)
+        .trim()
+        .to_string();
+    assert_eq!(
+        before_allowed_stdout,
+        "plugin=allowed-tool version=0.6.3 args=--version"
+    );
+
+    let resolved_denied_before =
+        dialtone::plugin::resolve_plugin_binary(&plugins_dir, "denied-tool").unwrap();
+    let denied_before_out = Command::new(&resolved_denied_before.binary_path)
+        .arg("--version")
+        .output()
+        .expect("run denied-tool binary before update");
+    let before_denied_stdout = String::from_utf8_lossy(&denied_before_out.stdout)
+        .trim()
+        .to_string();
+    assert_eq!(
+        before_denied_stdout,
+        "plugin=denied-tool version=0.6.3 args=--version"
+    );
+
+    // Start the isolated node running our installed main binary.
+    let _node = Service::start(
+        &exe,
+        &state,
+        &log,
+        18936,
+        &[
+            "up",
+            "--node",
+            "u-behav",
+            "--listen",
+            "127.0.0.1:18936",
+            "--private-mesh",
+            "--quic-port",
+            "19536",
+            "--channel",
+            "metal",
+            "--secret",
+            SECRET,
+        ],
+        &node_env(&url, &key),
+    );
+    until_ok(60, "u-behav API up", || {
+        get_json(18936, "/api/mesh").is_some()
+    });
+
+    // Publish healthy signed release 97.0.0 carrying both plugin binaries.
+    let allowed_asset = dialtone::plugin::plugin_asset_name("allowed-tool").unwrap();
+    let denied_asset = dialtone::plugin::plugin_asset_name("denied-tool").unwrap();
+    releases.publish_with_extras(
+        "97.0.0",
+        "",
+        &[(&allowed_asset, &allowed_new), (&denied_asset, &denied_new)],
+    );
+
+    wait(240, "healthy main v97.0.0 is kept", &[&log], || {
+        committed(&state) == "97.0.0"
+    });
+    wait(60, "u-behav reports v97.0.0", &[&log], || {
+        version_seen(18936, "u-behav") == "97.0.0"
+    });
+    wait(
+        120,
+        "post-healthy plugin auto-update completes for v97.0.0",
+        &[&log],
+        || plugins_updated_for(&state) == "97.0.0",
+    );
+
+    // Verify AFTER healthy main update via real plugin execution through `dialtone`:
+    let after_allowed_out = run_cli(&["allowed-tool", "--version"]);
+    assert!(
+        after_allowed_out.status.success(),
+        "allowed-tool after update failed: {}",
+        String::from_utf8_lossy(&after_allowed_out.stderr)
+    );
+    let after_allowed_stdout = String::from_utf8_lossy(&after_allowed_out.stdout)
+        .trim()
+        .to_string();
+    assert_eq!(
+        after_allowed_stdout,
+        "plugin=allowed-tool version=97.0.0 args=--version"
+    );
+
+    // Disallowed plugin must NOT have been updated: its binary still reports 0.6.3, its manifest
+    // is unchanged, no prev backup was written, and CLI dispatch still refuses it fail-closed.
+    assert_eq!(
+        dialtone::plugin::load_plugin_manifest(&plugins_dir, "denied-tool").unwrap(),
+        denied_before
+    );
+    assert!(!dialtone::plugin::prev_manifest_path(&plugins_dir, "denied-tool").exists());
+    let resolved_denied_after =
+        dialtone::plugin::resolve_plugin_binary(&plugins_dir, "denied-tool").unwrap();
+    let denied_after_out = Command::new(&resolved_denied_after.binary_path)
+        .arg("--version")
+        .output()
+        .expect("run denied-tool binary after update");
+    let after_denied_stdout = String::from_utf8_lossy(&denied_after_out.stdout)
+        .trim()
+        .to_string();
+    assert_eq!(
+        after_denied_stdout,
+        "plugin=denied-tool version=0.6.3 args=--version"
+    );
+    let denied_cli_out = run_cli(&["denied-tool", "--version"]);
+    assert!(
+        !denied_cli_out.status.success(),
+        "expected denied-tool CLI dispatch to remain refused by channel manifest"
+    );
+
+    // Allowed plugin kept its previous manifest for rollback and updated its digest.
+    let allowed_after =
+        dialtone::plugin::load_plugin_manifest(&plugins_dir, "allowed-tool").unwrap();
+    assert_eq!(allowed_after.version, "97.0.0");
+    assert_ne!(allowed_after.blob_digest, allowed_before.blob_digest);
+    assert!(dialtone::plugin::prev_manifest_path(&plugins_dir, "allowed-tool").is_file());
+    assert_eq!(
+        dialtone::plugin::load_plugin_manifest(&plugins_dir, "shell")
+            .unwrap()
+            .version,
+        "97.0.0"
+    );
+
+    // Verify chronological ordering in the node's unified logs: main healthy commit FIRST,
+    // then plugin auto-update decisions.
+    let log_text = fs::read_to_string(&log).unwrap_or_default();
+    let kept_pos = log_text
+        .find("[update] kept v97.0.0: it started healthy")
+        .expect("missing healthy commit log line");
+    let updated_pos = log_text
+        .find("[plugin-update] updated 'allowed-tool' v0.6.3 -> v97.0.0")
+        .expect("missing allowed-tool update log line");
+    let skipped_pos = log_text
+        .find(
+            "[plugin-update] skip 'denied-tool': not in allowed_plugins of any subscribed channel",
+        )
+        .expect("missing denied-tool skip log line");
+    assert!(
+        kept_pos < updated_pos && kept_pos < skipped_pos,
+        "plugin auto-update logged before main binary healthy commit:\n{log_text}"
+    );
+
+    println!("EVIDENCE_BEFORE_ALLOWED: {before_allowed_stdout}");
+    println!("EVIDENCE_AFTER_ALLOWED:  {after_allowed_stdout}");
+    println!("EVIDENCE_BEFORE_DENIED:  {before_denied_stdout}");
+    println!("EVIDENCE_AFTER_DENIED:   {after_denied_stdout}");
+    for line in log_text
+        .lines()
+        .filter(|l| l.contains("[update] kept v97.0.0") || l.contains("[plugin-update]"))
+    {
+        println!("EVIDENCE_LOG: {line}");
+    }
+}
