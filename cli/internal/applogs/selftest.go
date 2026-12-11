@@ -164,7 +164,7 @@ func runSelfTest(ctx context.Context, opts Options, stdout, stderr io.Writer) in
 	report := pluginTestReport{
 		Schema:  pluginTestSchema,
 		Plugin:  "logs",
-		Version: "0.6.6",
+		Version: "0.6.7",
 		Node:    node,
 		OS:      runtime.GOOS,
 		Arch:    runtime.GOARCH,
