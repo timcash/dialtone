@@ -61,10 +61,38 @@ jobs:
         with:
           files: target/release-assets/*
 
+  # Go plugins for the four release platforms. Asset names are the Go form the updater
+  # accepts (plugin_asset_candidates). Private repos are skipped unless
+  # DIALTONE_PLUGIN_REPOS_TOKEN can read them; that does not publish a release by itself.
+  plugins:
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.27"
+      - name: Build plugin binaries for every release platform
+        env:
+          DIALTONE_PLUGIN_REPOS_TOKEN: ${{ secrets.DIALTONE_PLUGIN_REPOS_TOKEN }}
+        run: ./dialtone.sh release plugins
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: plugin-assets
+          path: target/release-assets/
+      - name: Upload to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: target/release-assets/*
+
   # Nodes update themselves only to binaries listed in a manifest signed with the release key
   # (src/update.rs holds its public key), whether they get them from here or from a peer.
   manifest:
-    needs: build-and-release
+    needs: [build-and-release, plugins]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:
