@@ -322,11 +322,7 @@ pub async fn request_and_poll_grant(
     let hub = opts.hub_url.trim_end_matches('/');
     let (verifier, challenge) = random_pkce_pair()?;
     let (eph_priv, eph_pub, auth_pub) = generate_ephemeral_x25519()?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .user_agent(concat!("dialtone/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|e| format!("http client: {e}"))?;
+    let client = crate::update::http_client()?;
 
     // Fetch optional pinned Ed25519 verifying key up front.
     let expected_pubkey: Option<String> = match client
