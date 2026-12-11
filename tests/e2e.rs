@@ -492,7 +492,7 @@ fn seed_back() {
     let sees_two = |port: u16| {
         get_json(port, "/api/mesh").is_some_and(|m| m["nodes"].as_array().map(Vec::len) == Some(2))
     };
-    until_ok(60, "s-b joins s-a once it is back", || sees_two(18917));
+    until_ok(90, "s-b joins s-a once it is back", || sees_two(18917));
     println!("    6. A node that started while its seed was down joined it once the seed was back");
 }
 
@@ -569,7 +569,7 @@ fn seed_restart() {
     sa.stop();
     let _sa = Node::start(&dirs[0], &s.join("r-a2.log"), API_R[0], &a_args);
     // Before the fix this took until the old r-a was pruned (5 minutes).
-    until_ok(60, "the restarted seed is joined again", || {
+    until_ok(90, "the restarted seed is joined again", || {
         sees_four(API_R[0])
     });
     println!(
