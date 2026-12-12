@@ -1047,8 +1047,34 @@ pub fn save_mesh_config(path: &Path, cfg: &MeshConfig) -> Result<(), String> {
     Ok(())
 }
 
+fn disambiguate_generic_hostname(name: &str) -> String {
+    match name {
+        "vm" | "localhost" | "sandbox" | "container" | "ubuntu" | "debian" | "codex" | "node" => {
+            let key_path = default_state_dir().join("iroh-secret-key");
+            let suffix = fs::read_to_string(&key_path)
+                .ok()
+                .and_then(|raw| raw.trim().parse::<iroh::SecretKey>().ok())
+                .map(|k| k.public().to_string().chars().take(4).collect::<String>())
+                .unwrap_or_else(|| format!("{:04x}", std::process::id() & 0xffff));
+            format!("{name}-{suffix}")
+        }
+        _ => name.to_string(),
+    }
+}
+
 pub fn detect_default_node_name() -> String {
-    for var in ["DIALTONE_NODE", "HOSTNAME", "COMPUTERNAME"] {
+    if let Ok(val) = std::env::var("DIALTONE_NODE") {
+        let clean = val
+            .trim()
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !clean.is_empty() {
+            return clean;
+        }
+    }
+    for var in ["HOSTNAME", "COMPUTERNAME"] {
         if let Ok(val) = std::env::var(var) {
             let clean = val
                 .trim()
@@ -1057,7 +1083,7 @@ pub fn detect_default_node_name() -> String {
                 .unwrap_or("")
                 .to_ascii_lowercase();
             if !clean.is_empty() {
-                return clean;
+                return disambiguate_generic_hostname(&clean);
             }
         }
     }
@@ -1070,7 +1096,7 @@ pub fn detect_default_node_name() -> String {
                 .unwrap_or("")
                 .to_ascii_lowercase();
             if !clean.is_empty() {
-                return clean;
+                return disambiguate_generic_hostname(&clean);
             }
         }
     }

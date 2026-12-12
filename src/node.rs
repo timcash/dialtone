@@ -498,8 +498,25 @@ pub fn attach_mdns_lookup(endpoint: &Endpoint) -> Option<MdnsAddressLookup> {
     }
 }
 
-pub(crate) fn proxy_from_env_enabled_value(val: Option<&str>) -> bool {
-    val == Some("1")
+pub(crate) fn proxy_from_env_enabled_value(val: Option<&str>, has_env_proxy: bool) -> bool {
+    match val.map(str::trim) {
+        Some("1") | Some("true") | Some("TRUE") => true,
+        Some("0") | Some("false") | Some("FALSE") => false,
+        _ => has_env_proxy,
+    }
+}
+
+fn has_standard_proxy_env() -> bool {
+    [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ]
+    .iter()
+    .any(|k| std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty()))
 }
 
 fn build_endpoint_builder_inner(
@@ -508,6 +525,7 @@ fn build_endpoint_builder_inner(
 ) -> Result<iroh::endpoint::Builder, String> {
     let use_proxy = proxy_from_env_enabled_value(
         std::env::var("DIALTONE_PROXY_FROM_ENV").ok().as_deref(),
+        has_standard_proxy_env(),
     );
     build_endpoint_builder_with_proxy(config, include_mdns, use_proxy)
 }
@@ -525,9 +543,11 @@ fn build_endpoint_builder_with_proxy(
     };
 
     if proxy_from_env {
-        builder = builder
-            .proxy_from_env()
-            .ca_tls_config(iroh::tls::CaTlsConfig::system());
+        builder = builder.proxy_from_env();
+        #[cfg(not(target_os = "android"))]
+        {
+            builder = builder.ca_tls_config(iroh::tls::CaTlsConfig::system());
+        }
     }
     let bind_port = config.quic_port.unwrap_or(0);
     if config.exclude_tailnet {
@@ -753,12 +773,18 @@ mod tests {
 
     #[test]
     fn proxy_from_env_opt_in_parser_and_endpoint_builder_paths() {
-        // Default / unset / non-"1" values preserve stock Dialtone defaults
-        assert!(!proxy_from_env_enabled_value(None));
-        assert!(!proxy_from_env_enabled_value(Some("")));
-        assert!(!proxy_from_env_enabled_value(Some("0")));
-        assert!(!proxy_from_env_enabled_value(Some("true")));
-        assert!(proxy_from_env_enabled_value(Some("1")));
+        // Without proxy env vars, default stays off unless explicitly enabled
+        assert!(!proxy_from_env_enabled_value(None, false));
+        assert!(!proxy_from_env_enabled_value(Some(""), false));
+        assert!(!proxy_from_env_enabled_value(Some("0"), false));
+        assert!(proxy_from_env_enabled_value(Some("1"), false));
+        assert!(proxy_from_env_enabled_value(Some("true"), false));
+
+        // When standard proxy env vars (HTTPS_PROXY, etc.) are present, auto-enable unless explicitly disabled ("0")
+        assert!(proxy_from_env_enabled_value(None, true));
+        assert!(!proxy_from_env_enabled_value(Some("0"), true));
+        assert!(!proxy_from_env_enabled_value(Some("false"), true));
+        assert!(proxy_from_env_enabled_value(Some("1"), true));
 
         // Verify both default (proxy_from_env=false) and enabled (proxy_from_env=true)
         // endpoint builders bind cleanly with TLS verification enabled.
