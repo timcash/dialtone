@@ -49,6 +49,8 @@ pub struct ChannelManifest {
     pub allowed_plugins: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub plugin_constraints: BTreeMap<String, PluginConstraint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revoked_nodes: Vec<String>,
     pub issued_at_unix: u64,
     pub signature: String,
 }
@@ -63,6 +65,8 @@ struct ChannelManifestUnsigned<'a> {
     allowed_plugins: &'a [String],
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     plugin_constraints: &'a BTreeMap<String, PluginConstraint>,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    revoked_nodes: &'a [String],
     issued_at_unix: u64,
 }
 
@@ -73,6 +77,8 @@ pub struct ChannelManifestSummary {
     pub seq: u64,
     pub admin: String,
     pub allowed_plugins: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revoked_nodes: Vec<String>,
     pub signature_valid: bool,
 }
 
@@ -107,6 +113,7 @@ impl ChannelManifest {
             seq: self.seq,
             allowed_plugins: &self.allowed_plugins,
             plugin_constraints: &self.plugin_constraints,
+            revoked_nodes: &self.revoked_nodes,
             issued_at_unix: self.issued_at_unix,
         };
         serde_json::to_vec(&unsigned)
@@ -141,6 +148,7 @@ impl ChannelManifest {
             seq: 1,
             allowed_plugins: clean_plugins,
             plugin_constraints: BTreeMap::new(),
+            revoked_nodes: Vec::new(),
             issued_at_unix: now_unix(),
             signature: String::new(),
         };
@@ -196,6 +204,46 @@ impl ChannelManifest {
         let canonical = validate_plugin_name(plugin)?;
         self.allowed_plugins.retain(|p| p != &canonical);
         self.plugin_constraints.remove(&canonical);
+        self.bump_and_sign(admin_key)
+    }
+
+    /// Revoke a peer's Ed25519 NodeId on this channel, bump `seq`, and re-sign.
+    /// Refuses revoking the channel admin itself.
+    pub fn revoke_node(
+        &mut self,
+        node_id: &str,
+        admin_key: &iroh::SecretKey,
+    ) -> Result<(), String> {
+        let parsed: iroh::EndpointId = node_id.trim().parse().map_err(|_| {
+            format!("invalid node_id {node_id:?}: expected 64-hex Ed25519 EndpointId")
+        })?;
+        let canonical = parsed.to_string();
+        if canonical.eq_ignore_ascii_case(&self.admin) {
+            return Err("refusing to revoke the channel admin node_id".to_string());
+        }
+        if !self
+            .revoked_nodes
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case(&canonical))
+        {
+            self.revoked_nodes.push(canonical);
+            self.revoked_nodes.sort();
+        }
+        self.bump_and_sign(admin_key)
+    }
+
+    /// Remove a previously revoked NodeId from `revoked_nodes`, bump `seq`, and re-sign.
+    pub fn unrevoke_node(
+        &mut self,
+        node_id: &str,
+        admin_key: &iroh::SecretKey,
+    ) -> Result<(), String> {
+        let parsed: iroh::EndpointId = node_id.trim().parse().map_err(|_| {
+            format!("invalid node_id {node_id:?}: expected 64-hex Ed25519 EndpointId")
+        })?;
+        let canonical = parsed.to_string();
+        self.revoked_nodes
+            .retain(|n| !n.eq_ignore_ascii_case(&canonical));
         self.bump_and_sign(admin_key)
     }
 
@@ -297,8 +345,21 @@ impl ChannelManifest {
             seq: self.seq,
             admin: self.admin.clone(),
             allowed_plugins: self.allowed_plugins.clone(),
+            revoked_nodes: self.revoked_nodes.clone(),
             signature_valid: self.verify().is_ok(),
         }
+    }
+}
+
+/// Load verified `revoked_nodes` from `<state_dir>/channels/<channel_id>/manifest.json`.
+/// Returns an empty list if no manifest exists or the manifest fails verification.
+pub fn revoked_nodes_for_channel(state_dir: &Path, channel_id: Option<&str>) -> Vec<String> {
+    let Some(cid) = channel_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    match load_channel_manifest(state_dir, cid) {
+        Ok(Some(m)) if m.verify().is_ok() => m.revoked_nodes,
+        _ => Vec::new(),
     }
 }
 
@@ -1142,6 +1203,51 @@ mod tests {
             .skipped_channels
             .iter()
             .any(|(c, _)| c == cid_legacy));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn revoked_nodes_roundtrip_is_signed_backward_compatible_and_refuses_admin_self_revoke() {
+        let dir = temp_state_dir("revoked-nodes");
+        let cid = "ch-999999999999";
+        let admin = iroh::SecretKey::generate();
+        let peer_a = iroh::SecretKey::generate().public().to_string();
+        let admin_id = admin.public().to_string();
+
+        let mut manifest =
+            ChannelManifest::new_signed(cid, "metal", &["shell".into()], &admin).unwrap();
+        // Empty revoked_nodes must be omitted from canonical signing bytes for legacy compatibility.
+        let canonical = String::from_utf8(manifest.canonical_signing_bytes().unwrap()).unwrap();
+        assert!(!canonical.contains("revoked_nodes"), "{canonical}");
+
+        // Refuses revoking the channel admin itself.
+        let err = manifest.revoke_node(&admin_id, &admin).unwrap_err();
+        assert!(err.contains("admin"), "{err}");
+
+        // Revoking a peer bumps seq, signs cleanly, and loads via revoked_nodes_for_channel.
+        manifest.revoke_node(&peer_a, &admin).unwrap();
+        assert_eq!(manifest.seq, 2);
+        assert_eq!(manifest.revoked_nodes, vec![peer_a.clone()]);
+        manifest.verify().unwrap();
+        save_channel_manifest(&dir, &manifest).unwrap();
+        assert_eq!(
+            revoked_nodes_for_channel(&dir, Some(cid)),
+            vec![peer_a.clone()]
+        );
+
+        // Tampering with revoked_nodes invalidates signature.
+        let mut tampered = manifest.clone();
+        tampered.revoked_nodes.clear();
+        assert!(tampered.verify().is_err());
+
+        // Unrevoking removes the peer and bumps seq.
+        manifest.unrevoke_node(&peer_a, &admin).unwrap();
+        assert_eq!(manifest.seq, 3);
+        assert!(manifest.revoked_nodes.is_empty());
+        manifest.verify().unwrap();
+        save_channel_manifest(&dir, &manifest).unwrap();
+        assert!(revoked_nodes_for_channel(&dir, Some(cid)).is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

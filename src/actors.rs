@@ -78,6 +78,8 @@ pub(crate) struct Ctx {
     /// NodeIds this node has had a valid message from: on an open channel (empty allowlist)
     /// the handshake hook admits only them to fetch, blobs and link.
     pub members: LiveAllowlist,
+    /// NodeIds revoked by the active signed channel manifest; rejected fail-closed at QUIC & gossip.
+    pub revoked: LiveAllowlist,
     /// Channel-scoped blobs protocol handle, used to sever pooled connections on channel switch.
     pub blobs_proto: dialtone::blob::ChannelBlobsProtocol,
     pub state: Option<Arc<Mutex<NodeState>>>,
@@ -2460,7 +2462,9 @@ impl Mesh {
                     &env.manifest.admin[..env.manifest.admin.len().min(12)],
                     env.manifest.allowed_plugins.join(", ")
                 );
+                self.ctx.revoked.replace(&env.manifest.revoked_nodes);
                 self.ctx.with_state(|st| {
+                    st.live_revoked.replace(&env.manifest.revoked_nodes);
                     st.reconcile_managed_plugins();
                 });
             }
@@ -2493,6 +2497,13 @@ impl Mesh {
         let node_id = msg.node_id().to_string();
         if node_id == self.ctx.node_id {
             return Err(Rejected::Ignored);
+        }
+        if self.ctx.revoked.contains_str(&node_id) {
+            dialtone::dt_warn!(
+                "[gossip-revoked-reject] dropped message from revoked node_id={node_id} on channel '{}'",
+                self.channel
+            );
+            return Err(Rejected::Invalid);
         }
         if !self.ctx.allowlist.admits_str(&node_id) {
             dialtone::dt_warn!(

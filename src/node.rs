@@ -396,6 +396,7 @@ impl GossipConnections {
 pub struct AllowlistHook {
     allowlist: crate::mesh::LiveAllowlist,
     members: crate::mesh::LiveAllowlist,
+    revoked: crate::mesh::LiveAllowlist,
     gossip: GossipConnections,
 }
 
@@ -404,6 +405,7 @@ impl AllowlistHook {
         Self {
             allowlist,
             members: crate::mesh::LiveAllowlist::default(),
+            revoked: crate::mesh::LiveAllowlist::default(),
             gossip: GossipConnections::default(),
         }
     }
@@ -411,6 +413,12 @@ impl AllowlistHook {
     /// The members an open channel admits to fetch, blobs and link (filled by the Mesh actor).
     pub fn with_members(mut self, members: crate::mesh::LiveAllowlist) -> Self {
         self.members = members;
+        self
+    }
+
+    /// Nodes revoked by the signed channel manifest; rejected fail-closed before any protocol stream.
+    pub fn with_revoked(mut self, revoked: crate::mesh::LiveAllowlist) -> Self {
+        self.revoked = revoked;
         self
     }
 
@@ -425,6 +433,15 @@ impl EndpointHooks for AllowlistHook {
     async fn after_handshake<'a>(&'a self, conn: &'a Connection) -> AfterHandshakeOutcome {
         let remote = conn.remote_id();
         let alpn = conn.alpn();
+        if self.revoked.contains(&remote) {
+            crate::dt_warn!(
+                "[manifest-revoke-reject] closed QUIC connection from revoked node_id={remote}"
+            );
+            return AfterHandshakeOutcome::Reject {
+                error_code: VarInt::from_u32(NOT_ALLOWLISTED_CLOSE_CODE),
+                reason: b"node revoked by channel manifest".to_vec(),
+            };
+        }
         let admitted = if self.allowlist.is_empty() {
             alpn == iroh_gossip::ALPN || alpn == crate::join::ALPN || self.members.contains(&remote)
         } else {

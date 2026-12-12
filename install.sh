@@ -6,7 +6,7 @@ main() {
     version=${DIALTONE_VERSION:-}
     version_explicit=0
     install_dir=${DIALTONE_INSTALL_DIR:-"$HOME/.local/bin"}
-    release_base=${DIALTONE_RELEASE_BASE_URL:-https://github.com/timcash/dialtone/releases}
+    release_base=${DIALTONE_RELEASE_BASE_URL:-https://dialtone.earth/releases/dialtone}
     download_dir=
     stage_dir=
 
@@ -132,7 +132,7 @@ main() {
     chmod 755 "$stage_dir/dialtone"
     mv -f -- "$stage_dir/dialtone" "$install_dir/dialtone"
     printf 'Installed %s to %s\n' "$version" "$install_dir/dialtone"
-    printf '%s\n' 'No node started. Add the install directory to your PATH, or use the full path.' 'See https://github.com/timcash/dialtone/blob/main/docs/install.md'
+    printf '%s\n' 'No node started. Add the install directory to your PATH, or use the full path.' 'See https://dialtone.earth'
 }
 
 main "$@"

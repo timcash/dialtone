@@ -52,7 +52,7 @@ function Install-Dialtone {
         $drive = $null
         $destinationDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir, [ref]$provider, [ref]$drive)
         if ($provider.Name -ne 'FileSystem') { throw 'InstallDir must use the FileSystem provider.' }
-        $releaseBase = 'https://github.com/timcash/dialtone/releases'
+        $releaseBase = 'https://dialtone.earth/releases/dialtone'
         if ($env:DIALTONE_RELEASE_BASE_URL) { $releaseBase = $env:DIALTONE_RELEASE_BASE_URL.TrimEnd('/') }
         $baseUri = [Uri]$releaseBase
         if (-not $baseUri.IsAbsoluteUri -or ($baseUri.Scheme -ne 'https' -and
@@ -174,7 +174,7 @@ function Install-Dialtone {
         }
         Write-Host "Installed $Version to $destination"
         Write-Host 'No node started. Add the install directory to your PATH, or use the full path.'
-        Write-Host 'See https://github.com/timcash/dialtone/blob/main/docs/install.md'
+        Write-Host 'See https://dialtone.earth'
     } finally {
         [Net.ServicePointManager]::SecurityProtocol = $previousTls
         # Only our GUID-named temporary children are removed, never InstallDir.

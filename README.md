@@ -20,13 +20,13 @@ Install the latest GitHub release via the release install scripts (resolves `rel
 Linux / macOS ([`install.sh`](install.sh)):
 
 ```sh
-sh -c 's=$(curl -fsSL https://raw.githubusercontent.com/timcash/dialtone/main/install.sh) && eval "$s"'
+sh -c 's=$(curl -fsSL https://dialtone.earth/install.sh) && eval "$s"'
 ```
 
 Windows PowerShell ([`install.ps1`](install.ps1)):
 
 ```powershell
-$s = curl.exe -fsSL https://raw.githubusercontent.com/timcash/dialtone/main/install.ps1 | Out-String; if ($LASTEXITCODE) { throw 'install.ps1 download failed' }; iex $s
+$s = curl.exe -fsSL https://dialtone.earth/install.ps1 | Out-String; if ($LASTEXITCODE) { throw 'install.ps1 download failed' }; iex $s
 ```
 
 See [`docs/install.md`](docs/install.md) for supported platforms, version pinning, manual SHA-256 verification, and source builds.
