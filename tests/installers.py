@@ -487,7 +487,8 @@ class Installers(unittest.TestCase):
         self.assertIsNotNone(m, output)
         resolved = m.group(1)
         url = f"https://dialtone.earth/releases/dialtone/download/{resolved}/{self.asset}.sha256"
-        with urllib.request.urlopen(url, timeout=60) as response:
+        req = urllib.request.Request(url, headers={"User-Agent": "dialtone-installer-test/1.0"})
+        with urllib.request.urlopen(req, timeout=60) as response:
             record = response.read().decode("ascii")
         self.assertEqual(record, f"{hashlib.sha256(self.installed.read_bytes()).hexdigest()}  {self.asset}\n")
         # Only after verification: --help, which reads at most DIALTONE_STATE_DIR/config.json
