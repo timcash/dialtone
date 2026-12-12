@@ -554,6 +554,11 @@ fn build_endpoint_builder_inner(
     if config.dht_lookup {
         builder = builder.address_lookup(DhtAddressLookup::builder());
     }
+    if std::env::var("DIALTONE_PROXY_FROM_ENV").as_deref() == Ok("1") {
+        builder = builder
+            .proxy_from_env()
+            .ca_tls_config(iroh::tls::CaTlsConfig::system());
+    }
     Ok(builder)
 }
 
