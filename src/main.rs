@@ -1956,49 +1956,40 @@ fn request_admin_lease_via_auth(
     caller_id: &str,
     reason: Option<&str>,
 ) -> Result<dialtone::admin_lease::AdminLease, String> {
-    let auth_bin = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(|h| {
-            let p = PathBuf::from(h)
-                .join(".local")
-                .join("bin")
-                .join(if cfg!(windows) { "auth.exe" } else { "auth" });
-            if p.is_file() {
-                p.to_string_lossy().to_string()
-            } else {
-                "auth".to_string()
-            }
-        })
-        .unwrap_or_else(|| "auth".to_string());
-
-    let mut cmd = std::process::Command::new(&auth_bin);
-    cmd.args([
-        "admin", "request", "--target", target, "--action", action, "--json",
-    ]);
-    if !command.is_empty() {
-        cmd.args(["--command", command]);
-    }
-    if !caller_id.is_empty() {
-        cmd.args(["--caller-id", caller_id]);
-    }
-    if let Some(r) = reason {
-        if !r.trim().is_empty() {
-            cmd.args(["--reason", r]);
-        }
-    }
-    let out = cmd
-        .output()
-        .map_err(|e| format!("failed to run `{auth_bin} admin request`: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(if stderr.is_empty() {
-            format!("admin approval failed (exit {:?})", out.status.code())
-        } else {
-            stderr
-        });
-    }
-    serde_json::from_slice(&out.stdout)
-        .map_err(|e| format!("parse admin lease from `{auth_bin}`: {e}"))
+    let hub_url = dialtone::lease::grants_hub_url(None);
+    let cfg = load_mesh_config(&default_config_path());
+    let channel = if cfg.channel.trim().is_empty() {
+        "metal".to_string()
+    } else {
+        cfg.channel.trim().to_string()
+    };
+    let node_name = cfg
+        .node_name
+        .clone()
+        .unwrap_or_else(|| "dialtone-node".to_string());
+    let effective_caller = if caller_id.trim().is_empty() {
+        load_or_create_secret_key_at(&default_secret_key_path())
+            .map(|k| k.public().to_string())
+            .unwrap_or_default()
+    } else {
+        caller_id.trim().to_string()
+    };
+    tokio::task::block_in_place(|| {
+        tokio::runtime::Handle::current().block_on(dialtone::lease::request_admin_lease(
+            &dialtone::lease::AdminLeaseRequestOpts {
+                hub_url: &hub_url,
+                channel: &channel,
+                node_name: &node_name,
+                caller_id: &effective_caller,
+                target,
+                action,
+                command,
+                reason,
+                ttl_sec: 900,
+                timeout_sec: 600,
+            },
+        ))
+    })
 }
 
 #[tokio::main]
