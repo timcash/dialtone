@@ -1976,16 +1976,18 @@ fn request_admin_lease_via_auth(
     };
     tokio::task::block_in_place(|| {
         tokio::runtime::Handle::current().block_on(dialtone::lease::request_admin_lease(
-            &hub_url,
-            &channel,
-            &node_name,
-            &effective_caller,
-            target,
-            action,
-            command,
-            reason,
-            900,
-            600,
+            &dialtone::lease::AdminLeaseRequestOpts {
+                hub_url: &hub_url,
+                channel: &channel,
+                node_name: &node_name,
+                caller_id: &effective_caller,
+                target,
+                action,
+                command,
+                reason,
+                ttl_sec: 900,
+                timeout_sec: 600,
+            },
         ))
     })
 }

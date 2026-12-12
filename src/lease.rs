@@ -482,57 +482,62 @@ pub async fn request_and_poll_grant(
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct AdminLeaseRequestOpts<'a> {
+    pub hub_url: &'a str,
+    pub channel: &'a str,
+    pub node_name: &'a str,
+    pub caller_id: &'a str,
+    pub target: &'a str,
+    pub action: &'a str,
+    pub command: &'a str,
+    pub reason: Option<&'a str>,
+    pub ttl_sec: u64,
+    pub timeout_sec: u64,
+}
+
 /// Request a 1-tap email-approved `dialtone.admin.lease.v1` directly from `dialtone.earth`
 /// (replaces the legacy `timcash/auth` binary for `dialtone exec --admin` / `dialtone shell --admin`).
 pub async fn request_admin_lease(
-    hub_url: &str,
-    channel: &str,
-    node_name: &str,
-    caller_id: &str,
-    target: &str,
-    action: &str,
-    command: &str,
-    reason: Option<&str>,
-    ttl_sec: u64,
-    timeout_sec: u64,
+    opts: &AdminLeaseRequestOpts<'_>,
 ) -> Result<crate::admin_lease::AdminLease, String> {
-    let hub = hub_url.trim_end_matches('/');
+    let hub = opts.hub_url.trim_end_matches('/');
     let (verifier, challenge) = random_pkce_pair()?;
     let client = crate::update::http_client()?;
 
-    let grant_type = if action == "shell" {
+    let grant_type = if opts.action == "shell" {
         "admin_shell"
     } else {
         "admin_exec"
     };
-    let mode = if command.trim().is_empty() {
+    let mode = if opts.command.trim().is_empty() {
         "window"
     } else {
         "once"
     };
     let cmd_sha256 = if mode == "once" {
-        crate::admin_lease::command_sha256_hex(command)
+        crate::admin_lease::command_sha256_hex(opts.command)
     } else {
         String::new()
     };
-    let safe_node = if node_name.trim().is_empty() {
+    let safe_node = if opts.node_name.trim().is_empty() {
         "dialtone-node"
     } else {
-        node_name.trim()
+        opts.node_name.trim()
     };
-    let scope = format!("admin:{target}:{action}");
+    let scope = format!("admin:{}:{}", opts.target, opts.action);
     let req_body = serde_json::json!({
-        "node_id": caller_id,
+        "node_id": opts.caller_id,
         "node_name": safe_node,
-        "channel": channel,
+        "channel": opts.channel,
         "grant_type": grant_type,
         "scope": scope,
-        "target": target,
-        "action": action,
+        "target": opts.target,
+        "action": opts.action,
         "mode": mode,
         "cmd_sha256": cmd_sha256,
-        "reason": reason.unwrap_or(""),
-        "ttl_sec": ttl_sec.clamp(60, 3600),
+        "reason": opts.reason.unwrap_or(""),
+        "ttl_sec": opts.ttl_sec.clamp(60, 3600),
         "code_challenge": challenge,
     });
     let req_payload =
@@ -564,10 +569,11 @@ pub async fn request_admin_lease(
         .to_string();
 
     eprintln!(
-        "dialtone admin lease: approval email sent via {hub} (grant_id={grant_id}, target={target}, action={action}, mode={mode}). Waiting for 1-tap confirmation..."
+        "dialtone admin lease: approval email sent via {hub} (grant_id={grant_id}, target={}, action={}, mode={mode}). Waiting for 1-tap confirmation...",
+        opts.target, opts.action
     );
 
-    let deadline = Instant::now() + Duration::from_secs(timeout_sec.clamp(10, 900));
+    let deadline = Instant::now() + Duration::from_secs(opts.timeout_sec.clamp(10, 900));
     loop {
         if Instant::now() >= deadline {
             return Err(format!(
