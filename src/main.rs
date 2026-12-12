@@ -107,7 +107,8 @@ fn print_usage() {
          \x20 --relay-url <url>        Use this Iroh relay instead of the public ones (repeatable)\n\
          \x20 --quic-port <port>       Bind the QUIC endpoint to this UDP port\n\
          \x20 --lan                    Also find peers on the local network (mDNS)\n\
-         \x20 --allow-tailnet          Also use Tailscale addresses"
+         \x20 --allow-tailnet          Also use Tailscale addresses\n\
+         \x20 DIALTONE_PROXY_FROM_ENV=1  Opt-in Iroh relay proxy from env + OS CA trust (keeps TLS verification on)"
     );
 }
 

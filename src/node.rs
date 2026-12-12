@@ -498,9 +498,24 @@ pub fn attach_mdns_lookup(endpoint: &Endpoint) -> Option<MdnsAddressLookup> {
     }
 }
 
+pub(crate) fn proxy_from_env_enabled_value(val: Option<&str>) -> bool {
+    val == Some("1")
+}
+
 fn build_endpoint_builder_inner(
     config: &IrohTransportConfig,
     include_mdns: bool,
+) -> Result<iroh::endpoint::Builder, String> {
+    let use_proxy = proxy_from_env_enabled_value(
+        std::env::var("DIALTONE_PROXY_FROM_ENV").ok().as_deref(),
+    );
+    build_endpoint_builder_with_proxy(config, include_mdns, use_proxy)
+}
+
+fn build_endpoint_builder_with_proxy(
+    config: &IrohTransportConfig,
+    include_mdns: bool,
+    proxy_from_env: bool,
 ) -> Result<iroh::endpoint::Builder, String> {
     let mut builder = match (config.dns_lookup, config.relay_mode) {
         (true, IrohRelayPolicy::Disabled) => Endpoint::builder(presets::N0DisableRelay),
@@ -509,6 +524,11 @@ fn build_endpoint_builder_inner(
         (false, _) => Endpoint::builder(presets::Minimal).relay_mode(RelayMode::Default),
     };
 
+    if proxy_from_env {
+        builder = builder
+            .proxy_from_env()
+            .ca_tls_config(iroh::tls::CaTlsConfig::system());
+    }
     let bind_port = config.quic_port.unwrap_or(0);
     if config.exclude_tailnet {
         if let Some(v4) = detect_non_tailnet_ipv4() {
@@ -729,5 +749,38 @@ mod tests {
         assert_eq!(lan.relay_urls().count(), 0);
         let lan_ips: Vec<String> = lan.ip_addrs().map(|a| a.to_string()).collect();
         assert_eq!(lan_ips, vec!["192.168.1.220:60554".to_string()]);
+    }
+
+    #[test]
+    fn proxy_from_env_opt_in_parser_and_endpoint_builder_paths() {
+        // Default / unset / non-"1" values preserve stock Dialtone defaults
+        assert!(!proxy_from_env_enabled_value(None));
+        assert!(!proxy_from_env_enabled_value(Some("")));
+        assert!(!proxy_from_env_enabled_value(Some("0")));
+        assert!(!proxy_from_env_enabled_value(Some("true")));
+        assert!(proxy_from_env_enabled_value(Some("1")));
+
+        // Verify both default (proxy_from_env=false) and enabled (proxy_from_env=true)
+        // endpoint builders bind cleanly with TLS verification enabled.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let cfg = IrohTransportConfig::local_offline();
+        rt.block_on(async {
+            let ep_default = build_endpoint_builder_with_proxy(&cfg, false, false)
+                .expect("default builder should succeed")
+                .bind()
+                .await
+                .expect("default endpoint should bind");
+            ep_default.close().await;
+
+            let ep_proxy = build_endpoint_builder_with_proxy(&cfg, false, true)
+                .expect("proxy_from_env builder should succeed")
+                .bind()
+                .await
+                .expect("proxy_from_env endpoint should bind with system CA");
+            ep_proxy.close().await;
+        });
     }
 }

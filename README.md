@@ -213,6 +213,7 @@ transport (the default: relays on, no public DNS or DHT, Tailscale addresses lef
   --quic-port <port>       Bind the QUIC endpoint to this UDP port
   --lan                    Also find peers on the local network (mDNS)
   --allow-tailnet          Also use Tailscale addresses
+  DIALTONE_PROXY_FROM_ENV=1  Opt-in Iroh relay proxy from env + OS CA trust (keeps TLS verification on; requires CONNECT + WebSocket upgrade to /relay)
 ```
 
 ### Quick Start & CLI Examples
