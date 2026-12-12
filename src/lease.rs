@@ -1,7 +1,7 @@
 //! Temporary, scoped grant client (`dialtone lease`) backed by `dialtone.earth`.
 //!
 //! Wire-compatible with:
-//! - `dialtone-earth/registry/worker/grants.ts` (`/api/grants/request`, `/api/grants/poll`, `/api/grants/pubkey`)
+//! - `dialtone.earth` grants API (`/api/grants/request`, `/api/grants/poll`, `/api/grants/pubkey`)
 //! - `AUTHBOX1` sealed envelopes (X25519 + HKDF-SHA256 + AES-256-GCM) matching `timcash/auth/internal/authbox`
 //! - `dialtone.grant.lease.v1` offline-verifiable Ed25519 grant leases.
 
@@ -212,8 +212,8 @@ pub fn seal_authbox1(recipient_auth_pub: &str, plaintext: &[u8]) -> Result<Vec<u
     let mut nonce_bytes = [0u8; 12];
     rng.fill(&mut nonce_bytes)
         .map_err(|_| "generate AES-GCM nonce failed")?;
-    let unbound = UnboundKey::new(&AES_256_GCM, &aes_key_bytes)
-        .map_err(|_| "init AES-256-GCM key failed")?;
+    let unbound =
+        UnboundKey::new(&AES_256_GCM, &aes_key_bytes).map_err(|_| "init AES-256-GCM key failed")?;
     let key = LessSafeKey::new(unbound);
     let mut in_out = plaintext.to_vec();
     key.seal_in_place_append_tag(
@@ -269,8 +269,8 @@ pub fn open_authbox1(
     .map_err(|_| "x25519 agreement failed")?
     .map_err(|e| e.to_string())?;
 
-    let unbound = UnboundKey::new(&AES_256_GCM, &aes_key_bytes)
-        .map_err(|_| "init AES-256-GCM key failed")?;
+    let unbound =
+        UnboundKey::new(&AES_256_GCM, &aes_key_bytes).map_err(|_| "init AES-256-GCM key failed")?;
     let key = LessSafeKey::new(unbound);
     let mut buf = box_bytes[header_len..].to_vec();
     let plain = key
@@ -285,8 +285,7 @@ pub fn open_authbox1(
 
 fn write_secret_file_0600(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
+        fs::create_dir_all(parent).map_err(|e| format!("create dir {}: {e}", parent.display()))?;
     }
     let tmp = path.with_extension("tmp");
     fs::write(&tmp, bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
@@ -325,19 +324,16 @@ pub async fn request_and_poll_grant(
     let client = crate::update::http_client()?;
 
     // Fetch optional pinned Ed25519 verifying key up front.
-    let expected_pubkey: Option<String> = match client
-        .get(format!("{hub}/api/grants/pubkey"))
-        .send()
-        .await
-    {
-        Ok(r) if r.status().is_success() => r
-            .bytes()
-            .await
-            .ok()
-            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-            .and_then(|v| v.get("pubkey").and_then(|p| p.as_str()).map(str::to_string)),
-        _ => None,
-    };
+    let expected_pubkey: Option<String> =
+        match client.get(format!("{hub}/api/grants/pubkey")).send().await {
+            Ok(r) if r.status().is_success() => r
+                .bytes()
+                .await
+                .ok()
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                .and_then(|v| v.get("pubkey").and_then(|p| p.as_str()).map(str::to_string)),
+            _ => None,
+        };
 
     let req_body = serde_json::json!({
         "node_id": opts.node_id,
@@ -539,7 +535,12 @@ mod tests {
         // Expired fails closed
         assert!(verify_grant_lease(&lease, Some(&pub_str), 1_800_001_800).is_err());
         // Wrong pinned pubkey fails closed
-        assert!(verify_grant_lease(&lease, Some(&format!("ed25519:{}", "0".repeat(64))), 1_800_000_500).is_err());
+        assert!(verify_grant_lease(
+            &lease,
+            Some(&format!("ed25519:{}", "0".repeat(64))),
+            1_800_000_500
+        )
+        .is_err());
         // Tampered scope fails closed
         let mut tampered = lease.clone();
         tampered.scope = "gcp:admin".to_string();

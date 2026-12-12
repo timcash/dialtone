@@ -209,16 +209,23 @@ impl ChannelManifest {
 
     /// Revoke a peer's Ed25519 NodeId on this channel, bump `seq`, and re-sign.
     /// Refuses revoking the channel admin itself.
-    pub fn revoke_node(&mut self, node_id: &str, admin_key: &iroh::SecretKey) -> Result<(), String> {
-        let parsed: iroh::EndpointId = node_id
-            .trim()
-            .parse()
-            .map_err(|_| format!("invalid node_id {node_id:?}: expected 64-hex Ed25519 EndpointId"))?;
+    pub fn revoke_node(
+        &mut self,
+        node_id: &str,
+        admin_key: &iroh::SecretKey,
+    ) -> Result<(), String> {
+        let parsed: iroh::EndpointId = node_id.trim().parse().map_err(|_| {
+            format!("invalid node_id {node_id:?}: expected 64-hex Ed25519 EndpointId")
+        })?;
         let canonical = parsed.to_string();
         if canonical.eq_ignore_ascii_case(&self.admin) {
             return Err("refusing to revoke the channel admin node_id".to_string());
         }
-        if !self.revoked_nodes.iter().any(|n| n.eq_ignore_ascii_case(&canonical)) {
+        if !self
+            .revoked_nodes
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case(&canonical))
+        {
             self.revoked_nodes.push(canonical);
             self.revoked_nodes.sort();
         }
@@ -231,10 +238,9 @@ impl ChannelManifest {
         node_id: &str,
         admin_key: &iroh::SecretKey,
     ) -> Result<(), String> {
-        let parsed: iroh::EndpointId = node_id
-            .trim()
-            .parse()
-            .map_err(|_| format!("invalid node_id {node_id:?}: expected 64-hex Ed25519 EndpointId"))?;
+        let parsed: iroh::EndpointId = node_id.trim().parse().map_err(|_| {
+            format!("invalid node_id {node_id:?}: expected 64-hex Ed25519 EndpointId")
+        })?;
         let canonical = parsed.to_string();
         self.revoked_nodes
             .retain(|n| !n.eq_ignore_ascii_case(&canonical));
@@ -1225,7 +1231,10 @@ mod tests {
         assert_eq!(manifest.revoked_nodes, vec![peer_a.clone()]);
         manifest.verify().unwrap();
         save_channel_manifest(&dir, &manifest).unwrap();
-        assert_eq!(revoked_nodes_for_channel(&dir, Some(cid)), vec![peer_a.clone()]);
+        assert_eq!(
+            revoked_nodes_for_channel(&dir, Some(cid)),
+            vec![peer_a.clone()]
+        );
 
         // Tampering with revoked_nodes invalidates signature.
         let mut tampered = manifest.clone();
