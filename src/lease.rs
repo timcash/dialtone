@@ -482,6 +482,148 @@ pub async fn request_and_poll_grant(
     }
 }
 
+/// Request a 1-tap email-approved `dialtone.admin.lease.v1` directly from `dialtone.earth`
+/// (replaces the legacy `timcash/auth` binary for `dialtone exec --admin` / `dialtone shell --admin`).
+pub async fn request_admin_lease(
+    hub_url: &str,
+    channel: &str,
+    node_name: &str,
+    caller_id: &str,
+    target: &str,
+    action: &str,
+    command: &str,
+    reason: Option<&str>,
+    ttl_sec: u64,
+    timeout_sec: u64,
+) -> Result<crate::admin_lease::AdminLease, String> {
+    let hub = hub_url.trim_end_matches('/');
+    let (verifier, challenge) = random_pkce_pair()?;
+    let client = crate::update::http_client()?;
+
+    let grant_type = if action == "shell" {
+        "admin_shell"
+    } else {
+        "admin_exec"
+    };
+    let mode = if command.trim().is_empty() {
+        "window"
+    } else {
+        "once"
+    };
+    let cmd_sha256 = if mode == "once" {
+        crate::admin_lease::command_sha256_hex(command)
+    } else {
+        String::new()
+    };
+    let safe_node = if node_name.trim().is_empty() {
+        "dialtone-node"
+    } else {
+        node_name.trim()
+    };
+    let scope = format!("admin:{target}:{action}");
+    let req_body = serde_json::json!({
+        "node_id": caller_id,
+        "node_name": safe_node,
+        "channel": channel,
+        "grant_type": grant_type,
+        "scope": scope,
+        "target": target,
+        "action": action,
+        "mode": mode,
+        "cmd_sha256": cmd_sha256,
+        "reason": reason.unwrap_or(""),
+        "ttl_sec": ttl_sec.clamp(60, 3600),
+        "code_challenge": challenge,
+    });
+    let req_payload =
+        serde_json::to_vec(&req_body).map_err(|e| format!("encode admin grant request: {e}"))?;
+    let req_resp = client
+        .post(format!("{hub}/api/grants/request"))
+        .header("Content-Type", "application/json")
+        .body(req_payload)
+        .send()
+        .await
+        .map_err(|e| format!("POST {hub}/api/grants/request failed: {e}"))?;
+    let status_code = req_resp.status();
+    let req_bytes = req_resp
+        .bytes()
+        .await
+        .map_err(|e| format!("read grant response: {e}"))?;
+    let req_json: serde_json::Value = serde_json::from_slice(&req_bytes).unwrap_or_default();
+    if !status_code.is_success() {
+        let msg = req_json
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("admin grant request rejected");
+        return Err(format!("admin grant rejected ({status_code}): {msg}"));
+    }
+    let grant_id = req_json
+        .get("grant_id")
+        .and_then(|v| v.as_str())
+        .ok_or("grant response missing grant_id")?
+        .to_string();
+
+    eprintln!(
+        "dialtone admin lease: approval email sent via {hub} (grant_id={grant_id}, target={target}, action={action}, mode={mode}). Waiting for 1-tap confirmation..."
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(timeout_sec.clamp(10, 900));
+    loop {
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "timed out waiting for admin lease approval ({grant_id})"
+            ));
+        }
+        let poll_payload = serde_json::to_vec(&serde_json::json!({
+            "grant_id": grant_id,
+            "code_verifier": verifier,
+        }))
+        .map_err(|e| format!("encode poll request: {e}"))?;
+        let poll_resp = client
+            .post(format!("{hub}/api/grants/poll"))
+            .header("Content-Type", "application/json")
+            .body(poll_payload)
+            .send()
+            .await
+            .map_err(|e| format!("POST {hub}/api/grants/poll failed: {e}"))?;
+        let poll_status = poll_resp.status();
+        let poll_bytes = poll_resp
+            .bytes()
+            .await
+            .map_err(|e| format!("read poll response: {e}"))?;
+        let poll_json: serde_json::Value = serde_json::from_slice(&poll_bytes).unwrap_or_default();
+        if !poll_status.is_success() {
+            let msg = poll_json
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("poll failed");
+            return Err(format!("admin grant poll error ({poll_status}): {msg}"));
+        }
+        match poll_json
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("pending")
+        {
+            "pending" => {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            }
+            "denied" => return Err(format!("admin grant '{grant_id}' was denied")),
+            "revoked" => return Err(format!("admin grant '{grant_id}' was revoked")),
+            "approved" => {
+                let raw = poll_json
+                    .get("admin_lease")
+                    .cloned()
+                    .ok_or("approved response missing admin_lease (is LEASE_SIGNING_KEY configured on dialtone.earth?)")?;
+                let lease: crate::admin_lease::AdminLease =
+                    serde_json::from_value(raw).map_err(|e| format!("parse admin_lease: {e}"))?;
+                return Ok(lease);
+            }
+            other => return Err(format!("unexpected admin grant status '{other}'")),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

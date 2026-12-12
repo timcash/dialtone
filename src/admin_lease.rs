@@ -1,8 +1,8 @@
 //! Ed25519-signed 1-click email admin leases (`dialtone.admin.lease.v1`).
 //!
-//! Issued by `auth.dialtone.earth` when the human approver clicks "Approve ONCE"
-//! (single-command, bound to `sha256(command)` + one-time nonce) or "Approve 15m"
-//! (time-limited window for `exec` + `shell` on a target node).
+//! Issued by `dialtone.earth` (`/api/grants/request` + 1-tap `/auth/grant`) when the human
+//! approver confirms a single-command (`mode = "once"`, bound to `sha256(command)` + one-time
+//! nonce) or time-limited window (`mode = "window"`) for `exec` + `shell` on a target node.
 //!
 //! Verified 100% offline by the target Dialtone daemon using the pinned Ed25519
 //! approver public key (`~/.dialtone/admin-approver.pub` or `DIALTONE_ADMIN_APPROVER_PUBKEY`).
@@ -18,8 +18,7 @@ use sha2::{Digest, Sha256};
 
 pub const ADMIN_LEASE_SCHEMA: &str = "dialtone.admin.lease.v1";
 
-/// Default pinned approver public key for `auth.dialtone.earth`.
-/// Can be overridden via `~/.dialtone/admin-approver.pub` or `DIALTONE_ADMIN_APPROVER_PUBKEY`.
+/// Default pinned approver public key (overridden via `~/.dialtone/admin-approver.pub` or `DIALTONE_ADMIN_APPROVER_PUBKEY`).
 pub const DEFAULT_APPROVER_PUBKEY_HEX: &str =
     "fb1d0f0872c845f3283aa73178c85079cf680a700922c83fba18c705111d7b9d";
 
