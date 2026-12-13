@@ -169,13 +169,20 @@ pub fn install_persistent_os_daemon(
     let log_path = state_dir.join("daemon.log");
     let os_kind = std::env::consts::OS;
 
-    if let Some(sec) = secret_key.filter(|s| !s.trim().is_empty()) {
+    if let Some(sec) = secret_key
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && !s.starts_with(crate::mesh::OPEN_INVITE_PREFIX)
+                && !s.starts_with(crate::mesh::INVITE_PREFIX)
+        })
+    {
         let cfg_path = state_dir.join("config.json");
         let mut cfg = crate::mesh::load_mesh_config(&cfg_path);
         cfg.node_name = Some(node.to_string());
         cfg.listen_addr = Some(listen.to_string());
         let ch = cfg.channel.clone();
-        cfg.apply_secret(&ch, sec.trim());
+        cfg.apply_secret(&ch, sec);
         let _ = crate::mesh::save_mesh_config(&cfg_path, &cfg);
     }
 

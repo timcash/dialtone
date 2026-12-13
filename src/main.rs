@@ -2940,11 +2940,16 @@ async fn main() {
                         Ok(())
                     } else {
                         println!(
-                            "Joined channel '{}' as '{}'.",
+                            "Joined channel '{}' ({}) as '{}'.",
                             report["channel"].as_str().unwrap_or_default(),
+                            report["channel_fingerprint"].as_str().unwrap_or_default(),
                             opts.node
                         );
-                        install_and_start(&opts)
+                        // Invite was already redeemed into config.json; never re-apply the
+                        // dialtone-invite-v2:... string as a raw channel secret during daemon install.
+                        let mut install_opts = opts.clone();
+                        install_opts.secret_key = None;
+                        install_and_start(&install_opts)
                     }
                 }
             }
