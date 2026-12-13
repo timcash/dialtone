@@ -2947,9 +2947,9 @@ async fn main() {
                         );
                         // Invite was already redeemed into config.json; never re-apply the
                         // dialtone-invite-v2:... string as a raw channel secret during daemon install.
-                        let mut install_opts = opts.clone();
-                        install_opts.secret_key = None;
-                        install_and_start(&install_opts)
+                        let mut opts = opts;
+                        opts.secret_key = None;
+                        install_and_start(&opts)
                     }
                 }
             }
