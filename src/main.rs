@@ -725,6 +725,8 @@ fn self_beat(
         observed_remote_addrs: vec!["local:self".to_string()],
         tailnet_used: false,
         devices: Vec::new(),
+        route_metrics: None,
+        presence: None,
         version: dialtone::update::running_version().to_string(),
         geo_location: cached_local_public_ip_geo(),
         probe: None,
@@ -1120,17 +1122,25 @@ fn restart_running_node(listen: &str, token: &str) -> bool {
 /// new binary. Where no service can be installed (a container without systemd, say) the node
 /// keeps itself running, and restarts after updates and crashes, but does not start at boot.
 fn install_and_start(opts: &CliOptions) -> Result<(), String> {
-    use dialtone::deploy::{custom_state_dir, place_binary, start_detached, start_service};
+    use dialtone::deploy::{
+        custom_state_dir, place_binary, start_detached, start_service, stop_existing_supervisor,
+    };
     let state = dialtone::mesh::default_state_dir();
     let log = state.join("daemon.log");
     let token = load_or_create_api_token().unwrap_or_default();
-    let running = local_daemon_http_json(&opts.listen, "GET", "/api/net", None, &token, 2).is_ok();
-    // A running node that is not restarted would keep the store, and a second one could not
-    // start. One that does not come back (an older release with nothing to start it again) is
-    // started here.
+    let is_up = || local_daemon_http_json(&opts.listen, "GET", "/api/net", None, &token, 2).is_ok();
+    let running = is_up();
+    // Single-instance takeover: if a node is already serving on `opts.listen`, restart it cleanly
+    // in place instead of spawning a second supervisor that fights over `~/.dialtone/blobs`.
     let start_without_service = |bin: &std::path::Path| -> Result<String, String> {
-        if running && restart_running_node(&opts.listen, &token) {
-            return Ok("the running node restarted into it".into());
+        if running {
+            if restart_running_node(&opts.listen, &token) {
+                return Ok("the running node restarted cleanly into the new binary".into());
+            }
+            if is_up() {
+                return Ok("the running node is already healthy (skipped duplicate start)".into());
+            }
+            let _ = stop_existing_supervisor(&state);
         }
         let pid = start_detached(bin, &opts.node, &opts.listen, &log)?;
         Ok(format!("started it (pid {pid})"))
@@ -1148,14 +1158,16 @@ fn install_and_start(opts: &CliOptions) -> Result<(), String> {
             install_persistent_os_daemon(&opts.node, &opts.listen, opts.secret_key.as_deref())?;
         let bin = std::path::PathBuf::from(&rep.program_path);
         let service = if running && cfg!(windows) {
-            // The Windows login loop restarts the node it runs; starting the task again would
-            // run a second one.
             local_daemon_http_json(&opts.listen, "POST", "/api/restart", None, &token, 5)?;
             println!(
                 "Installed {}; the running node restarts into it.",
                 bin.display()
             );
             true
+        } else if rep.status == "installed_watchdog" {
+            let how = start_without_service(&bin)?;
+            println!("Installed {}; {how}. {}", bin.display(), rep.instructions);
+            rep.survives_restarts
         } else if let Err(e) = start_service() {
             let how = start_without_service(&bin)?;
             println!(
@@ -1174,7 +1186,7 @@ fn install_and_start(opts: &CliOptions) -> Result<(), String> {
         };
         let mut cfg = load_mesh_config(&default_config_path());
         cfg.daemon_installed = service;
-        cfg.daemon_service_path = service.then(|| rep.service_unit_path.clone());
+        cfg.daemon_service_path = Some(rep.service_unit_path.clone());
         cfg.updated_at_unix = now_unix();
         save_mesh_config(&default_config_path(), &cfg)?;
         bin
@@ -2883,12 +2895,16 @@ async fn main() {
             // A node that has just started serves its API before its endpoint is up, and
             // answers "node not running" until then.
             let started = std::time::Instant::now();
+            let mut body = json!({ "ttl_secs": opts.invite_ttl_secs });
+            if let Some(ref req_ch) = opts.log_channel {
+                body["channel"] = json!(req_ch);
+            }
             let resp = loop {
                 match local_daemon_http_json(
                     &listen,
                     "POST",
                     "/api/invites",
-                    Some(&json!({ "ttl_secs": opts.invite_ttl_secs })),
+                    Some(&body),
                     &api_token,
                     10,
                 ) {
@@ -2914,11 +2930,23 @@ async fn main() {
                         .and_then(|v| v.as_str())
                         .unwrap_or_default()
                 );
-                eprintln!(
-                    "Invite to channel '{}', valid until {} (unix). Any node joins with:\n  dialtone join <invite>",
-                    resp.get("channel").and_then(|v| v.as_str()).unwrap_or_default(),
-                    resp.get("expires_at_unix").and_then(|v| v.as_u64()).unwrap_or_default()
-                );
+                let ch = resp.get("channel").and_then(|v| v.as_str()).unwrap_or_default();
+                let cid = resp.get("channel_id").and_then(|v| v.as_str()).unwrap_or_default();
+                let exp = resp.get("expires_at_unix").and_then(|v| v.as_u64()).unwrap_or_default();
+                if cid.is_empty() {
+                    eprintln!(
+                        "Invite to channel '{ch}', valid until {exp} (unix). Any node joins with:\n  dialtone join <invite>"
+                    );
+                } else {
+                    eprintln!(
+                        "Invite to channel '{ch}' ({cid}), valid until {exp} (unix). Any node joins with:\n  dialtone join <invite>"
+                    );
+                }
+                if let Some(warnings) = resp.get("warnings").and_then(|v| v.as_array()) {
+                    for w in warnings.iter().filter_map(|v| v.as_str()) {
+                        eprintln!("warning: {w}");
+                    }
+                }
             }
             Ok(())
         })(),

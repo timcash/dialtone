@@ -560,8 +560,62 @@ impl NodeState {
 
     pub fn refresh_live_alerts(&mut self) {
         let now = now_unix();
+        let self_id = self.iroh_runtime.node_id.clone();
         let mut live_alerts = Vec::new();
-        for peer in &self.nodes {
+        for peer in &mut self.nodes {
+            let interval = peer.beat_interval_secs.max(1);
+            let age = now.saturating_sub(peer.updated_at_unix);
+            let is_self = !self_id.is_empty() && peer.node_id == self_id;
+            let missed = if is_self {
+                0
+            } else {
+                (age / interval).min(u32::MAX as u64) as u32
+            };
+            let status = if missed >= 3 {
+                "offline"
+            } else if missed >= 2 {
+                "degraded"
+            } else {
+                "online"
+            };
+            match &mut peer.presence {
+                Some(p) => {
+                    p.missed_heartbeats = missed;
+                    p.status = status.to_string();
+                    if p.first_seen_unix == 0 {
+                        p.first_seen_unix = peer.updated_at_unix.max(now);
+                    }
+                    if p.last_heartbeat_unix == 0 {
+                        p.last_heartbeat_unix = peer.updated_at_unix;
+                    }
+                }
+                None => {
+                    peer.presence = Some(crate::mesh::PeerPresence {
+                        first_seen_unix: peer.updated_at_unix.max(now),
+                        last_heartbeat_unix: peer.updated_at_unix,
+                        heartbeat_count: 1,
+                        missed_heartbeats: missed,
+                        status: status.to_string(),
+                    });
+                }
+            }
+            // Hysteresis: alert only after repeated (>= 3) missed heartbeats so transient jitter never pages.
+            if !is_self && missed >= 3 {
+                live_alerts.push(AlertRecord {
+                    id: format!("alert-{}-missed-beats", peer.node),
+                    target_node: peer.node.clone(),
+                    status: "active".to_string(),
+                    severity: "warning".to_string(),
+                    source: "heartbeat_hysteresis".to_string(),
+                    summary: format!(
+                        "Node {} missed {} consecutive heartbeats (last beat {}s ago)",
+                        peer.node, missed, age
+                    ),
+                    stats_ref: format!("dialtone://{}/presence", peer.node),
+                    last_seen_unix: now,
+                    acknowledged_by: None,
+                });
+            }
             if let Some(ref summary) = peer.summary_stats {
                 if summary.thrashing_detected {
                     live_alerts.push(AlertRecord {
@@ -870,6 +924,8 @@ impl NodeState {
             observed_remote_addrs: Vec::new(),
             tailnet_used: false,
             devices: Vec::new(),
+            route_metrics: None,
+            presence: None,
             version: crate::update::running_version().to_string(),
             geo_location: cached_local_public_ip_geo(),
             probe: None,
@@ -1846,22 +1902,54 @@ fn route_request(
                 .get("ttl_secs")
                 .and_then(Value::as_u64)
                 .unwrap_or(86_400);
+            let expected_channel = parsed
+                .get("channel")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let expected_channel_id = parsed
+                .get("channel_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             let Some(joins) = st.joins.clone() else {
                 return write_json(&mut stream, 503, &json!({ "error": "node not running" }));
             };
+            let now = now_unix();
+            let live_peer_ids: std::collections::HashSet<String> = st
+                .nodes
+                .iter()
+                .filter(|n| now.saturating_sub(n.updated_at_unix) <= crate::mesh::DEFAULT_PEER_TTL_SECS)
+                .map(|n| n.node_id.clone())
+                .collect();
             drop(st);
-            match joins.mint(ttl).and_then(|inv| Ok((inv.to_text()?, inv))) {
-                Ok((text, inv)) => write_json(
+            match joins
+                .mint_checked(
+                    ttl,
+                    expected_channel.as_deref(),
+                    expected_channel_id.as_deref(),
+                    &live_peer_ids,
+                )
+                .and_then(|minted| Ok((minted.invite.to_text()?, minted)))
+            {
+                Ok((text, minted)) => write_json(
                     &mut stream,
                     200,
                     &json!({
                         "invite": text,
-                        "channel": inv.channel,
-                        "expires_at_unix": inv.expires_at_unix,
-                        "seeds": inv.seeds.iter().map(|s| s.node_id.clone()).collect::<Vec<_>>()
+                        "channel": minted.invite.channel,
+                        "channel_id": minted.channel_id,
+                        "expires_at_unix": minted.invite.expires_at_unix,
+                        "seeds": minted.invite.seeds.iter().map(|s| s.node_id.clone()).collect::<Vec<_>>(),
+                        "warnings": minted.warnings,
                     }),
                 ),
-                Err(err) => write_json(&mut stream, 400, &json!({ "error": err })),
+                Err(err) => {
+                    let status = if err.contains("mismatch") { 409 } else { 400 };
+                    write_json(&mut stream, status, &json!({ "error": err }))
+                }
             }
         }
         ("POST", "/api/exec") => {

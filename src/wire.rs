@@ -306,6 +306,8 @@ pub fn decode_beat(bytes: &[u8]) -> Result<Beat, String> {
         observed_remote_addrs: Vec::new(),
         tailnet_used: false,
         devices: Vec::new(),
+        route_metrics: None,
+        presence: None,
         version: match ext.version {
             (0, 0, 0) => String::new(),
             (a, b, c) => format!("{a}.{b}.{c}"),

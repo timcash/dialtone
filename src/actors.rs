@@ -354,6 +354,8 @@ const DIRECT_RTT_WINDOW: usize = 3;
 /// neighbor from the connection iroh-gossip already has open (`GossipConnections`), and how
 /// iroh reaches it (direct IP, relay, tailnet). Nothing is sent: QUIC measures the Rtt from
 /// the acknowledgements of the gossip itself. The Rtts, by NodeId, go into this node's beats.
+const ROUTE_RTT_HISTORY_MAX: usize = 32;
+
 async fn paths_actor(
     ctx: Ctx,
     rtt_tx: watch::Sender<BTreeMap<String, f64>>,
@@ -361,6 +363,7 @@ async fn paths_actor(
 ) {
     let mut tick = every(PATHS_INTERVAL);
     let mut direct_window: HashMap<EndpointId, VecDeque<f64>> = HashMap::new();
+    let mut rtt_history: HashMap<EndpointId, VecDeque<f64>> = HashMap::new();
     loop {
         tokio::select! {
             _ = ctx.cancel.cancelled() => break,
@@ -377,10 +380,12 @@ async fn paths_actor(
             .unwrap_or_default();
         let neighbor_set: HashSet<EndpointId> = neighbors.iter().copied().collect();
         direct_window.retain(|id, _| neighbor_set.contains(id));
+        rtt_history.retain(|id, _| neighbor_set.contains(id));
 
         let mut rtt = BTreeMap::new();
         let mut direct_map = HashMap::new();
         for pid in &neighbors {
+            let mut route_sample: Option<(bool, f64, f64, f64, u32)> = None;
             if let Some(path) = ctx.gossip_conns.path(pid) {
                 direct_map.insert(*pid, path.direct);
                 if path.rtt_ms > 0.0 {
@@ -396,6 +401,17 @@ async fn paths_actor(
                         path.rtt_ms
                     };
                     rtt.insert(pid.to_string(), reported);
+
+                    let hist = rtt_history.entry(*pid).or_default();
+                    hist.push_back(reported);
+                    while hist.len() > ROUTE_RTT_HISTORY_MAX {
+                        hist.pop_front();
+                    }
+                    let slice: Vec<f64> = hist.iter().copied().collect();
+                    let p50 = dialtone::mesh::percentile_ms(&slice, 0.50);
+                    let p95 = dialtone::mesh::percentile_ms(&slice, 0.95);
+                    let last = (reported * 10.0).round() / 10.0;
+                    route_sample = Some((path.direct, last, p50, p95, slice.len() as u32));
                 }
             }
             let observed = tokio::time::timeout(
@@ -403,16 +419,48 @@ async fn paths_actor(
                 observe_peer_remote_addrs(&ctx.endpoint, &pid.to_string()),
             )
             .await;
-            if let Ok((addrs, tailnet)) = observed {
-                if !addrs.is_empty() {
-                    let id = pid.to_string();
-                    ctx.with_state(|st| {
-                        if let Some(peer) = st.nodes.iter_mut().find(|n| n.node_id == id) {
-                            peer.observed_remote_addrs = addrs;
-                            peer.tailnet_used = tailnet;
+            let id = pid.to_string();
+            let observed_ok = observed.ok();
+            if observed_ok.is_some() || route_sample.is_some() {
+                ctx.with_state(|st| {
+                    if let Some(peer) = st.nodes.iter_mut().find(|n| n.node_id == id) {
+                        if let Some((addrs, tailnet)) = observed_ok {
+                            if !addrs.is_empty() {
+                                peer.observed_remote_addrs = addrs;
+                                peer.tailnet_used = tailnet;
+                            }
                         }
-                    });
-                }
+                        if let Some((is_direct, last, p50, p95, count)) = route_sample {
+                            let relay_url = peer
+                                .iroh_transport
+                                .advertised_relay_urls
+                                .first()
+                                .cloned()
+                                .or_else(|| {
+                                    peer.observed_remote_addrs
+                                        .iter()
+                                        .find_map(|a| a.strip_prefix("relay:"))
+                                        .map(str::to_string)
+                                });
+                            let relay_region = relay_url
+                                .as_deref()
+                                .and_then(dialtone::mesh::relay_region_from_url);
+                            peer.route_metrics = Some(dialtone::mesh::PeerRouteMetrics {
+                                route: if is_direct {
+                                    "direct".to_string()
+                                } else {
+                                    "relay".to_string()
+                                },
+                                relay_url,
+                                relay_region,
+                                last_rtt_ms: last,
+                                p50_rtt_ms: p50,
+                                p95_rtt_ms: p95,
+                                sample_count: count,
+                            });
+                        }
+                    }
+                });
             }
         }
         rtt_tx.send_replace(rtt);

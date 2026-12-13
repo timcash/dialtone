@@ -1448,6 +1448,85 @@ pub struct StoreStats {
     pub latest_digest: Option<String>,
 }
 
+/// Per-peer route and latency distribution tracked locally by the observing node.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PeerRouteMetrics {
+    /// "direct", "relay", or "unknown".
+    pub route: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_region: Option<String>,
+    pub last_rtt_ms: f64,
+    pub p50_rtt_ms: f64,
+    pub p95_rtt_ms: f64,
+    pub sample_count: u32,
+}
+
+/// Per-peer lifecycle timestamps and heartbeat hysteresis tracked locally.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PeerPresence {
+    pub first_seen_unix: u64,
+    pub last_heartbeat_unix: u64,
+    pub heartbeat_count: u64,
+    pub missed_heartbeats: u32,
+    /// "online", "degraded", or "offline".
+    pub status: String,
+}
+
+/// Infer a human-readable relay region from an Iroh relay URL (e.g. `use1-1.relay.n0.iroh.link` -> `us-east`).
+pub fn relay_region_from_url(url: &str) -> Option<String> {
+    let trimmed = url.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed == "none" {
+        return None;
+    }
+    let host = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(&trimmed)
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("");
+    if host.is_empty() {
+        return None;
+    }
+    let first = host.split('.').next().unwrap_or(host);
+    if first.starts_with("use") || first.contains("us-east") || first.contains("iad") {
+        Some("us-east".to_string())
+    } else if first.starts_with("usw") || first.contains("us-west") || first.contains("sjc") || first.contains("lax") {
+        Some("us-west".to_string())
+    } else if first.starts_with("usc") || first.contains("us-central") {
+        Some("us-central".to_string())
+    } else if first.starts_with("euw") || first.starts_with("euc") || first.contains("eu-") || first.contains("fra") || first.contains("ams") {
+        Some("eu-west".to_string())
+    } else if first.starts_with("aps") || first.starts_with("apne") || first.starts_with("apse") || first.contains("asia") || first.contains("sin") || first.contains("tok") {
+        Some("ap-asia".to_string())
+    } else {
+        Some(first.to_string())
+    }
+}
+
+/// Nearest-rank percentile over a non-empty RTT sample slice (rounded to 0.1 ms).
+pub fn percentile_ms(samples: &[f64], p: f64) -> f64 {
+    let mut vals: Vec<f64> = samples
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .collect();
+    if vals.is_empty() {
+        return 0.0;
+    }
+    vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let clamped = p.clamp(0.0, 1.0);
+    let idx = ((vals.len() as f64 * clamped).ceil() as usize)
+        .saturating_sub(1)
+        .min(vals.len() - 1);
+    (vals[idx] * 10.0).round() / 10.0
+}
+
 /// One of a node's gossip neighbors, as its beat names it: a NodeId prefix
 /// (`wire::NEIGHBOR_PREFIX_BYTES`) and QUIC's Rtt estimate to it (0 when unknown).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1522,6 +1601,12 @@ pub struct Beat {
     /// The node's devices, from its latest inventory (never sent in a beat).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub devices: Vec<crate::devices::Device>,
+    /// Route and rolling latency percentiles observed locally (never sent on the wire).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_metrics: Option<PeerRouteMetrics>,
+    /// Peer join time, last heartbeat, and missed-heartbeat hysteresis (never sent on the wire).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presence: Option<PeerPresence>,
 }
 
 impl Beat {
@@ -2240,6 +2325,11 @@ pub use crate::now_unix;
 /// Prune peer beat entries older than `ttl_secs`.
 /// Insert or update a node's latest beat. Nodes are identified by NodeId (names can collide).
 pub fn merge_beat(nodes: &mut Vec<Beat>, mut beat: Beat) {
+    let now = if beat.updated_at_unix > 0 {
+        beat.updated_at_unix
+    } else {
+        now_unix()
+    };
     if let Some(existing) = nodes.iter_mut().find(|n| n.node_id == beat.node_id) {
         if beat.summary_stats.is_none() {
             beat.summary_stats = existing.summary_stats.clone();
@@ -2281,8 +2371,34 @@ pub fn merge_beat(nodes: &mut Vec<Beat>, mut beat: Beat) {
             beat.observed_remote_addrs = std::mem::take(&mut existing.observed_remote_addrs);
             beat.tailnet_used = existing.tailnet_used;
         }
+        if beat.route_metrics.is_none() {
+            beat.route_metrics = existing.route_metrics.take();
+        }
+        let prev_presence = existing.presence.take();
+        let first_seen = prev_presence
+            .as_ref()
+            .map(|p| p.first_seen_unix)
+            .filter(|t| *t > 0)
+            .unwrap_or(now);
+        let prev_count = prev_presence.as_ref().map(|p| p.heartbeat_count).unwrap_or(0);
+        beat.presence = Some(PeerPresence {
+            first_seen_unix: first_seen,
+            last_heartbeat_unix: now,
+            heartbeat_count: prev_count.saturating_add(1),
+            missed_heartbeats: 0,
+            status: "online".to_string(),
+        });
         *existing = beat;
     } else {
+        if beat.presence.is_none() {
+            beat.presence = Some(PeerPresence {
+                first_seen_unix: now,
+                last_heartbeat_unix: now,
+                heartbeat_count: 1,
+                missed_heartbeats: 0,
+                status: "online".to_string(),
+            });
+        }
         nodes.push(beat);
     }
 }
@@ -2459,6 +2575,8 @@ mod tests {
             observed_remote_addrs: Vec::new(),
             tailnet_used: false,
             devices: Vec::new(),
+            route_metrics: None,
+            presence: None,
             geo_location: None,
             probe: None,
             store: None,
@@ -2516,6 +2634,8 @@ mod tests {
             observed_remote_addrs: Vec::new(),
             tailnet_used: false,
             devices: Vec::new(),
+            route_metrics: None,
+            presence: None,
             geo_location: None,
             probe: None,
             store: None,
@@ -2680,6 +2800,8 @@ mod tests {
             observed_remote_addrs: Vec::new(),
             tailnet_used: false,
             devices: Vec::new(),
+            route_metrics: None,
+            presence: None,
             geo_location: None,
             probe: None,
             store: None,
@@ -2742,6 +2864,8 @@ mod tests {
             observed_remote_addrs: Vec::new(),
             tailnet_used: false,
             devices: Vec::new(),
+            route_metrics: None,
+            presence: None,
             geo_location: None,
             probe: None,
             store: None,
@@ -3472,6 +3596,8 @@ mod tests {
             observed_remote_addrs: Vec::new(),
             tailnet_used: false,
             devices: Vec::new(),
+            route_metrics: None,
+            presence: None,
             geo_location: None,
             probe: None,
             store: None,
@@ -3498,5 +3624,101 @@ mod tests {
         // Services and processes travel in Inventory messages, never in beats.
         assert!(received.service_endpoints.is_empty());
         assert_eq!(peer_b.node, "edge-1");
+    }
+
+    #[test]
+    fn relay_region_percentiles_and_presence_merge_work() {
+        assert_eq!(
+            relay_region_from_url("https://use1-1.relay.n0.iroh.link./").as_deref(),
+            Some("us-east")
+        );
+        assert_eq!(
+            relay_region_from_url("https://usw1-1.relay.n0.iroh.link./").as_deref(),
+            Some("us-west")
+        );
+        assert_eq!(
+            relay_region_from_url("https://euw1-1.relay.n0.iroh.link./").as_deref(),
+            Some("eu-west")
+        );
+        assert_eq!(
+            relay_region_from_url("https://aps1-1.relay.n0.iroh.link./").as_deref(),
+            Some("ap-asia")
+        );
+        assert_eq!(relay_region_from_url("none"), None);
+
+        let samples = vec![12.0, 15.0, 20.0, 45.0, 180.0];
+        assert_eq!(percentile_ms(&samples, 0.50), 20.0);
+        assert_eq!(percentile_ms(&samples, 0.95), 180.0);
+        assert_eq!(percentile_ms(&[], 0.50), 0.0);
+
+        let cfg = IrohTransportConfig::local_offline();
+        let addr = EndpointAddr::new(iroh::SecretKey::generate().public());
+        let diag = build_diagnostics(&cfg, &addr, None, "ep-pres");
+        let first = Beat {
+            version: "0.6.12".to_string(),
+            schema: BEAT_SCHEMA.to_string(),
+            node: "peer-1".to_string(),
+            node_id: "ep-pres".to_string(),
+            ticket: String::new(),
+            counter: 1,
+            updated_at_unix: 1000,
+            kind: "summary".to_string(),
+            beat_interval_secs: 5,
+            summary_interval_secs: 30,
+            heard: 1,
+            inventory_version: 0,
+            peer_rtt_ms: Default::default(),
+            neighbors: Vec::new(),
+            summary_stats: None,
+            sent_unix_ms: 0,
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            role: "mesh-peer-node".to_string(),
+            capabilities: Vec::new(),
+            stats: sample_stats("peer-1", None, 1),
+            service_endpoints: Vec::new(),
+            processes: Vec::new(),
+            iroh_transport: diag,
+            observed_remote_addrs: Vec::new(),
+            tailnet_used: false,
+            devices: Vec::new(),
+            route_metrics: Some(PeerRouteMetrics {
+                route: "direct".to_string(),
+                relay_url: None,
+                relay_region: None,
+                last_rtt_ms: 14.5,
+                p50_rtt_ms: 14.5,
+                p95_rtt_ms: 14.5,
+                sample_count: 1,
+            }),
+            presence: None,
+            geo_location: None,
+            probe: None,
+            store: None,
+        };
+        let mut second = first.clone();
+        second.counter = 2;
+        second.updated_at_unix = 1005;
+        second.kind = "delta".to_string();
+        second.route_metrics = None;
+
+        let mut nodes = Vec::new();
+        merge_beat(&mut nodes, first);
+        let p1 = nodes[0].presence.as_ref().expect("presence initialized");
+        assert_eq!(p1.first_seen_unix, 1000);
+        assert_eq!(p1.last_heartbeat_unix, 1000);
+        assert_eq!(p1.heartbeat_count, 1);
+        assert_eq!(p1.missed_heartbeats, 0);
+
+        merge_beat(&mut nodes, second);
+        let p2 = nodes[0].presence.as_ref().expect("presence preserved");
+        assert_eq!(p2.first_seen_unix, 1000);
+        assert_eq!(p2.last_heartbeat_unix, 1005);
+        assert_eq!(p2.heartbeat_count, 2);
+        assert_eq!(p2.status, "online");
+        assert_eq!(
+            nodes[0].route_metrics.as_ref().map(|r| r.route.as_str()),
+            Some("direct")
+        );
     }
 }

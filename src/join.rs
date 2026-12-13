@@ -44,6 +44,14 @@ pub struct Joins {
     config_path: PathBuf,
 }
 
+/// Result of a preflight-validated invite mint.
+#[derive(Clone, Debug)]
+pub struct MintedInvite {
+    pub invite: OpenInvite,
+    pub channel_id: String,
+    pub warnings: Vec<String>,
+}
+
 impl Joins {
     pub fn new(endpoint: Endpoint, transport: IrohTransportConfig, config_path: PathBuf) -> Self {
         Joins {
@@ -63,14 +71,27 @@ impl Joins {
 
     /// The members to name in an invite or a join answer: this node, then its seeds.
     fn seeds(&self) -> Vec<Seed> {
+        self.seeds_for_live_peers(None)
+    }
+
+    /// The members to name in an invite: this node first, then only seeds that are currently
+    /// active on this channel (when `live_peer_ids` is provided) so seeds serving a different
+    /// channel never leak into an invite.
+    fn seeds_for_live_peers(&self, live_peer_ids: Option<&std::collections::HashSet<String>>) -> Vec<Seed> {
         let me = self.self_seed();
         let mut seeds = vec![me.clone()];
-        seeds.extend(
-            load_mesh_config(&self.config_path)
-                .seeds
-                .into_iter()
-                .filter(|s| s.node_id != me.node_id),
-        );
+        let cfg_seeds = load_mesh_config(&self.config_path).seeds;
+        for s in cfg_seeds {
+            if s.node_id == me.node_id {
+                continue;
+            }
+            if let Some(live) = live_peer_ids {
+                if !live.contains(&s.node_id) {
+                    continue;
+                }
+            }
+            seeds.push(s);
+        }
         seeds.truncate(MAX_INVITE_SEEDS);
         seeds
     }
@@ -91,6 +112,69 @@ impl Joins {
     pub fn mint(&self, ttl_secs: u64) -> Result<OpenInvite, String> {
         let keys = self.open_channel_keys()?;
         OpenInvite::new(&keys, self.seeds(), crate::now_unix(), ttl_secs)
+    }
+
+    /// Preflight-checked invite mint:
+    /// 1. Refuses if `expected_channel` or `expected_channel_id` does not match this daemon's active channel.
+    /// 2. Filters secondary seeds strictly to peers currently live on this channel so seeds serving
+    ///    another channel never get embedded in the invite.
+    /// 3. Emits actionable warnings if no seed advertises a public relay URL or if 0 peers are live.
+    pub fn mint_checked(
+        &self,
+        ttl_secs: u64,
+        expected_channel: Option<&str>,
+        expected_channel_id: Option<&str>,
+        live_peer_ids: &std::collections::HashSet<String>,
+    ) -> Result<MintedInvite, String> {
+        let keys = self.open_channel_keys()?;
+        let cid = keys.fingerprint();
+        if let Some(req_ch) = expected_channel.map(str::trim).filter(|s| !s.is_empty()) {
+            if !keys.channel.eq_ignore_ascii_case(req_ch) {
+                return Err(format!(
+                    "channel mismatch: daemon is active on '{}' ({}), not '{}'. Switch channels or target the daemon serving '{}' with --listen.",
+                    keys.channel, cid, req_ch, req_ch
+                ));
+            }
+        }
+        if let Some(req_cid) = expected_channel_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if !cid.eq_ignore_ascii_case(req_cid) {
+                return Err(format!(
+                    "channel ID mismatch: daemon is serving '{}' ({}), not '{}'.",
+                    keys.channel, cid, req_cid
+                ));
+            }
+        }
+
+        let seeds = self.seeds_for_live_peers(Some(live_peer_ids));
+        let mut warnings = Vec::new();
+        let any_relay = seeds.iter().any(|s| {
+            s.relay_url
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|u| !u.is_empty() && u != "none")
+        });
+        if !any_relay {
+            warnings.push(
+                "no invite seed advertises a public Iroh relay URL; remote cloud VMs behind NAT/proxies may not reach this node".to_string(),
+            );
+        }
+        let other_live = live_peer_ids
+            .iter()
+            .filter(|id| id.as_str() != seeds[0].node_id.as_str())
+            .count();
+        if other_live == 0 {
+            warnings.push(format!(
+                "issuing node currently sees 0 other live peers on channel '{}' ({}); invite contains only this node as seed",
+                keys.channel, cid
+            ));
+        }
+
+        let invite = OpenInvite::new(&keys, seeds, crate::now_unix(), ttl_secs)?;
+        Ok(MintedInvite {
+            invite,
+            channel_id: cid,
+            warnings,
+        })
     }
 
     fn answer(&self, request: &[u8]) -> Result<JoinAnswer, String> {
@@ -301,6 +385,77 @@ mod tests {
         assert!(redeem(&joiner().await?, &invite, Duration::from_secs(10))
             .await
             .is_err());
+        router.shutdown().await.map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mint_checked_catches_channel_mismatch_and_filters_stale_seeds() -> Result<(), String> {
+        let (router, joins, _self_seed, dir) = member("preflight", &[]).await?;
+        let config_path = dir.join("config.json");
+        let live_peer_id = iroh::SecretKey::generate().public().to_string();
+        let other_channel_seed_id = iroh::SecretKey::generate().public().to_string();
+
+        let mut cfg = load_mesh_config(&config_path);
+        cfg.seeds.push(Seed {
+            node_id: live_peer_id.clone(),
+            relay_url: Some("https://use1-1.relay.n0.iroh.link./".to_string()),
+            ip_addrs: vec![],
+        });
+        cfg.seeds.push(Seed {
+            node_id: other_channel_seed_id.clone(),
+            relay_url: Some("https://usw1-1.relay.n0.iroh.link./".to_string()),
+            ip_addrs: vec![],
+        });
+        save_mesh_config(&config_path, &cfg)?;
+
+        let mut live = std::collections::HashSet::new();
+        live.insert(live_peer_id.clone());
+
+        // Channel name mismatch is rejected before minting.
+        let err = joins
+            .mint_checked(60, Some("codex"), None, &live)
+            .unwrap_err();
+        assert!(err.contains("channel mismatch"), "{err}");
+
+        // Channel ID mismatch is rejected before minting.
+        let err_id = joins
+            .mint_checked(60, Some("metal"), Some("ch-000000000000"), &live)
+            .unwrap_err();
+        assert!(err_id.contains("channel ID mismatch"), "{err_id}");
+
+        // Valid channel mints successfully and excludes non-live/other-channel seed.
+        let minted = joins.mint_checked(60, Some("metal"), None, &live)?;
+        assert_eq!(minted.invite.channel, "metal");
+        assert!(minted.channel_id.starts_with("ch-"));
+        assert!(
+            minted.invite.seeds.iter().any(|s| s.node_id == live_peer_id),
+            "live peer seed should be included"
+        );
+        assert!(
+            !minted
+                .invite
+                .seeds
+                .iter()
+                .any(|s| s.node_id == other_channel_seed_id),
+            "stale/other-channel seed must be filtered out"
+        );
+
+        // When no live peers exist and self has relay=none, actionable warnings are returned.
+        let empty_live = std::collections::HashSet::new();
+        let isolated = joins.mint_checked(60, Some("metal"), None, &empty_live)?;
+        assert!(
+            isolated.warnings.iter().any(|w| w.contains("0 other live peers")),
+            "expected isolated peer warning, got {:?}",
+            isolated.warnings
+        );
+        assert!(
+            isolated.warnings.iter().any(|w| w.contains("public Iroh relay")),
+            "expected missing relay warning, got {:?}",
+            isolated.warnings
+        );
+
         router.shutdown().await.map_err(|e| e.to_string())?;
         let _ = std::fs::remove_dir_all(dir);
         Ok(())

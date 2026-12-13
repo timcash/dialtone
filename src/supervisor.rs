@@ -312,6 +312,66 @@ mod tree {
     }
 }
 
+/// Exclusive single-instance supervisor lock (`<state_dir>/supervisor.lock` + `supervisor.pid`)
+/// so `dialtone daemon install` or a second `dialtone up` can never run two supervisors fighting
+/// over the same `<state_dir>/blobs` store lock.
+#[derive(Debug)]
+pub struct SupervisorGuard {
+    pid_path: PathBuf,
+    #[cfg(unix)]
+    _lock_file: fs::File,
+}
+
+impl SupervisorGuard {
+    pub fn acquire(state_dir: &Path) -> Result<Self, String> {
+        fs::create_dir_all(state_dir)
+            .map_err(|e| format!("create state dir {}: {e}", state_dir.display()))?;
+        let pid_path = state_dir.join("supervisor.pid");
+        #[cfg(unix)]
+        let lock_file = {
+            use std::os::unix::io::AsRawFd;
+            let lock_path = state_dir.join("supervisor.lock");
+            let file = fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(&lock_path)
+                .map_err(|e| format!("open {}: {e}", lock_path.display()))?;
+            // SAFETY: flock on our owned open file descriptor.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc != 0 {
+                let holder = fs::read_to_string(&pid_path)
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "unknown".to_string());
+                return Err(format!(
+                    "another dialtone supervisor (pid {holder}) already owns {}",
+                    state_dir.display()
+                ));
+            }
+            file
+        };
+        let _ = fs::write(&pid_path, format!("{}\n", std::process::id()));
+        Ok(SupervisorGuard {
+            pid_path,
+            #[cfg(unix)]
+            _lock_file: lock_file,
+        })
+    }
+}
+
+impl Drop for SupervisorGuard {
+    fn drop(&mut self) {
+        if let Ok(raw) = fs::read_to_string(&self.pid_path) {
+            if raw.trim() == std::process::id().to_string() {
+                let _ = fs::remove_file(&self.pid_path);
+            }
+        }
+    }
+}
+
 /// Keep a node running when no service starts it again (`update::has_service`): run `exe
 /// args` as a child and start it again whenever it exits, the way systemd's `Restart=always`
 /// does, until the child stops cleanly or `stop` resolves (the signal is passed on to it).
@@ -326,6 +386,24 @@ pub async fn keep_running(
     stop: impl std::future::Future<Output = &'static str>,
 ) -> Result<(), String> {
     use std::time::{Duration, Instant};
+    let state_dir = exe
+        .parent()
+        .and_then(|p| {
+            if p.file_name().is_some_and(|n| n == "bin") {
+                p.parent()
+            } else {
+                None
+            }
+        })
+        .map(Path::to_path_buf)
+        .unwrap_or_else(crate::mesh::default_state_dir);
+    let _guard = match SupervisorGuard::acquire(&state_dir) {
+        Ok(g) => g,
+        Err(reason) => {
+            crate::dt_warn!("[supervisor] {reason}; exiting to avoid duplicate store-lock fight");
+            return Ok(());
+        }
+    };
     tokio::pin!(stop);
     crate::dt_info!(
         "[supervisor] no service starts this node again when it exits, so this process does \
@@ -949,6 +1027,24 @@ mod tests {
         assert_eq!(specs[0].status.as_deref(), Some("stopped"));
         assert!(specs[0].pid.is_none());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn supervisor_guard_prevents_duplicate_supervisors() {
+        let dir = env::temp_dir().join(format!("dialtone-sup-guard-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let g1 = SupervisorGuard::acquire(&dir).expect("first supervisor lock should succeed");
+        let err = SupervisorGuard::acquire(&dir)
+            .expect_err("second supervisor must be rejected while first holds flock");
+        assert!(err.contains("already owns"), "{err}");
+        assert!(dir.join("supervisor.pid").exists());
+        drop(g1);
+        assert!(!dir.join("supervisor.pid").exists());
+        let g2 = SupervisorGuard::acquire(&dir)
+            .expect("lock should be acquirable after first guard drops");
+        drop(g2);
         let _ = fs::remove_dir_all(&dir);
     }
 }
