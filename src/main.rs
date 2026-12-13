@@ -43,9 +43,11 @@ fn print_usage() {
          actions:\n\
          \x20 up                       Start the node: HUD -> store -> Iroh QUIC -> mesh\n\
          \x20 join <invite>            Join a channel with an invite from any member (dialtone-invite-v2:...),\n\
-         \x20                          install this binary and start the node at login (--once: only join)\n\
+         \x20                          install this binary and start the node at login (--once: only join; --invite-file <path> keeps invite out of argv)\n\
          \x20 join <secret>            Unlock (or start) a channel with its secret\n\
          \x20 channel create <name> [--allow shell,agent,logs] Create a channel and sign its seq=1 manifest\n\
+         \x20 channel use <name|id>    Switch active channel back to any previously joined/created channel\n\
+         \x20 channel list             List saved channels with local credentials\n\
          \x20 channel manifest [init|sign|show|allow <plugin>|deny <plugin>|revoke <node_id>|unrevoke <node_id>] Manage signed channel policy manifest\n\
          \x20 channel secret           Generate a new channel secret (dt-...)\n\
          \x20 channel allowlist [list|add|remove] [<node_id>] Manage the peer allowlist in ~/.dialtone/config.json\n\
@@ -82,6 +84,7 @@ fn print_usage() {
          \x20 --gateway-token <token>  Bearer token (>= 16 chars) for --gateway-listen (or DIALTONE_GATEWAY_TOKEN / MESH_ORIGIN_TOKEN)\n\
          \x20 --channel <name>         Channel name (default: dialtone)\n\
          \x20 --secret <secret>        Channel secret (or set DIALTONE_SECRET)\n\
+         \x20 --invite-file <path>     Read invite or secret for 'dialtone join' from file (or '-' for stdin)\n\
          \x20 --ttl <duration>         TTL for 'dialtone invite' / 'dialtone lease' (e.g. 15m, 1h, 7d)\n\
          \x20 --hub <url>              Grants hub URL for 'dialtone lease' (default: https://dialtone.earth)\n\
          \x20 --type <grant_type>      Grant type for 'dialtone lease' (gcp_token, cf_token, channel_join, admin_exec, admin_shell)\n\
@@ -282,7 +285,7 @@ fn parse_cli(args: Vec<String>) -> Result<CliOptions, String> {
                 if let Some(sub) = args.get(idx + 1).filter(|s| !s.starts_with('-')) {
                     idx += 1;
                     opts.channel_subcmd = sub.clone();
-                    if opts.channel_subcmd == "create" {
+                    if matches!(opts.channel_subcmd.as_str(), "create" | "use") {
                         if let Some(name) = args.get(idx + 1).filter(|s| !s.starts_with('-')) {
                             idx += 1;
                             opts.channel_target = Some(name.clone());
@@ -596,6 +599,25 @@ fn parse_cli(args: Vec<String>) -> Result<CliOptions, String> {
             "--secret" => {
                 idx += 1;
                 opts.secret_key = Some(args.get(idx).ok_or("missing --secret value")?.clone());
+            }
+            "--invite-file" => {
+                idx += 1;
+                let fpath = args.get(idx).ok_or("missing --invite-file value")?;
+                let raw = if fpath == "-" {
+                    let mut buf = String::new();
+                    std::io::stdin()
+                        .read_to_string(&mut buf)
+                        .map_err(|e| format!("read invite from stdin: {e}"))?;
+                    buf
+                } else {
+                    std::fs::read_to_string(fpath)
+                        .map_err(|e| format!("read --invite-file '{fpath}': {e}"))?
+                };
+                let trimmed = raw.trim().to_string();
+                if trimmed.is_empty() {
+                    return Err(format!("--invite-file '{fpath}' is empty"));
+                }
+                opts.secret_key = Some(trimmed);
             }
             "--ttl" => {
                 idx += 1;
@@ -1064,8 +1086,10 @@ async fn join_with_invite(opts: &CliOptions, raw: &str) -> Result<serde_json::Va
     endpoint.close().await;
     let answer = answer?;
 
+    let state_dir = dialtone::mesh::default_state_dir();
     let path = default_config_path();
     let mut cfg = load_mesh_config(&path);
+    let _ = dialtone::mesh::save_channel_credentials(&state_dir, &cfg);
     cfg.node_name = Some(opts.node.clone());
     cfg.listen_addr = Some(opts.listen.clone());
     let keys = cfg.apply_keys(&answer.channel, answer.derived_keys)?;
@@ -1075,7 +1099,7 @@ async fn join_with_invite(opts: &CliOptions, raw: &str) -> Result<serde_json::Va
     let now = now_unix();
     cfg.updated_at_unix = now;
     save_mesh_config(&path, &cfg)?;
-    let state_dir = dialtone::mesh::default_state_dir();
+    let _ = dialtone::mesh::save_channel_credentials(&state_dir, &cfg);
     let _ =
         dialtone::channel_manifest::ensure_channel_local_meta(&state_dir, &cid, &keys.channel, now);
     let mut manifest_seq: Option<u64> = None;
@@ -3001,7 +3025,9 @@ async fn main() {
                     std::process::exit(2);
                 }
             };
+            let state_dir = dialtone::mesh::default_state_dir();
             let mut cfg = load_mesh_config(&default_config_path());
+            let _ = dialtone::mesh::save_channel_credentials(&state_dir, &cfg);
             cfg.node_name = Some(opts.node.clone());
             cfg.listen_addr = Some(opts.listen.clone());
             let keys = cfg.apply_secret(&channel, &secret);
@@ -3035,8 +3061,9 @@ async fn main() {
             }
             cfg.updated_at_unix = now;
             let _ = save_mesh_config(&default_config_path(), &cfg);
+            let _ = dialtone::mesh::save_channel_credentials(&state_dir, &cfg);
             let _ = dialtone::channel_manifest::ensure_channel_local_meta(
-                &dialtone::mesh::default_state_dir(),
+                &state_dir,
                 &fp,
                 &channel,
                 now,
@@ -3163,12 +3190,18 @@ async fn main() {
                     let channel = normalize_channel_name(Some(raw_name));
                     let secret = new_secret();
                     let now = now_unix();
+                    // Preserve the previously active channel's keys/seeds before switching config.json
+                    // so users can always switch back with `dialtone channel use <name-or-id>`.
+                    let _ = dialtone::mesh::save_channel_credentials(&state_dir, &cfg);
                     cfg.node_name = Some(opts.node.clone());
                     cfg.listen_addr = Some(listen.clone());
                     let keys = cfg.apply_secret(&channel, &secret);
                     let cid = keys.fingerprint();
+                    cfg.seeds.clear();
+                    cfg.allowlist.clear();
                     cfg.updated_at_unix = now;
                     save_mesh_config(&config_path, &cfg)?;
+                    let _ = dialtone::mesh::save_channel_credentials(&state_dir, &cfg);
                     dialtone::channel_manifest::ensure_channel_local_meta(
                         &state_dir, &cid, &channel, now,
                     )?;
@@ -3219,6 +3252,106 @@ async fn main() {
                             manifest.seq,
                             manifest.allowed_plugins.join(", ")
                         );
+                    }
+                    Ok(())
+                }
+                "use" => {
+                    let target = opts
+                        .channel_target
+                        .as_deref()
+                        .or(opts.log_channel.as_deref())
+                        .ok_or("usage: dialtone channel use <name-or-channel-id> [--json]")?;
+                    let _ = dialtone::mesh::save_channel_credentials(&state_dir, &cfg);
+                    let creds = dialtone::mesh::load_channel_credentials(&state_dir, target)?;
+                    let keys = cfg.apply_keys(&creds.channel, creds.derived_keys.clone())?;
+                    let cid = keys.fingerprint();
+                    cfg.seeds = creds.seeds.clone();
+                    cfg.allowlist = creds.allowlist.clone();
+                    let now = now_unix();
+                    cfg.updated_at_unix = now;
+                    save_mesh_config(&config_path, &cfg)?;
+                    let _ = dialtone::mesh::save_channel_credentials(&state_dir, &cfg);
+                    let _ = dialtone::channel_manifest::ensure_channel_local_meta(
+                        &state_dir,
+                        &cid,
+                        &creds.channel,
+                        now,
+                    );
+                    let daemon_running =
+                        local_daemon_http_json(&listen, "GET", "/api/net", None, &api_token, 2)
+                            .is_ok();
+                    let restarted = if daemon_running {
+                        restart_running_node(&listen, &api_token)
+                    } else {
+                        false
+                    };
+                    if opts.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "status": "switched",
+                                "channel": creds.channel,
+                                "channel_id": cid,
+                                "seeds": cfg.seeds.len(),
+                                "allowlist": cfg.allowlist.len(),
+                                "daemon_running": daemon_running,
+                                "daemon_restarted": restarted,
+                                "config_path": config_path,
+                            }))
+                            .unwrap_or_default()
+                        );
+                    } else {
+                        println!(
+                            "switched active channel to '{}' ({}) [seeds={}, daemon_restarted={}]",
+                            creds.channel,
+                            cid,
+                            cfg.seeds.len(),
+                            restarted
+                        );
+                    }
+                    Ok(())
+                }
+                "list" | "ls" => {
+                    let _ = dialtone::mesh::save_channel_credentials(&state_dir, &cfg);
+                    let active_cid = cfg
+                        .active_channel_keys()
+                        .map(|k| k.fingerprint())
+                        .unwrap_or_default();
+                    let saved = dialtone::mesh::list_saved_channel_credentials(&state_dir);
+                    if opts.json {
+                        let rows: Vec<serde_json::Value> = saved
+                            .iter()
+                            .map(|c| {
+                                json!({
+                                    "channel": c.channel,
+                                    "channel_id": c.channel_id,
+                                    "active": c.channel_id == active_cid,
+                                    "seeds": c.seeds.len(),
+                                    "allowlist": c.allowlist.len(),
+                                    "updated_at_unix": c.updated_at_unix,
+                                })
+                            })
+                            .collect();
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "active_channel_id": active_cid,
+                                "channels": rows,
+                            }))
+                            .unwrap_or_default()
+                        );
+                    } else if saved.is_empty() {
+                        println!("no saved channels found");
+                    } else {
+                        for c in &saved {
+                            let mark = if c.channel_id == active_cid { "*" } else { " " };
+                            println!(
+                                "{mark} {} ({}) seeds={}",
+                                c.channel,
+                                c.channel_id,
+                                c.seeds.len()
+                            );
+                        }
                     }
                     Ok(())
                 }
@@ -3793,7 +3926,7 @@ async fn main() {
                     Ok(())
                 }
                 other => Err(format!(
-                    "unknown channel subcommand '{other}' (expected create, manifest, secret, allowlist, or log)"
+                    "unknown channel subcommand '{other}' (expected create, use, list, manifest, secret, allowlist, or log)"
                 )),
             }
         })(),

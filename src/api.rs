@@ -580,35 +580,35 @@ impl NodeState {
             };
             match &mut peer.presence {
                 Some(p) => {
-                    p.missed_heartbeats = missed;
+                    p.missed_beats = missed;
                     p.status = status.to_string();
                     if p.first_seen_unix == 0 {
                         p.first_seen_unix = peer.updated_at_unix.max(now);
                     }
-                    if p.last_heartbeat_unix == 0 {
-                        p.last_heartbeat_unix = peer.updated_at_unix;
+                    if p.last_beat_unix == 0 {
+                        p.last_beat_unix = peer.updated_at_unix;
                     }
                 }
                 None => {
                     peer.presence = Some(crate::mesh::PeerPresence {
                         first_seen_unix: peer.updated_at_unix.max(now),
-                        last_heartbeat_unix: peer.updated_at_unix,
-                        heartbeat_count: 1,
-                        missed_heartbeats: missed,
+                        last_beat_unix: peer.updated_at_unix,
+                        beat_count: 1,
+                        missed_beats: missed,
                         status: status.to_string(),
                     });
                 }
             }
-            // Hysteresis: alert only after repeated (>= 3) missed heartbeats so transient jitter never pages.
+            // Hysteresis: alert only after repeated (>= 3) missed beats so transient jitter never pages.
             if !is_self && missed >= 3 {
                 live_alerts.push(AlertRecord {
                     id: format!("alert-{}-missed-beats", peer.node),
                     target_node: peer.node.clone(),
                     status: "active".to_string(),
                     severity: "warning".to_string(),
-                    source: "heartbeat_hysteresis".to_string(),
+                    source: "beat_hysteresis".to_string(),
                     summary: format!(
-                        "Node {} missed {} consecutive heartbeats (last beat {}s ago)",
+                        "Node {} missed {} consecutive beats (last beat {}s ago)",
                         peer.node, missed, age
                     ),
                     stats_ref: format!("dialtone://{}/presence", peer.node),
@@ -1921,7 +1921,9 @@ fn route_request(
             let live_peer_ids: std::collections::HashSet<String> = st
                 .nodes
                 .iter()
-                .filter(|n| now.saturating_sub(n.updated_at_unix) <= crate::mesh::DEFAULT_PEER_TTL_SECS)
+                .filter(|n| {
+                    now.saturating_sub(n.updated_at_unix) <= crate::mesh::DEFAULT_PEER_TTL_SECS
+                })
                 .map(|n| n.node_id.clone())
                 .collect();
             drop(st);

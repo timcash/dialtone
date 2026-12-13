@@ -77,7 +77,10 @@ impl Joins {
     /// The members to name in an invite: this node first, then only seeds that are currently
     /// active on this channel (when `live_peer_ids` is provided) so seeds serving a different
     /// channel never leak into an invite.
-    fn seeds_for_live_peers(&self, live_peer_ids: Option<&std::collections::HashSet<String>>) -> Vec<Seed> {
+    fn seeds_for_live_peers(
+        &self,
+        live_peer_ids: Option<&std::collections::HashSet<String>>,
+    ) -> Vec<Seed> {
         let me = self.self_seed();
         let mut seeds = vec![me.clone()];
         let cfg_seeds = load_mesh_config(&self.config_path).seeds;
@@ -430,7 +433,11 @@ mod tests {
         assert_eq!(minted.invite.channel, "metal");
         assert!(minted.channel_id.starts_with("ch-"));
         assert!(
-            minted.invite.seeds.iter().any(|s| s.node_id == live_peer_id),
+            minted
+                .invite
+                .seeds
+                .iter()
+                .any(|s| s.node_id == live_peer_id),
             "live peer seed should be included"
         );
         assert!(
@@ -446,12 +453,18 @@ mod tests {
         let empty_live = std::collections::HashSet::new();
         let isolated = joins.mint_checked(60, Some("metal"), None, &empty_live)?;
         assert!(
-            isolated.warnings.iter().any(|w| w.contains("0 other live peers")),
+            isolated
+                .warnings
+                .iter()
+                .any(|w| w.contains("0 other live peers")),
             "expected isolated peer warning, got {:?}",
             isolated.warnings
         );
         assert!(
-            isolated.warnings.iter().any(|w| w.contains("public Iroh relay")),
+            isolated
+                .warnings
+                .iter()
+                .any(|w| w.contains("public Iroh relay")),
             "expected missing relay warning, got {:?}",
             isolated.warnings
         );

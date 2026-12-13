@@ -1293,6 +1293,8 @@ struct Mesh {
     wan_outage: bool,
     /// Last monotonic timestamp when WAN self-healing ran.
     last_wan_heal_at: u64,
+    /// Last wall-clock unix timestamp seen by the heal loop (detects VM pause/resume jumps).
+    last_wall_clock_unix: u64,
     counter: u64,
     beat_interval_secs: u64,
     replay_guard: ReplayGuard,
@@ -1398,6 +1400,7 @@ impl Mesh {
             local_ipv4,
             wan_outage: false,
             last_wan_heal_at: 0,
+            last_wall_clock_unix: now_unix(),
             counter: 1,
             beat_interval_secs: BEAT_INTERVAL_SECS,
             replay_guard: ReplayGuard::default(),
@@ -1972,6 +1975,20 @@ impl Mesh {
         {
             return;
         }
+        let unix = now_unix();
+        let wall_jump = unix.saturating_sub(self.last_wall_clock_unix);
+        self.last_wall_clock_unix = unix;
+        let resumed_from_pause = wall_jump > 30;
+        if resumed_from_pause {
+            dialtone::dt_warn!(
+                "[net] wall-clock jumped +{}s (VM pause/resume or sleep detected); refreshing endpoint network state and probing WAN peers immediately",
+                wall_jump
+            );
+            self.last_wan_heal_at = 0;
+            self.ctx.endpoint.network_change().await;
+            self.refresh_own_inventory(true).await;
+        }
+
         let current_ip = detect_non_tailnet_ipv4();
         if current_ip != self.local_ipv4 {
             dialtone::dt_info!(
@@ -1985,7 +2002,6 @@ impl Mesh {
         }
 
         let own = self.ctx.endpoint.id();
-        let unix = now_unix();
         let fresh_wan_peers = self
             .ctx
             .with_state(|st| {
@@ -2001,7 +2017,7 @@ impl Mesh {
             })
             .unwrap_or(0);
 
-        if fresh_wan_peers > 0 {
+        if fresh_wan_peers > 0 && !resumed_from_pause {
             if self.wan_outage {
                 dialtone::dt_info!(
                     "[mesh] WAN connectivity restored ({fresh_wan_peers} remote peer(s) fresh); merged with global channel"

@@ -1047,6 +1047,142 @@ pub fn save_mesh_config(path: &Path, cfg: &MeshConfig) -> Result<(), String> {
     Ok(())
 }
 
+/// Persisted credentials for a single joined or created channel under
+/// `<state_dir>/channels/<channel_id>/credentials.json` (mode `0600`).
+/// Keeps `dialtone channel create` from losing access to previously joined channels
+/// and enables switching back via `dialtone channel use <name-or-id>`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedChannelCredentials {
+    pub channel: String,
+    pub channel_id: String,
+    pub derived_keys: ChannelKeysHex,
+    #[serde(default)]
+    pub seeds: Vec<Seed>,
+    #[serde(default)]
+    pub allowlist: Vec<String>,
+    pub updated_at_unix: u64,
+}
+
+pub fn channel_credentials_path(state_dir: &Path, channel_id: &str) -> PathBuf {
+    state_dir
+        .join("channels")
+        .join(channel_id)
+        .join("credentials.json")
+}
+
+/// Save the currently configured channel's derived keys, seeds, and allowlist into
+/// `<state_dir>/channels/<channel_id>/credentials.json` (mode `0600`).
+pub fn save_channel_credentials(
+    state_dir: &Path,
+    cfg: &MeshConfig,
+) -> Result<Option<PathBuf>, String> {
+    let Some(keys) = cfg.active_channel_keys() else {
+        return Ok(None);
+    };
+    let cid = keys.fingerprint();
+    let creds = SavedChannelCredentials {
+        channel: keys.channel.clone(),
+        channel_id: cid.clone(),
+        derived_keys: keys.to_hex_bundle(),
+        seeds: cfg.seeds.clone(),
+        allowlist: cfg.allowlist.clone(),
+        updated_at_unix: if cfg.updated_at_unix > 0 {
+            cfg.updated_at_unix
+        } else {
+            now_unix()
+        },
+    };
+    let path = channel_credentials_path(state_dir, &cid);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("create channel dir {}: {e}", parent.display()))?;
+    }
+    let json = serde_json::to_string_pretty(&creds).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    fs::write(&tmp, json).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp, &path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("save channel credentials {}: {e}", path.display())
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(Some(path))
+}
+
+/// List all saved per-channel credentials under `<state_dir>/channels/*/credentials.json`,
+/// ordered most recently updated first.
+pub fn list_saved_channel_credentials(state_dir: &Path) -> Vec<SavedChannelCredentials> {
+    let root = state_dir.join("channels");
+    let Ok(entries) = fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path().join("credentials.json");
+        if let Ok(raw) = fs::read_to_string(&p) {
+            if let Ok(creds) = serde_json::from_str::<SavedChannelCredentials>(&raw) {
+                if ChannelKeys::from_hex_bundle(&creds.channel, &creds.derived_keys).is_ok() {
+                    out.push(creds);
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| {
+        b.updated_at_unix
+            .cmp(&a.updated_at_unix)
+            .then_with(|| a.channel.cmp(&b.channel))
+    });
+    out
+}
+
+/// Look up saved credentials by exact channel ID (`ch-...`) or channel name (most recently updated).
+pub fn load_channel_credentials(
+    state_dir: &Path,
+    query: &str,
+) -> Result<SavedChannelCredentials, String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Err("channel name or channel_id is required".to_string());
+    }
+    let all = list_saved_channel_credentials(state_dir);
+    if let Some(found) = all
+        .iter()
+        .find(|c| c.channel_id.eq_ignore_ascii_case(trimmed))
+    {
+        return Ok(found.clone());
+    }
+    let norm = normalize_channel_name(Some(trimmed));
+    if let Some(found) = all
+        .iter()
+        .find(|c| normalize_channel_name(Some(&c.channel)) == norm)
+    {
+        return Ok(found.clone());
+    }
+    let avail: Vec<String> = all
+        .iter()
+        .map(|c| format!("{} ({})", c.channel, c.channel_id))
+        .collect();
+    if avail.is_empty() {
+        Err(format!(
+            "no saved credentials for channel '{trimmed}' (no saved channels found under {}/channels)",
+            state_dir.display()
+        ))
+    } else {
+        Err(format!(
+            "no saved credentials for channel '{trimmed}'; saved channels: {}",
+            avail.join(", ")
+        ))
+    }
+}
+
 fn disambiguate_generic_hostname(name: &str) -> String {
     match name {
         "vm" | "localhost" | "sandbox" | "container" | "ubuntu" | "debian" | "codex" | "node" => {
@@ -1463,13 +1599,13 @@ pub struct PeerRouteMetrics {
     pub sample_count: u32,
 }
 
-/// Per-peer lifecycle timestamps and heartbeat hysteresis tracked locally.
+/// Per-peer lifecycle timestamps and beat hysteresis tracked locally.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PeerPresence {
     pub first_seen_unix: u64,
-    pub last_heartbeat_unix: u64,
-    pub heartbeat_count: u64,
-    pub missed_heartbeats: u32,
+    pub last_beat_unix: u64,
+    pub beat_count: u64,
+    pub missed_beats: u32,
     /// "online", "degraded", or "offline".
     pub status: String,
 }
@@ -1496,13 +1632,28 @@ pub fn relay_region_from_url(url: &str) -> Option<String> {
     let first = host.split('.').next().unwrap_or(host);
     if first.starts_with("use") || first.contains("us-east") || first.contains("iad") {
         Some("us-east".to_string())
-    } else if first.starts_with("usw") || first.contains("us-west") || first.contains("sjc") || first.contains("lax") {
+    } else if first.starts_with("usw")
+        || first.contains("us-west")
+        || first.contains("sjc")
+        || first.contains("lax")
+    {
         Some("us-west".to_string())
     } else if first.starts_with("usc") || first.contains("us-central") {
         Some("us-central".to_string())
-    } else if first.starts_with("euw") || first.starts_with("euc") || first.contains("eu-") || first.contains("fra") || first.contains("ams") {
+    } else if first.starts_with("euw")
+        || first.starts_with("euc")
+        || first.contains("eu-")
+        || first.contains("fra")
+        || first.contains("ams")
+    {
         Some("eu-west".to_string())
-    } else if first.starts_with("aps") || first.starts_with("apne") || first.starts_with("apse") || first.contains("asia") || first.contains("sin") || first.contains("tok") {
+    } else if first.starts_with("aps")
+        || first.starts_with("apne")
+        || first.starts_with("apse")
+        || first.contains("asia")
+        || first.contains("sin")
+        || first.contains("tok")
+    {
         Some("ap-asia".to_string())
     } else {
         Some(first.to_string())
@@ -1604,7 +1755,7 @@ pub struct Beat {
     /// Route and rolling latency percentiles observed locally (never sent on the wire).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_metrics: Option<PeerRouteMetrics>,
-    /// Peer join time, last heartbeat, and missed-heartbeat hysteresis (never sent on the wire).
+    /// Peer join time, last beat, and missed-beat hysteresis (never sent on the wire).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub presence: Option<PeerPresence>,
 }
@@ -2380,12 +2531,12 @@ pub fn merge_beat(nodes: &mut Vec<Beat>, mut beat: Beat) {
             .map(|p| p.first_seen_unix)
             .filter(|t| *t > 0)
             .unwrap_or(now);
-        let prev_count = prev_presence.as_ref().map(|p| p.heartbeat_count).unwrap_or(0);
+        let prev_count = prev_presence.as_ref().map(|p| p.beat_count).unwrap_or(0);
         beat.presence = Some(PeerPresence {
             first_seen_unix: first_seen,
-            last_heartbeat_unix: now,
-            heartbeat_count: prev_count.saturating_add(1),
-            missed_heartbeats: 0,
+            last_beat_unix: now,
+            beat_count: prev_count.saturating_add(1),
+            missed_beats: 0,
             status: "online".to_string(),
         });
         *existing = beat;
@@ -2393,9 +2544,9 @@ pub fn merge_beat(nodes: &mut Vec<Beat>, mut beat: Beat) {
         if beat.presence.is_none() {
             beat.presence = Some(PeerPresence {
                 first_seen_unix: now,
-                last_heartbeat_unix: now,
-                heartbeat_count: 1,
-                missed_heartbeats: 0,
+                last_beat_unix: now,
+                beat_count: 1,
+                missed_beats: 0,
                 status: "online".to_string(),
             });
         }
@@ -3706,19 +3857,52 @@ mod tests {
         merge_beat(&mut nodes, first);
         let p1 = nodes[0].presence.as_ref().expect("presence initialized");
         assert_eq!(p1.first_seen_unix, 1000);
-        assert_eq!(p1.last_heartbeat_unix, 1000);
-        assert_eq!(p1.heartbeat_count, 1);
-        assert_eq!(p1.missed_heartbeats, 0);
+        assert_eq!(p1.last_beat_unix, 1000);
+        assert_eq!(p1.beat_count, 1);
+        assert_eq!(p1.missed_beats, 0);
 
         merge_beat(&mut nodes, second);
         let p2 = nodes[0].presence.as_ref().expect("presence preserved");
         assert_eq!(p2.first_seen_unix, 1000);
-        assert_eq!(p2.last_heartbeat_unix, 1005);
-        assert_eq!(p2.heartbeat_count, 2);
+        assert_eq!(p2.last_beat_unix, 1005);
+        assert_eq!(p2.beat_count, 2);
         assert_eq!(p2.status, "online");
         assert_eq!(
             nodes[0].route_metrics.as_ref().map(|r| r.route.as_str()),
             Some("direct")
         );
+    }
+
+    #[test]
+    fn saved_channel_credentials_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("dialtone-saved-creds-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut cfg1 = MeshConfig::default();
+        let keys1 = cfg1.apply_secret("metal", "MetalChannelSecret-Test-12345!");
+        cfg1.updated_at_unix = 1000;
+        let saved1 = save_channel_credentials(&dir, &cfg1)
+            .unwrap()
+            .expect("saved metal creds");
+        assert!(saved1.exists());
+
+        let mut cfg2 = MeshConfig::default();
+        let keys2 = cfg2.apply_secret("scratch", "ScratchChannelSecret-Test-98765!");
+        cfg2.updated_at_unix = 2000;
+        save_channel_credentials(&dir, &cfg2).unwrap();
+
+        let listed = list_saved_channel_credentials(&dir);
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].channel, "scratch");
+        assert_eq!(listed[1].channel, "metal");
+
+        let by_name = load_channel_credentials(&dir, "metal").unwrap();
+        assert_eq!(by_name.channel_id, keys1.fingerprint());
+        let by_id = load_channel_credentials(&dir, &keys2.fingerprint()).unwrap();
+        assert_eq!(by_id.channel, "scratch");
+        assert!(load_channel_credentials(&dir, "missing").is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

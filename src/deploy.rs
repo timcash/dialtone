@@ -299,14 +299,11 @@ pub fn install_persistent_os_daemon(
     let log_path = state_dir.join("daemon.log");
     let os_kind = std::env::consts::OS;
 
-    if let Some(sec) = secret_key
-        .map(str::trim)
-        .filter(|s| {
-            !s.is_empty()
-                && !s.starts_with(crate::mesh::OPEN_INVITE_PREFIX)
-                && !s.starts_with(crate::mesh::INVITE_PREFIX)
-        })
-    {
+    if let Some(sec) = secret_key.map(str::trim).filter(|s| {
+        !s.is_empty()
+            && !s.starts_with(crate::mesh::OPEN_INVITE_PREFIX)
+            && !s.starts_with(crate::mesh::INVITE_PREFIX)
+    }) {
         let cfg_path = state_dir.join("config.json");
         let mut cfg = crate::mesh::load_mesh_config(&cfg_path);
         cfg.node_name = Some(node.to_string());
@@ -477,7 +474,8 @@ mod tests {
 
     #[test]
     fn container_watchdog_generates_executable_flock_script() {
-        let dir = std::env::temp_dir().join(format!("dialtone-watchdog-test-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("dialtone-watchdog-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let bin = dir.join("bin").join("dialtone");
         let log = dir.join("dialtone.log");
