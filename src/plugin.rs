@@ -407,7 +407,11 @@ fn download_verified_plugin_from_urls(
             .build()
             .map_err(|e| format!("create http runtime: {e}"))?;
         rt.block_on(async move {
+            let tls = iroh::tls::CaTlsConfig::default()
+                .client_config(iroh::tls::default_provider())
+                .map_err(|e| format!("configure tls: {e}"))?;
             let client = reqwest::Client::builder()
+                .tls_backend_preconfigured(tls)
                 .timeout(std::time::Duration::from_secs(60))
                 .user_agent(concat!("dialtone/", env!("CARGO_PKG_VERSION")))
                 .build()
@@ -2206,5 +2210,25 @@ mod tests {
         assert!(sec_a_task.is_empty(), "raw secret leaked: {sec_a_task}");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn download_verified_plugin_from_urls_uses_preconfigured_tls_without_panic() {
+        // Bind a closed/unreachable loopback port so the client builds and attempts a request
+        // without needing external internet, verifying reqwest::Client::builder() does NOT panic
+        // with "No rustls crypto provider is configured".
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let urls = vec![(
+            format!("http://127.0.0.1:{port}/dialtone-assembler-linux-amd64"),
+            format!("http://127.0.0.1:{port}/dialtone-assembler-linux-amd64.sha256"),
+        )];
+        let err = download_verified_plugin_from_urls(&urls, "dialtone-assembler-linux-amd64")
+            .expect_err("expected connection refused, not Ok");
+        assert!(
+            err.contains("GET http://127.0.0.1:"),
+            "expected HTTP transport error (proving client built cleanly), got: {err}"
+        );
     }
 }
