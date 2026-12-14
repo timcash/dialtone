@@ -1737,6 +1737,9 @@ pub struct Beat {
     pub role: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
+    /// Structured host capability offers propagated via gossip Inventory (never sent in compact beats).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capability_offers: Vec<CapabilityOffer>,
     #[serde(default)]
     pub stats: Stats,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1769,6 +1772,143 @@ impl Beat {
     }
 }
 
+/// A compute or service capability offered by a host and propagated over gossip Inventory.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CapabilityOffer {
+    pub capability: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub plugin: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub endpoint: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub summary: String,
+    #[serde(default)]
+    pub max_jobs: u32,
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub metadata: std::collections::BTreeMap<String, String>,
+}
+
+/// A resolved capability-to-host pointer in the mesh capability directory.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CapabilityHostPointer {
+    pub capability: String,
+    pub node: String,
+    pub node_id: String,
+    #[serde(default)]
+    pub os: String,
+    #[serde(default)]
+    pub arch: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub plugin: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub endpoint: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub summary: String,
+    #[serde(default)]
+    pub max_jobs: u32,
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub metadata: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub updated_at_unix: u64,
+}
+
+pub fn normalize_capability_name(raw: &str) -> Result<String, String> {
+    let clean = raw.trim().to_ascii_lowercase();
+    if clean.is_empty() || clean.len() > 80 {
+        return Err("capability name must be 1..80 characters".to_string());
+    }
+    if !clean
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, ':' | '-' | '_' | '.'))
+    {
+        return Err(format!(
+            "invalid capability '{raw}': only lowercase letters, digits, ':', '-', '_', '.' allowed"
+        ));
+    }
+    Ok(clean)
+}
+
+/// Aggregate all nodes' gossiped capability offers into a deterministic `capability -> [hosts]` pointer map.
+pub fn build_capability_hosts(
+    nodes: &[Beat],
+) -> std::collections::BTreeMap<String, Vec<CapabilityHostPointer>> {
+    let mut index: std::collections::BTreeMap<String, Vec<CapabilityHostPointer>> =
+        std::collections::BTreeMap::new();
+    for node in nodes {
+        let mut seen_for_node = std::collections::BTreeSet::new();
+        for offer in &node.capability_offers {
+            let Ok(cap) = normalize_capability_name(&offer.capability) else {
+                continue;
+            };
+            if !seen_for_node.insert(cap.clone()) {
+                continue;
+            }
+            let endpoint = if offer.endpoint.trim().is_empty() {
+                if offer.plugin.trim().is_empty() {
+                    format!("dialtone://{}", node.node)
+                } else {
+                    format!("dialtone://{}/{}", node.node, offer.plugin.trim())
+                }
+            } else {
+                offer.endpoint.clone()
+            };
+            index.entry(cap.clone()).or_default().push(CapabilityHostPointer {
+                capability: cap,
+                node: node.node.clone(),
+                node_id: node.node_id.clone(),
+                os: node.os.clone(),
+                arch: node.arch.clone(),
+                plugin: offer.plugin.clone(),
+                endpoint,
+                summary: offer.summary.clone(),
+                max_jobs: offer.max_jobs,
+                priority: offer.priority,
+                metadata: offer.metadata.clone(),
+                updated_at_unix: node.updated_at_unix,
+            });
+        }
+        // Also index any explicit namespaced capabilities (e.g. "build:ios") advertised in `capabilities`.
+        for cap_raw in &node.capabilities {
+            if !cap_raw.contains(':') {
+                continue;
+            }
+            let Ok(cap) = normalize_capability_name(cap_raw) else {
+                continue;
+            };
+            if !seen_for_node.insert(cap.clone()) {
+                continue;
+            }
+            index.entry(cap.clone()).or_default().push(CapabilityHostPointer {
+                capability: cap,
+                node: node.node.clone(),
+                node_id: node.node_id.clone(),
+                os: node.os.clone(),
+                arch: node.arch.clone(),
+                plugin: String::new(),
+                endpoint: format!("dialtone://{}", node.node),
+                summary: String::new(),
+                max_jobs: 0,
+                priority: 0,
+                metadata: std::collections::BTreeMap::new(),
+                updated_at_unix: node.updated_at_unix,
+            });
+        }
+    }
+    for hosts in index.values_mut() {
+        hosts.sort_by(|a, b| {
+            b.priority
+                .cmp(&a.priority)
+                .then_with(|| a.node.cmp(&b.node))
+                .then_with(|| a.node_id.cmp(&b.node_id))
+        });
+    }
+    index
+}
+
 /// What a node says about itself that rarely changes: kept out of beats, sent in the
 /// inventory.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1777,6 +1917,8 @@ pub struct NodeDetails {
     pub role: String,
     #[serde(default)]
     pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capability_offers: Vec<CapabilityOffer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub geo_location: Option<NodeGeoLocation>,
     pub iroh_transport: IrohTransportDiagnostics,
@@ -2512,6 +2654,9 @@ pub fn merge_beat(nodes: &mut Vec<Beat>, mut beat: Beat) {
         if beat.capabilities.is_empty() {
             beat.capabilities = std::mem::take(&mut existing.capabilities);
         }
+        if beat.capability_offers.is_empty() {
+            beat.capability_offers = std::mem::take(&mut existing.capability_offers);
+        }
         if beat.iroh_transport.profile.is_empty() && !existing.iroh_transport.profile.is_empty() {
             let mut full = existing.iroh_transport.clone();
             full.advertised_relay_urls = beat.iroh_transport.advertised_relay_urls.clone();
@@ -2563,6 +2708,7 @@ pub fn merge_inventory(nodes: &mut [Beat], inventory: &Inventory) -> bool {
             if let Some(d) = &inventory.details {
                 node.role = d.role.clone();
                 node.capabilities = d.capabilities.clone();
+                node.capability_offers = d.capability_offers.clone();
                 node.geo_location = d.geo_location.clone();
                 let mut transport = d.iroh_transport.clone();
                 // Addresses in beats are newer than those in the inventory.
@@ -2708,6 +2854,7 @@ mod tests {
             arch: default_arch(),
             role: node_role_for(node_a),
             capabilities: node_capabilities_for(node_a),
+            capability_offers: Vec::new(),
             stats: sample_stats(node_a, None, 1),
             service_endpoints: vec![Service {
                 name: "nats".to_string(),
@@ -2778,6 +2925,7 @@ mod tests {
             arch: default_arch(),
             role: node_role_for(node_b),
             capabilities: node_capabilities_for(node_b),
+            capability_offers: Vec::new(),
             stats: sample_stats(node_b, None, 1),
             service_endpoints: Vec::new(),
             processes: Vec::new(),
@@ -2944,6 +3092,7 @@ mod tests {
             arch: default_arch(),
             role: node_role_for("node-alpha"),
             capabilities: node_capabilities_for("node-alpha"),
+            capability_offers: Vec::new(),
             stats: sample_stats("node-alpha", None, 42),
             service_endpoints: Vec::new(),
             processes: Vec::new(),
@@ -3003,6 +3152,7 @@ mod tests {
             arch: default_arch(),
             role: String::new(),
             capabilities: Vec::new(),
+            capability_offers: Vec::new(),
             stats: Stats::default(),
             service_endpoints: Vec::new(),
             processes: Vec::new(),
@@ -3403,6 +3553,7 @@ mod tests {
             details: Some(NodeDetails {
                 role: "edge".to_string(),
                 capabilities: vec!["device-listing".to_string()],
+                capability_offers: Vec::new(),
                 geo_location: None,
                 iroh_transport: beat.iroh_transport.clone(),
             }),
@@ -3740,6 +3891,7 @@ mod tests {
             arch: default_arch(),
             role: node_role_for("node-alpha"),
             capabilities: node_capabilities_for("node-alpha"),
+            capability_offers: Vec::new(),
             stats: sample_stats("node-alpha", None, 1),
             service_endpoints: Vec::new(),
             processes: Vec::new(),
@@ -3826,6 +3978,7 @@ mod tests {
             arch: "x86_64".to_string(),
             role: "mesh-peer-node".to_string(),
             capabilities: Vec::new(),
+            capability_offers: Vec::new(),
             stats: sample_stats("peer-1", None, 1),
             service_endpoints: Vec::new(),
             processes: Vec::new(),
@@ -3905,4 +4058,116 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn test_gossip_inventory_carries_capability_host_pointers() {
+        let rosie_key = iroh::SecretKey::generate();
+        let legion_key = iroh::SecretKey::generate();
+        let mut rosie = test_beat(&rosie_key);
+        rosie.node = "rosie".to_string();
+        rosie.os = "macos".to_string();
+        rosie.arch = "aarch64".to_string();
+        let mut legion = test_beat(&legion_key);
+        legion.node = "legion".to_string();
+        legion.os = "windows".to_string();
+        legion.arch = "x86_64".to_string();
+
+        let mut nodes = Vec::new();
+        merge_beat(&mut nodes, rosie.clone());
+        merge_beat(&mut nodes, legion.clone());
+
+        let rosie_inv = Inventory {
+            node: "rosie".to_string(),
+            node_id: rosie.node_id.clone(),
+            version: 0,
+            details: Some(NodeDetails {
+                role: "build-server".to_string(),
+                capabilities: vec!["build:ios".to_string(), "build:macos-arm64".to_string()],
+                capability_offers: vec![
+                    CapabilityOffer {
+                        capability: "build:ios".to_string(),
+                        plugin: "build".to_string(),
+                        endpoint: "dialtone://rosie/build".to_string(),
+                        summary: "Apple Silicon Xcode iOS builder".to_string(),
+                        max_jobs: 2,
+                        priority: 10,
+                        metadata: std::collections::BTreeMap::from([("xcode".to_string(), "16.2".to_string())]),
+                    },
+                    CapabilityOffer {
+                        capability: "build:rust".to_string(),
+                        plugin: "build".to_string(),
+                        endpoint: "dialtone://rosie/build".to_string(),
+                        summary: "macOS arm64 Rust builder".to_string(),
+                        max_jobs: 2,
+                        priority: 5,
+                        metadata: std::collections::BTreeMap::new(),
+                    },
+                ],
+                geo_location: None,
+                iroh_transport: rosie.iroh_transport.clone(),
+            }),
+            processes: Vec::new(),
+            service_endpoints: Vec::new(),
+            sent_unix_ms: 0,
+        }
+        .for_wire();
+
+        let legion_inv = Inventory {
+            node: "legion".to_string(),
+            node_id: legion.node_id.clone(),
+            version: 0,
+            details: Some(NodeDetails {
+                role: "build-server".to_string(),
+                capabilities: vec!["build:unreal-5.8".to_string(), "build:win64".to_string()],
+                capability_offers: vec![
+                    CapabilityOffer {
+                        capability: "build:unreal-5.8".to_string(),
+                        plugin: "build".to_string(),
+                        endpoint: "dialtone://legion/build".to_string(),
+                        summary: "Windows UE 5.8 + Quest/SteamDeck builder".to_string(),
+                        max_jobs: 2,
+                        priority: 10,
+                        metadata: std::collections::BTreeMap::from([("ue".to_string(), "5.8".to_string())]),
+                    },
+                    CapabilityOffer {
+                        capability: "build:rust".to_string(),
+                        plugin: "build".to_string(),
+                        endpoint: "dialtone://legion/build".to_string(),
+                        summary: "Windows x86_64 Rust builder".to_string(),
+                        max_jobs: 4,
+                        priority: 20,
+                        metadata: std::collections::BTreeMap::new(),
+                    },
+                ],
+                geo_location: None,
+                iroh_transport: legion.iroh_transport.clone(),
+            }),
+            processes: Vec::new(),
+            service_endpoints: Vec::new(),
+            sent_unix_ms: 0,
+        }
+        .for_wire();
+
+        assert!(rosie_inv.version > 0);
+        assert!(legion_inv.version > 0);
+        assert!(merge_inventory(&mut nodes, &rosie_inv));
+        assert!(merge_inventory(&mut nodes, &legion_inv));
+
+        // Compact wire beat must preserve capability_offers learned from Inventory.
+        let mut rosie_next = rosie.for_wire().unwrap();
+        rosie_next.counter += 1;
+        merge_beat(&mut nodes, rosie_next);
+
+        let dir = build_capability_hosts(&nodes);
+        assert_eq!(dir["build:ios"].len(), 1);
+        assert_eq!(dir["build:ios"][0].node, "rosie");
+        assert_eq!(dir["build:ios"][0].endpoint, "dialtone://rosie/build");
+        assert_eq!(dir["build:unreal-5.8"].len(), 1);
+        assert_eq!(dir["build:unreal-5.8"][0].node, "legion");
+        // Higher priority host (legion=20) comes before rosie=5 for shared build:rust capability.
+        assert_eq!(dir["build:rust"].len(), 2);
+        assert_eq!(dir["build:rust"][0].node, "legion");
+        assert_eq!(dir["build:rust"][1].node, "rosie");
+    }
+
 }

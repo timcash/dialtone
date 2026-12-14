@@ -299,6 +299,7 @@ pub fn decode_beat(bytes: &[u8]) -> Result<Beat, String> {
             .to_string(),
         role: String::new(),
         capabilities: Vec::new(),
+        capability_offers: Vec::new(),
         stats,
         service_endpoints: Vec::new(),
         processes: Vec::new(),

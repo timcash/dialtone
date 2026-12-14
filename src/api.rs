@@ -15,10 +15,11 @@ use crate::blob::{BlobTransportReport, Blobs, Store};
 use crate::deploy::install_persistent_os_daemon;
 use crate::hud::render_hud;
 use crate::mesh::{
-    build_mesh_rtt_matrix, cached_local_public_ip_geo, default_arch, default_config_path,
-    default_os, default_state_dir, node_capabilities_for, node_role_for, normalize_channel_name,
-    now_unix, prune_stale_peers, save_mesh_config, validate_secret, Beat, BootStageStatus,
-    MeshConfig, MeshControlCommand, ProbeReport, BEAT_INTERVAL_SECS, DEFAULT_CHANNEL_NAME,
+    build_capability_hosts, build_mesh_rtt_matrix, cached_local_public_ip_geo, default_arch,
+    default_config_path, default_os, default_state_dir, node_capabilities_for, node_role_for,
+    normalize_capability_name, normalize_channel_name, now_unix, prune_stale_peers,
+    save_mesh_config, validate_secret, Beat, BootStageStatus, CapabilityOffer, MeshConfig,
+    MeshControlCommand, ProbeReport, BEAT_INTERVAL_SECS, DEFAULT_CHANNEL_NAME,
     DEFAULT_PEER_TTL_SECS, MESH_DEPLOY_ENV, MESH_TARGETS_ENV, SUMMARY_INTERVAL_SECS,
 };
 use crate::node::IrohTransportDiagnostics;
@@ -170,6 +171,8 @@ pub struct NodeState {
     pub devices: Vec<crate::devices::Device>,
     pub blob_fetches: Vec<BlobTransportReport>,
     pub service_endpoints: Vec<Service>,
+    #[serde(default)]
+    pub capability_offers: Vec<CapabilityOffer>,
     pub stats: Stats,
     pub events: Vec<EventRecord>,
     pub logs: Vec<ServiceLogRecord>,
@@ -515,6 +518,99 @@ impl NodeState {
                 n.node_id == id
             }
         })
+    }
+
+    /// Base node capabilities combined with dynamically advertised capability offers.
+    pub fn advertised_capabilities(&self) -> Vec<String> {
+        let mut caps = node_capabilities_for(&self.node);
+        for offer in &self.capability_offers {
+            if let Ok(c) = normalize_capability_name(&offer.capability) {
+                if !caps.contains(&c) {
+                    caps.push(c);
+                }
+            }
+        }
+        caps
+    }
+
+    pub fn capabilities_file_path(&self) -> PathBuf {
+        self.store_dir
+            .parent()
+            .map(|p| p.join("capabilities.json"))
+            .unwrap_or_else(|| default_state_dir().join("capabilities.json"))
+    }
+
+    pub fn sync_self_capabilities_into_beat(&mut self) {
+        let caps = self.advertised_capabilities();
+        let offers = self.capability_offers.clone();
+        if let Some(self_beat) = self.self_entry_mut() {
+            self_beat.capabilities = caps;
+            self_beat.capability_offers = offers;
+        }
+    }
+
+    pub fn upsert_capability_offers(
+        &mut self,
+        incoming: Vec<CapabilityOffer>,
+        replace: bool,
+    ) -> Result<Vec<CapabilityOffer>, String> {
+        let mut normalized = Vec::with_capacity(incoming.len());
+        for mut offer in incoming {
+            offer.capability = normalize_capability_name(&offer.capability)?;
+            if offer.endpoint.trim().is_empty() {
+                if offer.plugin.trim().is_empty() {
+                    offer.endpoint = format!("dialtone://{}", self.node);
+                } else {
+                    offer.endpoint = format!("dialtone://{}/{}", self.node, offer.plugin.trim());
+                }
+            }
+            normalized.push(offer);
+        }
+        if replace {
+            self.capability_offers = normalized;
+        } else {
+            for offer in normalized {
+                if let Some(existing) = self
+                    .capability_offers
+                    .iter_mut()
+                    .find(|o| o.capability == offer.capability)
+                {
+                    *existing = offer;
+                } else {
+                    self.capability_offers.push(offer);
+                }
+            }
+        }
+        self.capability_offers
+            .sort_by(|a, b| a.capability.cmp(&b.capability));
+        self.sync_self_capabilities_into_beat();
+        let path = self.capabilities_file_path();
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(raw) = serde_json::to_string_pretty(&self.capability_offers) {
+            let _ = fs::write(&path, raw);
+        }
+        Ok(self.capability_offers.clone())
+    }
+
+    pub fn remove_capability_offer(&mut self, cap: Option<&str>, all: bool) -> Result<usize, String> {
+        let before = self.capability_offers.len();
+        if all {
+            self.capability_offers.clear();
+        } else if let Some(raw) = cap {
+            let clean = normalize_capability_name(raw)?;
+            self.capability_offers.retain(|o| o.capability != clean);
+        } else {
+            return Err("provide capability name or all=true".to_string());
+        }
+        let removed = before.saturating_sub(self.capability_offers.len());
+        self.sync_self_capabilities_into_beat();
+        let path = self.capabilities_file_path();
+        if let Ok(raw) = serde_json::to_string_pretty(&self.capability_offers) {
+            let _ = fs::write(&path, raw);
+        }
+        Ok(removed)
     }
 
     pub fn record_log(
@@ -897,6 +993,21 @@ impl NodeState {
             subjects: vec!["dialtone.iroh.beat.v1".to_string()],
         }];
 
+        let persisted_offers: Vec<CapabilityOffer> = store_dir
+            .parent()
+            .map(|p| p.join("capabilities.json"))
+            .and_then(|p| fs::read_to_string(p).ok())
+            .and_then(|raw| serde_json::from_str::<Vec<CapabilityOffer>>(&raw).ok())
+            .unwrap_or_default();
+        let mut initial_caps = node_capabilities_for(node);
+        for offer in &persisted_offers {
+            if let Ok(c) = normalize_capability_name(&offer.capability) {
+                if !initial_caps.contains(&c) {
+                    initial_caps.push(c);
+                }
+            }
+        }
+
         let self_beat = Beat {
             schema: "dialtone.iroh.beat.v1".to_string(),
             node: node.to_string(),
@@ -916,7 +1027,8 @@ impl NodeState {
             os: default_os(),
             arch: default_arch(),
             role: node_role_for(node),
-            capabilities: node_capabilities_for(node),
+            capabilities: initial_caps,
+            capability_offers: persisted_offers.clone(),
             stats: stats.clone(),
             service_endpoints: service_endpoints.clone(),
             processes: Vec::new(),
@@ -986,6 +1098,7 @@ impl NodeState {
             devices: Vec::new(),
             blob_fetches: Vec::new(),
             service_endpoints,
+            capability_offers: persisted_offers,
             stats: stats.clone(),
             events: Vec::new(),
             logs: Vec::new(),
@@ -2359,9 +2472,106 @@ fn route_request(
             let body = json!({ "node": st.node, "devices": st.devices });
             write_json(&mut stream, 200, &body)
         }
+        ("GET", "/api/capabilities") => {
+            let mut capability_hosts = build_capability_hosts(&st.nodes);
+            if let Some(filter_raw) = query.get("cap").or_else(|| query.get("capability")) {
+                let filter = filter_raw.trim().to_ascii_lowercase();
+                if !filter.is_empty() {
+                    capability_hosts.retain(|k, _| k == &filter || k.starts_with(&format!("{filter}:")));
+                }
+            }
+            let body = json!({
+                "schema": "dialtone.capabilities.v1",
+                "self_node": st.node,
+                "local_offers": st.capability_offers,
+                "capability_hosts": capability_hosts,
+            });
+            write_json(&mut stream, 200, &body)
+        }
+        ("POST", "/api/capabilities") => {
+            let parsed: Value = serde_json::from_str(body_part).unwrap_or_else(|_| json!({}));
+            let replace = parsed
+                .get("replace")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let offers: Vec<CapabilityOffer> = if let Some(arr) = parsed.get("offers") {
+                match serde_json::from_value::<Vec<CapabilityOffer>>(arr.clone()) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        return write_json(
+                            &mut stream,
+                            400,
+                            &json!({ "error": format!("invalid offers array: {err}") }),
+                        );
+                    }
+                }
+            } else if parsed.get("capability").is_some() {
+                match serde_json::from_value::<CapabilityOffer>(parsed.clone()) {
+                    Ok(v) => vec![v],
+                    Err(err) => {
+                        return write_json(
+                            &mut stream,
+                            400,
+                            &json!({ "error": format!("invalid capability offer: {err}") }),
+                        );
+                    }
+                }
+            } else {
+                return write_json(
+                    &mut stream,
+                    400,
+                    &json!({ "error": "provide 'offers' array or 'capability' object" }),
+                );
+            };
+            match st.upsert_capability_offers(offers, replace) {
+                Ok(local_offers) => {
+                    let capability_hosts = build_capability_hosts(&st.nodes);
+                    let ev_msg = format!(
+                        "node {} advertising {} capability offer(s)",
+                        st.node,
+                        local_offers.len()
+                    );
+                    st.record_event("mesh.capabilities", "info", ev_msg);
+                    write_json(
+                        &mut stream,
+                        200,
+                        &json!({
+                            "ok": true,
+                            "node": st.node,
+                            "local_offers": local_offers,
+                            "capability_hosts": capability_hosts,
+                        }),
+                    )
+                }
+                Err(err) => write_json(&mut stream, 400, &json!({ "error": err })),
+            }
+        }
+        ("POST", "/api/capabilities/remove") => {
+            let parsed: Value = serde_json::from_str(body_part).unwrap_or_else(|_| json!({}));
+            let all = parsed.get("all").and_then(Value::as_bool).unwrap_or(false);
+            let cap = parsed
+                .get("capability")
+                .or_else(|| parsed.get("cap"))
+                .and_then(Value::as_str);
+            match st.remove_capability_offer(cap, all) {
+                Ok(removed) => write_json(
+                    &mut stream,
+                    200,
+                    &json!({
+                        "ok": true,
+                        "node": st.node,
+                        "removed": removed,
+                        "local_offers": st.capability_offers,
+                        "capability_hosts": build_capability_hosts(&st.nodes),
+                    }),
+                ),
+                Err(err) => write_json(&mut stream, 400, &json!({ "error": err })),
+            }
+        }
         ("GET", "/api/mesh") => {
             st.reconcile_processes();
             let summary = st.blobs.summary();
+            let capability_hosts = build_capability_hosts(&st.nodes);
             let body = json!({
                 "schema": "dialtone.gossip.v1",
                 "mesh": "dialtone-iroh-gossip",
@@ -2378,6 +2588,7 @@ fn route_request(
                     "installed_programs": st.installed_programs.len()
                 },
                 "nodes": st.nodes,
+                "capability_hosts": capability_hosts,
                 "mesh_rtt_ms": st.mesh_rtt_ms,
                 "processes": st.processes,
                 "service_endpoints": st.service_endpoints

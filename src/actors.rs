@@ -2213,10 +2213,24 @@ impl Mesh {
 
     /// This node's inventory as the node state has it now, with its details.
     fn own_inventory(&self) -> Inventory {
-        let (processes, service_endpoints) = self
+        let (processes, service_endpoints, capabilities, capability_offers) = self
             .ctx
-            .with_state(|st| (st.processes.clone(), st.service_endpoints.clone()))
-            .unwrap_or_default();
+            .with_state(|st| {
+                (
+                    st.processes.clone(),
+                    st.service_endpoints.clone(),
+                    st.advertised_capabilities(),
+                    st.capability_offers.clone(),
+                )
+            })
+            .unwrap_or_else(|| {
+                (
+                    Vec::new(),
+                    Vec::new(),
+                    node_capabilities_for(&self.node),
+                    Vec::new(),
+                )
+            });
         let adv = advertised_endpoint_addr(&self.ctx.endpoint.addr(), &self.ctx.transport);
         Inventory {
             node: self.node.clone(),
@@ -2224,7 +2238,8 @@ impl Mesh {
             version: 0,
             details: Some(NodeDetails {
                 role: node_role_for(&self.node),
-                capabilities: node_capabilities_for(&self.node),
+                capabilities,
+                capability_offers,
                 geo_location: cached_local_public_ip_geo(),
                 iroh_transport: build_diagnostics(
                     &self.ctx.transport,

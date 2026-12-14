@@ -740,6 +740,7 @@ fn self_beat(
         arch: default_arch(),
         role: node_role_for(node),
         capabilities: node_capabilities_for(node),
+        capability_offers: Vec::new(),
         stats: resources,
         service_endpoints: Vec::new(),
         processes: Vec::new(),
