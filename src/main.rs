@@ -64,7 +64,8 @@ fn print_usage() {
          \x20                          every 30s), and with --all the store, pulls, programs and security\n\
          \x20                          (STO, PUL, PRC, SEC)\n\
          \x20 exec [--node <peer>] [--shell auto|bash|powershell] [--follow|--no-follow] [--] <cmd...>  Stream a bash or PowerShell command on a node\n\
-         \x20 plugin [list|install <name>|share <name>|remove <name>] Manage and install blob-backed plugins\n\
+         \x20 plugin [list|install <name>|share <name>|release <name>|remove <name>] Manage, test-release, and install blob-backed plugins\n\
+         \x20 service [start|stop|restart|status|logs|ls] <name> [-- <args...>] Supervise detached background plugin services across Linux/macOS/Windows\n\
          \x20 shell new <name> [--node <peer>] [--shell auto|bash|powershell] [--cwd <dir>] Start a persistent terminal session\n\
          \x20 shell send <name> [--node <peer>] [--timeout 30s] [--] <cmd...> Run a bash/ps1 command in a running session\n\
          \x20 shell capture <name> [--node <peer>] [--lines 100] Read scrollback output from a session\n\
@@ -148,6 +149,9 @@ struct CliOptions {
     plugin_ticket: Option<String>,
     plugin_file: Option<String>,
     plugin_repo: Option<String>,
+    service_subcmd: String,
+    service_name: Option<String>,
+    service_args: Vec<String>,
     shell_subcmd: String,
     shell_name: Option<String>,
     shell_lines: usize,
@@ -238,6 +242,9 @@ fn parse_cli(args: Vec<String>) -> Result<CliOptions, String> {
         plugin_ticket: None,
         plugin_file: None,
         plugin_repo: None,
+        service_subcmd: "status".to_string(),
+        service_name: None,
+        service_args: Vec::new(),
         shell_subcmd: "ls".to_string(),
         shell_name: None,
         shell_lines: 100,
@@ -444,6 +451,18 @@ fn parse_cli(args: Vec<String>) -> Result<CliOptions, String> {
                     }
                 }
             }
+            "service" if !action_set => {
+                opts.action = "service".to_string();
+                action_set = true;
+                if let Some(sub) = args.get(idx + 1).filter(|s| !s.starts_with('-')) {
+                    idx += 1;
+                    opts.service_subcmd = sub.clone();
+                    if let Some(name) = args.get(idx + 1).filter(|s| !s.starts_with('-')) {
+                        idx += 1;
+                        opts.service_name = Some(name.clone());
+                    }
+                }
+            }
             "shell" if !action_set => {
                 opts.action = "shell".to_string();
                 action_set = true;
@@ -514,6 +533,10 @@ fn parse_cli(args: Vec<String>) -> Result<CliOptions, String> {
             }
             "--" if opts.action == "shell" => {
                 opts.shell_command.extend(args[idx + 1..].iter().cloned());
+                break;
+            }
+            "--" if opts.action == "service" => {
+                opts.service_args.extend(args[idx + 1..].iter().cloned());
                 break;
             }
 
@@ -689,9 +712,16 @@ fn parse_cli(args: Vec<String>) -> Result<CliOptions, String> {
                     opts.shell_command.push(other.to_string());
                 }
             }
+            other if opts.action == "service" && !other.starts_with('-') => {
+                if opts.service_name.is_none() {
+                    opts.service_name = Some(other.to_string());
+                } else {
+                    opts.service_args.push(other.to_string());
+                }
+            }
             other
                 if opts.action == "plugin"
-                    && opts.plugin_subcmd == "install"
+                    && matches!(opts.plugin_subcmd.as_str(), "install" | "share" | "release" | "remove" | "rm")
                     && opts.plugin_name.is_none()
                     && !other.starts_with('-') =>
             {
@@ -2508,11 +2538,228 @@ async fn main() {
                     }
                     Ok(())
                 }
+                "release" => {
+                    let name = opts
+                        .plugin_name
+                        .as_deref()
+                        .ok_or("usage: dialtone plugin release <plugin> [--json]")?;
+                    let plugins_dir = dialtone::plugin::plugins_dir_for_store(&default_store_dir());
+                    let resolved = dialtone::plugin::resolve_plugin_binary(&plugins_dir, name)
+                        .map_err(|e| format!("resolve plugin '{name}': {e}"))?;
+                    // 1. Run plugin self-test (Mode B offline) before sharing on the mesh.
+                    let test_out = std::process::Command::new(&resolved.binary_path)
+                        .args(["test", "--offline", "--json"])
+                        .env("DIALTONE_PLUGIN_NAME", name)
+                        .output()
+                        .map_err(|e| format!("run plugin '{name}' self-test: {e}"))?;
+                    if !test_out.status.success() {
+                        let stderr = String::from_utf8_lossy(&test_out.stderr);
+                        let stdout = String::from_utf8_lossy(&test_out.stdout);
+                        return Err(format!(
+                            "plugin '{name}' self-test failed (exit {:?}): {stderr}{stdout}",
+                            test_out.status.code()
+                        ));
+                    }
+                    // 2. Share verified plugin blob via live daemon.
+                    let resp = local_daemon_http_json(
+                        &listen,
+                        "POST",
+                        "/api/plugins/share",
+                        Some(&json!({ "name": name })),
+                        &api_token,
+                        30,
+                    )?;
+                    let out = json!({
+                        "ok": true,
+                        "plugin": name,
+                        "test_passed": true,
+                        "digest": resolved.manifest.blob_digest,
+                        "share": resp,
+                    });
+                    if opts.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&out).unwrap_or_default()
+                        );
+                    } else {
+                        println!(
+                            "released plugin '{name}' (test=PASS digest={} ticket={})",
+                            resolved.manifest.blob_digest,
+                            resp.get("ticket_uri")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                        );
+                    }
+                    Ok(())
+                }
                 other => Err(format!(
-                    "unknown plugin subcommand '{other}' (expected list, install, share, or remove)"
+                    "unknown plugin subcommand '{other}' (expected list, install, share, release, or remove)"
                 )),
             }
         }).await,
+        "service" => (|| -> Result<(), String> {
+            let state_dir = dialtone::mesh::default_state_dir();
+            let plugins_dir = dialtone::plugin::plugins_dir_for_store(&default_store_dir());
+            let resolve_plugin_or_saved =
+                |name: &str, args_override: &[String]| -> Result<(Option<String>, String, Vec<String>), String> {
+                    let existing = dialtone::service::load_managed_service(&state_dir, name).ok();
+                    if let Ok(resolved) = dialtone::plugin::resolve_plugin_binary(&plugins_dir, name) {
+                        let args = if !args_override.is_empty() {
+                            args_override.to_vec()
+                        } else if let Some(prev) = existing {
+                            prev.args
+                        } else {
+                            vec!["serve".to_string()]
+                        };
+                        return Ok((
+                            Some(name.to_string()),
+                            resolved.binary_path.to_string_lossy().to_string(),
+                            args,
+                        ));
+                    }
+                    if let Some(prev) = existing {
+                        let args = if !args_override.is_empty() {
+                            args_override.to_vec()
+                        } else {
+                            prev.args
+                        };
+                        return Ok((prev.plugin, prev.binary, args));
+                    }
+                    Err(format!(
+                        "plugin '{name}' is not installed and no saved service '{name}' exists"
+                    ))
+                };
+
+            match opts.service_subcmd.as_str() {
+                "start" | "up" => {
+                    let name = opts
+                        .service_name
+                        .as_deref()
+                        .ok_or("usage: dialtone service start <plugin|name> [-- <args...>] [--force] [--json]")?;
+                    let (plugin, binary, args) =
+                        resolve_plugin_or_saved(name, &opts.service_args)?;
+                    let st = dialtone::service::start_managed_service(
+                        &state_dir,
+                        name,
+                        plugin,
+                        binary,
+                        args,
+                        opts.exec_cwd.clone(),
+                        opts.force,
+                    )?;
+                    if opts.json {
+                        println!("{}", serde_json::to_string_pretty(&st).unwrap_or_default());
+                    } else {
+                        println!(
+                            "service '{}' started (alive={} pid={:?} restarts={} log={})",
+                            st.name, st.alive, st.pid, st.restart_count, st.log_path
+                        );
+                    }
+                    Ok(())
+                }
+                "restart" => {
+                    let name = opts
+                        .service_name
+                        .as_deref()
+                        .ok_or("usage: dialtone service restart <plugin|name> [-- <args...>] [--json]")?;
+                    let (plugin, binary, args) =
+                        resolve_plugin_or_saved(name, &opts.service_args)?;
+                    let st = dialtone::service::start_managed_service(
+                        &state_dir,
+                        name,
+                        plugin,
+                        binary,
+                        args,
+                        opts.exec_cwd.clone(),
+                        true,
+                    )?;
+                    if opts.json {
+                        println!("{}", serde_json::to_string_pretty(&st).unwrap_or_default());
+                    } else {
+                        println!(
+                            "service '{}' restarted (alive={} pid={:?} restarts={} log={})",
+                            st.name, st.alive, st.pid, st.restart_count, st.log_path
+                        );
+                    }
+                    Ok(())
+                }
+                "stop" => {
+                    let name = opts
+                        .service_name
+                        .as_deref()
+                        .ok_or("usage: dialtone service stop <name> [--json]")?;
+                    let st = dialtone::service::stop_managed_service(&state_dir, name)?;
+                    if opts.json {
+                        println!("{}", serde_json::to_string_pretty(&st).unwrap_or_default());
+                    } else {
+                        println!("service '{}' stopped", st.name);
+                    }
+                    Ok(())
+                }
+                "status" | "ls" | "list" => {
+                    if let Some(name) = opts.service_name.as_deref() {
+                        let st = dialtone::service::managed_service_status(&state_dir, name)?;
+                        if opts.json {
+                            println!("{}", serde_json::to_string_pretty(&st).unwrap_or_default());
+                        } else {
+                            println!(
+                                "{:<16} alive={:<5} pid={:<8} uptime={}s restarts={} log={}",
+                                st.name,
+                                st.alive,
+                                st.pid.map(|p| p.to_string()).unwrap_or_else(|| "-".to_string()),
+                                st.uptime_secs,
+                                st.restart_count,
+                                st.log_path
+                            );
+                        }
+                    } else {
+                        let list = dialtone::service::list_managed_services(&state_dir);
+                        if opts.json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&json!({ "services": list }))
+                                    .unwrap_or_default()
+                            );
+                        } else if list.is_empty() {
+                            println!("no managed services");
+                        } else {
+                            println!(
+                                "{:<16} {:<6} {:<8} {:<10} {:<8} {}",
+                                "SERVICE", "ALIVE", "PID", "UPTIME", "RESTARTS", "LOG"
+                            );
+                            for st in list {
+                                println!(
+                                    "{:<16} {:<6} {:<8} {:<10} {:<8} {}",
+                                    st.name,
+                                    st.alive,
+                                    st.pid.map(|p| p.to_string()).unwrap_or_else(|| "-".to_string()),
+                                    format!("{}s", st.uptime_secs),
+                                    st.restart_count,
+                                    st.log_path
+                                );
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+                "logs" => {
+                    let name = opts
+                        .service_name
+                        .as_deref()
+                        .ok_or("usage: dialtone service logs <name> [--lines N]")?;
+                    let text = dialtone::service::read_managed_service_logs(
+                        &state_dir,
+                        name,
+                        opts.shell_lines,
+                    )?;
+                    println!("{text}");
+                    Ok(())
+                }
+                other => Err(format!(
+                    "unknown service subcommand '{other}' (expected start, stop, restart, status, ls, or logs)"
+                )),
+            }
+        })(),
         "shell" => (|| -> Result<(), String> {
             let cfg = load_mesh_config(&default_config_path());
             let listen = match (&cfg.listen_addr, opts.listen_explicit) {
