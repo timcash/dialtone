@@ -566,6 +566,7 @@ pub struct ExecHandler {
     node: String,
     verifier: crate::admin_lease::AdminLeaseVerifier,
     policy: Option<crate::channel_manifest::ChannelPolicyGuard>,
+    require_exec_approval: bool,
 }
 
 impl ExecHandler {
@@ -574,11 +575,17 @@ impl ExecHandler {
             node: node.into(),
             verifier: crate::admin_lease::AdminLeaseVerifier::from_state_dir(None),
             policy: None,
+            require_exec_approval: false,
         }
     }
 
     pub fn with_policy(mut self, policy: crate::channel_manifest::ChannelPolicyGuard) -> Self {
         self.policy = Some(policy);
+        self
+    }
+
+    pub fn with_require_exec_approval(mut self, require: bool) -> Self {
+        self.require_exec_approval = require;
         self
     }
 
@@ -590,6 +597,7 @@ impl ExecHandler {
             node: node.into(),
             verifier,
             policy: None,
+            require_exec_approval: false,
         }
     }
 
@@ -609,12 +617,19 @@ impl ExecHandler {
                 .unwrap_or_default();
             }
         };
-        if req.admin {
+        if req.admin || self.require_exec_approval {
             let Some(ref lease) = req.admin_lease else {
-                return serde_json::to_vec(&serde_json::json!({
-                    "error": "admin exec requires an Ed25519-signed email approval lease (--admin)"
-                }))
-                .unwrap_or_default();
+                let msg = if self.require_exec_approval && !req.admin {
+                    format!(
+                        "exec approval required on '{}': this node only allows outgoing commands unless approved via Email or Dialtone iOS app (re-run with --admin)",
+                        self.node
+                    )
+                } else {
+                    "admin exec requires an Ed25519-signed email/iOS approval lease (--admin)"
+                        .to_string()
+                };
+                return serde_json::to_vec(&serde_json::json!({ "error": msg }))
+                    .unwrap_or_default();
             };
             if let Err(err) = self.verifier.verify_and_consume(
                 lease,
@@ -799,6 +814,7 @@ pub struct ExecStreamHandler {
     node: String,
     verifier: crate::admin_lease::AdminLeaseVerifier,
     policy: Option<crate::channel_manifest::ChannelPolicyGuard>,
+    require_exec_approval: bool,
 }
 
 impl ExecStreamHandler {
@@ -807,11 +823,17 @@ impl ExecStreamHandler {
             node: node.into(),
             verifier: crate::admin_lease::AdminLeaseVerifier::from_state_dir(None),
             policy: None,
+            require_exec_approval: false,
         }
     }
 
     pub fn with_policy(mut self, policy: crate::channel_manifest::ChannelPolicyGuard) -> Self {
         self.policy = Some(policy);
+        self
+    }
+
+    pub fn with_require_exec_approval(mut self, require: bool) -> Self {
+        self.require_exec_approval = require;
         self
     }
 
@@ -823,6 +845,7 @@ impl ExecStreamHandler {
             node: node.into(),
             verifier,
             policy: None,
+            require_exec_approval: false,
         }
     }
 }
@@ -860,12 +883,17 @@ impl ProtocolHandler for ExecStreamHandler {
                     continue;
                 }
             };
-            if req.admin {
+            if req.admin || self.require_exec_approval {
                 let err_msg = match req.admin_lease {
-                    None => Some(
-                        "admin exec requires an Ed25519-signed email approval lease (--admin)"
-                            .to_string(),
-                    ),
+                    None => Some(if self.require_exec_approval && !req.admin {
+                        format!(
+                            "exec approval required on '{}': this node only allows outgoing commands unless approved via Email or Dialtone iOS app (re-run with --admin)",
+                            self.node
+                        )
+                    } else {
+                        "admin exec requires an Ed25519-signed email/iOS approval lease (--admin)"
+                            .to_string()
+                    }),
                     Some(ref lease) => self
                         .verifier
                         .verify_and_consume(
@@ -1464,5 +1492,113 @@ mod tests {
         assert!(saw_fallback, "v1 fallback did not emit stdout event");
         let _ = v1_router.shutdown().await;
         v1_client.close().await;
+    }
+
+    #[tokio::test]
+    async fn require_exec_approval_blocks_unapproved_and_allows_signed_lease() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine as _;
+
+        let approver_sk = SecretKey::generate();
+        let verifier = crate::admin_lease::AdminLeaseVerifier::new(approver_sk.public());
+
+        let cfg = IrohTransportConfig::local_offline();
+        let server_ep = build_endpoint_builder(&cfg)
+            .unwrap()
+            .secret_key(SecretKey::generate())
+            .bind()
+            .await
+            .unwrap();
+        let router = Router::builder(server_ep.clone())
+            .accept(
+                ALPN,
+                ExecHandler::with_verifier("rosie-metal", verifier.clone())
+                    .with_require_exec_approval(true),
+            )
+            .accept(
+                STREAM_ALPN,
+                ExecStreamHandler::with_verifier("rosie-metal", verifier)
+                    .with_require_exec_approval(true),
+            )
+            .spawn();
+
+        let lookup = MemoryLookup::new();
+        lookup.add_endpoint_info(server_ep.addr());
+        let client_ep = build_endpoint_builder(&cfg)
+            .unwrap()
+            .secret_key(SecretKey::generate())
+            .address_lookup(lookup)
+            .bind()
+            .await
+            .unwrap();
+
+        let cmd = "echo approved-only-ok".to_string();
+
+        // 1. Plain (non-admin) exec MUST be rejected fail-closed.
+        let plain_req = ExecRequest {
+            shell: Shell::Auto,
+            command: cmd.clone(),
+            cwd: None,
+            timeout_secs: Some(10),
+            admin: false,
+            admin_lease: None,
+        };
+        let err = remote(&client_ep, server_ep.id(), &plain_req)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("exec approval required"),
+            "expected exec approval required, got: {err}"
+        );
+
+        // 2. Streaming plain exec MUST also be rejected fail-closed.
+        let stream_err = remote_stream(&client_ep, server_ep.id(), &plain_req, |_| {})
+            .await
+            .unwrap_err();
+        assert!(
+            stream_err.contains("exec approval required"),
+            "expected streaming exec approval required, got: {stream_err}"
+        );
+
+        // 3. Valid Ed25519-signed one-shot lease approved via Email/iOS succeeds.
+        let now = crate::now_unix();
+        let mut lease = crate::admin_lease::AdminLease {
+            schema: crate::admin_lease::ADMIN_LEASE_SCHEMA.to_string(),
+            nonce: "gr_once_rosie_test_1".to_string(),
+            caller_id: client_ep.id().to_string(),
+            target: "rosie-metal".to_string(),
+            action: "exec".to_string(),
+            mode: "once".to_string(),
+            cmd_sha256: crate::admin_lease::command_sha256_hex(&cmd),
+            issued_at_unix: now.saturating_sub(2),
+            expires_at_unix: now + 300,
+            signature: String::new(),
+            approver_pubkey: None,
+        };
+        let sig = approver_sk.sign(lease.canonical_string().as_bytes());
+        lease.signature = URL_SAFE_NO_PAD.encode(sig.to_bytes());
+
+        let approved_req = ExecRequest {
+            shell: Shell::Auto,
+            command: cmd,
+            cwd: None,
+            timeout_secs: Some(10),
+            admin: true,
+            admin_lease: Some(lease),
+        };
+        let ok = remote(&client_ep, server_ep.id(), &approved_req)
+            .await
+            .unwrap();
+        assert_eq!(ok.exit_code, 0);
+        assert!(ok.stdout.contains("approved-only-ok"));
+
+        // 4. Replay of the one-shot lease is rejected.
+        let replay = remote(&client_ep, server_ep.id(), &approved_req)
+            .await
+            .unwrap_err();
+        assert!(replay.contains("already been used"), "got: {replay}");
+
+        let _ = router.shutdown().await;
+        client_ep.close().await;
     }
 }

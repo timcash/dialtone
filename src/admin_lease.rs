@@ -18,9 +18,10 @@ use sha2::{Digest, Sha256};
 
 pub const ADMIN_LEASE_SCHEMA: &str = "dialtone.admin.lease.v1";
 
-/// Default pinned approver public key (overridden via `~/.dialtone/admin-approver.pub` or `DIALTONE_ADMIN_APPROVER_PUBKEY`).
+/// Default pinned approver public key (live `dialtone.earth` `/api/grants/pubkey`;
+/// overridden via `~/.dialtone/admin-approver.pub` or `DIALTONE_ADMIN_APPROVER_PUBKEY`).
 pub const DEFAULT_APPROVER_PUBKEY_HEX: &str =
-    "fb1d0f0872c845f3283aa73178c85079cf680a700922c83fba18c705111d7b9d";
+    "a51f155659510af99e7dea5baeed37c107c2517f6b1c55e1b5a17419e0420cae";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdminLease {

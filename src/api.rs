@@ -1073,6 +1073,7 @@ impl NodeState {
             daemon_service_path: None,
             processes: Vec::new(),
             managed_plugins: Vec::new(),
+            require_exec_approval: false,
             updated_at_unix: now,
         };
         let api_token = load_or_create_api_token().unwrap_or_else(|_| "dtk-live-token".to_string());

@@ -143,6 +143,7 @@ struct CliOptions {
     exec_command: Vec<String>,
     exec_admin: bool,
     exec_reason: Option<String>,
+    require_exec_approval: bool,
     plugin_subcmd: String,
     plugin_name: Option<String>,
     plugin_args: Vec<String>,
@@ -237,6 +238,14 @@ fn parse_cli(args: Vec<String>) -> Result<CliOptions, String> {
         exec_command: Vec::new(),
         exec_admin: false,
         exec_reason: None,
+        require_exec_approval: matches!(
+            std::env::var("DIALTONE_REQUIRE_EXEC_APPROVAL")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "1" | "true" | "yes" | "on"
+        ),
         plugin_subcmd: "list".to_string(),
         plugin_name: None,
         plugin_args: Vec::new(),
@@ -536,6 +545,9 @@ fn parse_cli(args: Vec<String>) -> Result<CliOptions, String> {
             }
             "--admin" => {
                 opts.exec_admin = true;
+            }
+            "--require-exec-approval" => {
+                opts.require_exec_approval = true;
             }
             "--reason" => {
                 idx += 1;
@@ -1430,6 +1442,9 @@ async fn run_node(mut opts: CliOptions) -> Result<(), String> {
         saved_cfg.configured = has_mesh_credentials;
         saved_cfg.channel_fingerprint = fp;
         saved_cfg.invites = opts.invites.clone();
+        if opts.require_exec_approval {
+            saved_cfg.require_exec_approval = true;
+        }
         saved_cfg.updated_at_unix = now_unix();
         // A one-shot run may share the state dir with a running node: it leaves the config alone.
         if !opts.once {
@@ -1616,6 +1631,18 @@ async fn run_node(mut opts: CliOptions) -> Result<(), String> {
         opts.node.clone(),
         Some(node_key.clone()),
     );
+    let require_exec_approval = opts.require_exec_approval
+        || dialtone::mesh::try_load_mesh_config(&config_path)
+            .map(|c| c.require_exec_approval)
+            .unwrap_or(false);
+    if require_exec_approval {
+        dialtone::dt_info!(
+            "[security] --require-exec-approval active on '{}': all inbound remote exec/shell require Email/iOS Ed25519 approval lease",
+            opts.node
+        );
+    }
+    let admin_verifier =
+        dialtone::admin_lease::AdminLeaseVerifier::from_state_dir(Some(&state_dir));
     let router = Router::builder(endpoint.clone())
         .accept(GOSSIP_ALPN, gossip.clone())
         .accept(iroh_blobs::ALPN, blobs_proto.clone())
@@ -1627,18 +1654,25 @@ async fn run_node(mut opts: CliOptions) -> Result<(), String> {
         .accept(dialtone::join::ALPN, joins)
         .accept(
             dialtone::exec::ALPN,
-            dialtone::exec::ExecHandler::new(opts.node.clone())
-                .with_policy(policy_guard.clone()),
+            dialtone::exec::ExecHandler::with_verifier(opts.node.clone(), admin_verifier.clone())
+                .with_policy(policy_guard.clone())
+                .with_require_exec_approval(require_exec_approval),
         )
         .accept(
             dialtone::exec::STREAM_ALPN,
-            dialtone::exec::ExecStreamHandler::new(opts.node.clone())
-                .with_policy(policy_guard.clone()),
+            dialtone::exec::ExecStreamHandler::with_verifier(
+                opts.node.clone(),
+                admin_verifier.clone(),
+            )
+            .with_policy(policy_guard.clone())
+            .with_require_exec_approval(require_exec_approval),
         )
         .accept(
             dialtone::shell::ALPN,
             dialtone::shell::ShellHandler::new(shell_manager, blobs.clone(), plugins_dir)
-                .with_policy(policy_guard.clone()),
+                .with_verifier(admin_verifier)
+                .with_policy(policy_guard.clone())
+                .with_require_exec_approval(require_exec_approval),
         )
         .spawn();
 

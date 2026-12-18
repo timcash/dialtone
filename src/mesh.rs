@@ -904,6 +904,11 @@ pub struct MeshConfig {
     /// Default empty (off).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub managed_plugins: Vec<String>,
+    /// When true, all inbound remote `exec` and `shell` requests from peers require a valid
+    /// Ed25519-signed `dialtone.admin.lease.v1` approved via Email or Dialtone iOS (`dialtone.earth`).
+    /// Outgoing commands initiated from this node are unaffected.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_exec_approval: bool,
     pub updated_at_unix: u64,
 }
 

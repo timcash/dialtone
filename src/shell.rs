@@ -1086,6 +1086,7 @@ pub struct ShellHandler {
     plugins_dir: PathBuf,
     policy: Option<crate::channel_manifest::ChannelPolicyGuard>,
     verifier: crate::admin_lease::AdminLeaseVerifier,
+    require_exec_approval: bool,
 }
 
 impl ShellHandler {
@@ -1096,6 +1097,7 @@ impl ShellHandler {
             plugins_dir,
             policy: None,
             verifier: crate::admin_lease::AdminLeaseVerifier::from_state_dir(None),
+            require_exec_approval: false,
         }
     }
 
@@ -1106,6 +1108,11 @@ impl ShellHandler {
 
     pub fn with_policy(mut self, policy: crate::channel_manifest::ChannelPolicyGuard) -> Self {
         self.policy = Some(policy);
+        self
+    }
+
+    pub fn with_require_exec_approval(mut self, require: bool) -> Self {
+        self.require_exec_approval = require;
         self
     }
 
@@ -1120,15 +1127,24 @@ impl ShellHandler {
                 command,
                 ..
             } => (*admin, admin_lease.as_ref(), command.as_str()),
-            _ => return None,
+            ShellRequest::Capture { .. }
+            | ShellRequest::List
+            | ShellRequest::Kill { .. }
+            | ShellRequest::Interrupt { .. } => (false, None, ""),
         };
-        if !admin {
+        if !admin && !self.require_exec_approval {
             return None;
         }
         let Some(lease) = lease_opt else {
-            return Some(
-                "admin shell requires an Ed25519-signed email approval lease (--admin)".to_string(),
-            );
+            return Some(if self.require_exec_approval && !admin {
+                format!(
+                    "shell approval required on '{}': this node only allows outgoing commands unless approved via Email or Dialtone iOS app (re-run with --admin)",
+                    self.manager.node_name
+                )
+            } else {
+                "admin shell requires an Ed25519-signed email/iOS approval lease (--admin)"
+                    .to_string()
+            });
         };
         if let Err(err) = self.verifier.verify_and_consume(
             lease,
@@ -1768,6 +1784,110 @@ mod tests {
             let _ = router.shutdown().await;
             allowed_ep.close().await;
             intruder_ep.close().await;
+        });
+
+        blobs.close_blocking();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn require_exec_approval_blocks_unapproved_shell_and_allows_signed_lease() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine as _;
+
+        let root = temp_dir("req_approval");
+        let blobs = Blobs::open_blocking(&root.join("blobs")).unwrap();
+        let plugins_dir = root.join("plugins");
+        install_builtin_plugin(&blobs, &plugins_dir, SHELL_PLUGIN_NAME).unwrap();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let approver_sk = iroh::SecretKey::generate();
+            let verifier = crate::admin_lease::AdminLeaseVerifier::new(approver_sk.public());
+            let cfg = IrohTransportConfig::local_offline();
+            let server_ep = build_endpoint_builder(&cfg).unwrap().bind().await.unwrap();
+            let client_ep = build_endpoint_builder(&cfg).unwrap().bind().await.unwrap();
+            let lookup = MemoryLookup::new();
+            lookup.add_endpoint_info(server_ep.addr());
+            client_ep.address_lookup().unwrap().add(lookup);
+
+            let mgr = Arc::new(ShellManager::new("legion-metal"));
+            let router = Router::builder(server_ep.clone())
+                .accept(
+                    ALPN,
+                    ShellHandler::new(mgr, blobs.clone(), plugins_dir.clone())
+                        .with_verifier(verifier)
+                        .with_require_exec_approval(true),
+                )
+                .spawn();
+
+            // 1. Plain shell list is rejected fail-closed.
+            let list_resp = remote_shell(&client_ep, server_ep.id(), &ShellRequest::List)
+                .await
+                .unwrap();
+            match list_resp {
+                ShellResponse::Error { error } => {
+                    assert!(error.contains("shell approval required"), "got: {error}");
+                }
+                other => panic!("expected Error, got: {other:?}"),
+            }
+
+            // 2. Plain shell new is rejected fail-closed.
+            let new_resp = remote_shell(
+                &client_ep,
+                server_ep.id(),
+                &ShellRequest::New {
+                    name: "s1".to_string(),
+                    shell: Shell::Auto,
+                    cwd: None,
+                    admin: false,
+                    admin_lease: None,
+                },
+            )
+            .await
+            .unwrap();
+            match new_resp {
+                ShellResponse::Error { error } => {
+                    assert!(error.contains("shell approval required"), "got: {error}");
+                }
+                other => panic!("expected Error, got: {other:?}"),
+            }
+
+            // 3. Valid signed window lease allows shell new.
+            let now = crate::now_unix();
+            let mut lease = crate::admin_lease::AdminLease {
+                schema: crate::admin_lease::ADMIN_LEASE_SCHEMA.to_string(),
+                nonce: "gr_shell_window_1".to_string(),
+                caller_id: client_ep.id().to_string(),
+                target: "legion-metal".to_string(),
+                action: "shell".to_string(),
+                mode: "window".to_string(),
+                cmd_sha256: String::new(),
+                issued_at_unix: now.saturating_sub(2),
+                expires_at_unix: now + 300,
+                signature: String::new(),
+                approver_pubkey: None,
+            };
+            let sig = approver_sk.sign(lease.canonical_string().as_bytes());
+            lease.signature = URL_SAFE_NO_PAD.encode(sig.to_bytes());
+
+            let ok_new = remote_shell(
+                &client_ep,
+                server_ep.id(),
+                &ShellRequest::New {
+                    name: "approved-s1".to_string(),
+                    shell: Shell::Auto,
+                    cwd: None,
+                    admin: true,
+                    admin_lease: Some(lease),
+                },
+            )
+            .await
+            .unwrap();
+            assert!(matches!(ok_new, ShellResponse::Created { .. }), "{ok_new:?}");
+
+            let _ = router.shutdown().await;
+            client_ep.close().await;
         });
 
         blobs.close_blocking();

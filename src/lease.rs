@@ -538,6 +538,7 @@ pub async fn request_admin_lease(
         "cmd_sha256": cmd_sha256,
         "reason": opts.reason.unwrap_or(""),
         "ttl_sec": opts.ttl_sec.clamp(60, 3600),
+        "notify": "both",
         "code_challenge": challenge,
     });
     let req_payload =
@@ -569,7 +570,7 @@ pub async fn request_admin_lease(
         .to_string();
 
     eprintln!(
-        "dialtone admin lease: approval email sent via {hub} (grant_id={grant_id}, target={}, action={}, mode={mode}). Waiting for 1-tap confirmation...",
+        "dialtone admin lease: approval request sent via {hub} (Dialtone iOS + email, grant_id={grant_id}, target={}, action={}, mode={mode}). Waiting for 1-tap confirmation...",
         opts.target, opts.action
     );
 
