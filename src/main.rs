@@ -166,6 +166,7 @@ struct CliOptions {
     channel_allow: Vec<String>,
     manifest_min_version: Option<String>,
     manifest_digest: Option<String>,
+    manifest_from: Vec<String>,
     lease_type: Option<String>,
     lease_scope: Option<String>,
     lease_hub: Option<String>,
@@ -259,6 +260,7 @@ fn parse_cli(args: Vec<String>) -> Result<CliOptions, String> {
         channel_allow: Vec::new(),
         manifest_min_version: None,
         manifest_digest: None,
+        manifest_from: Vec::new(),
         lease_type: None,
         lease_scope: None,
         lease_hub: None,
@@ -301,7 +303,10 @@ fn parse_cli(args: Vec<String>) -> Result<CliOptions, String> {
                         if let Some(msub) = args.get(idx + 1).filter(|s| !s.starts_with('-')) {
                             idx += 1;
                             opts.channel_manifest_subcmd = msub.clone();
-                            if matches!(opts.channel_manifest_subcmd.as_str(), "allow" | "deny") {
+                            if matches!(
+                                opts.channel_manifest_subcmd.as_str(),
+                                "allow" | "deny" | "revoke" | "unrevoke" | "deny-exec" | "allow-exec"
+                            ) {
                                 if let Some(plug) =
                                     args.get(idx + 1).filter(|s| !s.starts_with('-'))
                                 {
@@ -344,6 +349,16 @@ fn parse_cli(args: Vec<String>) -> Result<CliOptions, String> {
             "--digest" if opts.action == "channel" => {
                 idx += 1;
                 opts.manifest_digest = Some(args.get(idx).ok_or("missing --digest value")?.clone());
+            }
+            "--from" if opts.action == "channel" => {
+                idx += 1;
+                let raw = args.get(idx).ok_or("missing --from value")?;
+                for part in raw.split(',') {
+                    let trimmed = part.trim();
+                    if !trimmed.is_empty() {
+                        opts.manifest_from.push(trimmed.to_string());
+                    }
+                }
             }
             "blob" if !action_set => {
                 opts.action = "blob".to_string();
@@ -1612,11 +1627,13 @@ async fn run_node(mut opts: CliOptions) -> Result<(), String> {
         .accept(dialtone::join::ALPN, joins)
         .accept(
             dialtone::exec::ALPN,
-            dialtone::exec::ExecHandler::new(opts.node.clone()),
+            dialtone::exec::ExecHandler::new(opts.node.clone())
+                .with_policy(policy_guard.clone()),
         )
         .accept(
             dialtone::exec::STREAM_ALPN,
-            dialtone::exec::ExecStreamHandler::new(opts.node.clone()),
+            dialtone::exec::ExecStreamHandler::new(opts.node.clone())
+                .with_policy(policy_guard.clone()),
         )
         .accept(
             dialtone::shell::ALPN,
@@ -3970,8 +3987,110 @@ async fn main() {
                             }
                             Ok(())
                         }
+                        "deny-exec" => {
+                            let raw_targets = opts.channel_target.as_deref().ok_or(
+                                "usage: dialtone channel manifest deny-exec <target[,target2]> --from <node_id[,node_id2]>",
+                            )?;
+                            let targets: Vec<String> = raw_targets
+                                .split(',')
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                            if opts.manifest_from.is_empty() {
+                                return Err(
+                                    "missing --from <caller_node_id[,caller_node_id2]>"
+                                        .to_string(),
+                                );
+                            }
+                            let mut manifest =
+                                dialtone::channel_manifest::load_channel_manifest(
+                                    &state_dir,
+                                    &target_cid,
+                                )?
+                                .ok_or_else(|| {
+                                    format!(
+                                        "channel '{target_cid}' has no manifest yet; run 'dialtone channel manifest init'"
+                                    )
+                                })?;
+                            let admin_key = dialtone::channel_manifest::load_channel_admin_key(
+                                &state_dir,
+                                &target_cid,
+                            )?;
+                            manifest.deny_exec_from(&targets, &opts.manifest_from, &admin_key)?;
+                            dialtone::channel_manifest::save_channel_manifest(
+                                &state_dir,
+                                &manifest,
+                            )?;
+                            broadcast_to_daemon(&manifest);
+                            if opts.json {
+                                println!(
+                                    "{}",
+                                    serde_json::to_string_pretty(&manifest).unwrap_or_default()
+                                );
+                            } else {
+                                println!(
+                                    "denied exec on [{}] from {} peer(s) on '{}' (seq={})",
+                                    targets.join(","),
+                                    opts.manifest_from.len(),
+                                    manifest.channel_id,
+                                    manifest.seq
+                                );
+                            }
+                            Ok(())
+                        }
+                        "allow-exec" => {
+                            let raw_targets = opts.channel_target.as_deref().ok_or(
+                                "usage: dialtone channel manifest allow-exec <target[,target2]> --from <node_id[,node_id2]>",
+                            )?;
+                            let targets: Vec<String> = raw_targets
+                                .split(',')
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                            if opts.manifest_from.is_empty() {
+                                return Err(
+                                    "missing --from <caller_node_id[,caller_node_id2]>"
+                                        .to_string(),
+                                );
+                            }
+                            let mut manifest =
+                                dialtone::channel_manifest::load_channel_manifest(
+                                    &state_dir,
+                                    &target_cid,
+                                )?
+                                .ok_or_else(|| {
+                                    format!(
+                                        "channel '{target_cid}' has no manifest yet; run 'dialtone channel manifest init'"
+                                    )
+                                })?;
+                            let admin_key = dialtone::channel_manifest::load_channel_admin_key(
+                                &state_dir,
+                                &target_cid,
+                            )?;
+                            manifest.allow_exec_from(&targets, &opts.manifest_from, &admin_key)?;
+                            dialtone::channel_manifest::save_channel_manifest(
+                                &state_dir,
+                                &manifest,
+                            )?;
+                            broadcast_to_daemon(&manifest);
+                            if opts.json {
+                                println!(
+                                    "{}",
+                                    serde_json::to_string_pretty(&manifest).unwrap_or_default()
+                                );
+                            } else {
+                                println!(
+                                    "removed exec denial on [{}] for {} peer(s) on '{}' (seq={})",
+                                    targets.join(","),
+                                    opts.manifest_from.len(),
+                                    manifest.channel_id,
+                                    manifest.seq
+                                );
+                            }
+                            Ok(())
+                        }
                         other => Err(format!(
-                            "unknown channel manifest subcommand '{other}' (expected init, sign, show, allow, or deny)"
+                            "unknown channel manifest subcommand '{other}' (expected init, sign, show, allow, deny, revoke, unrevoke, deny-exec, or allow-exec)"
                         )),
                     }
                 }

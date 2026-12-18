@@ -565,6 +565,7 @@ pub async fn run_local(node_name: &str, req: &ExecRequest) -> Result<ExecRespons
 pub struct ExecHandler {
     node: String,
     verifier: crate::admin_lease::AdminLeaseVerifier,
+    policy: Option<crate::channel_manifest::ChannelPolicyGuard>,
 }
 
 impl ExecHandler {
@@ -572,7 +573,13 @@ impl ExecHandler {
         Self {
             node: node.into(),
             verifier: crate::admin_lease::AdminLeaseVerifier::from_state_dir(None),
+            policy: None,
         }
+    }
+
+    pub fn with_policy(mut self, policy: crate::channel_manifest::ChannelPolicyGuard) -> Self {
+        self.policy = Some(policy);
+        self
     }
 
     pub fn with_verifier(
@@ -582,10 +589,17 @@ impl ExecHandler {
         Self {
             node: node.into(),
             verifier,
+            policy: None,
         }
     }
 
     async fn handle(&self, raw: &[u8], remote_id: &str) -> Vec<u8> {
+        if let Some(ref guard) = self.policy {
+            if let Err(error) = guard.check_peer_exec_allowed(remote_id) {
+                return serde_json::to_vec(&serde_json::json!({ "error": error }))
+                    .unwrap_or_default();
+            }
+        }
         let req: ExecRequest = match serde_json::from_slice(raw) {
             Ok(req) => req,
             Err(e) => {
@@ -784,6 +798,7 @@ pub fn run_local_streaming(
 pub struct ExecStreamHandler {
     node: String,
     verifier: crate::admin_lease::AdminLeaseVerifier,
+    policy: Option<crate::channel_manifest::ChannelPolicyGuard>,
 }
 
 impl ExecStreamHandler {
@@ -791,7 +806,13 @@ impl ExecStreamHandler {
         Self {
             node: node.into(),
             verifier: crate::admin_lease::AdminLeaseVerifier::from_state_dir(None),
+            policy: None,
         }
+    }
+
+    pub fn with_policy(mut self, policy: crate::channel_manifest::ChannelPolicyGuard) -> Self {
+        self.policy = Some(policy);
+        self
     }
 
     pub fn with_verifier(
@@ -801,6 +822,7 @@ impl ExecStreamHandler {
         Self {
             node: node.into(),
             verifier,
+            policy: None,
         }
     }
 }
@@ -813,6 +835,17 @@ impl ProtocolHandler for ExecStreamHandler {
                 .read_to_end(MAX_REQUEST_BYTES)
                 .await
                 .map_err(AcceptError::from_err)?;
+            if let Some(ref guard) = self.policy {
+                if let Err(error) = guard.check_peer_exec_allowed(&remote_id) {
+                    let ev = ExecStreamEvent::Error { error };
+                    if let Ok(mut line) = serde_json::to_vec(&ev) {
+                        line.push(b'\n');
+                        let _ = send.write_all(&line).await;
+                    }
+                    let _ = send.finish();
+                    continue;
+                }
+            }
             let req: ExecRequest = match serde_json::from_slice(&raw) {
                 Ok(req) => req,
                 Err(e) => {

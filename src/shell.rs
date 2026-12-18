@@ -1172,6 +1172,13 @@ impl ShellHandler {
             }
 
             if let Some(ref guard) = self.policy {
+                if let Err(error) = guard.check_peer_exec_allowed(&remote_id) {
+                    let payload =
+                        serde_json::to_vec(&ShellResponse::Error { error }).unwrap_or_default();
+                    let _ = send.write_all(&payload).await;
+                    let _ = send.finish();
+                    continue;
+                }
                 if let Err(error) = guard.check_and_log(SHELL_PLUGIN_NAME, None, None) {
                     let payload =
                         serde_json::to_vec(&ShellResponse::Error { error }).unwrap_or_default();

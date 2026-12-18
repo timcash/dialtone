@@ -38,6 +38,14 @@ pub struct PluginConstraint {
     pub blob_digests: BTreeMap<String, String>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerPolicy {
+    /// NodeIds denied from invoking remote `exec` or `shell` (`dialtone/shell/1`, `dialtone/exec/*`)
+    /// against this target peer, while keeping `probe`, `blob`, `link`, and `/api/origin/invite` allowed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny_exec_from: Vec<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChannelManifest {
     pub schema: String,
@@ -51,6 +59,8 @@ pub struct ChannelManifest {
     pub plugin_constraints: BTreeMap<String, PluginConstraint>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub revoked_nodes: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub peer_policies: BTreeMap<String, PeerPolicy>,
     pub issued_at_unix: u64,
     pub signature: String,
 }
@@ -67,6 +77,8 @@ struct ChannelManifestUnsigned<'a> {
     plugin_constraints: &'a BTreeMap<String, PluginConstraint>,
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     revoked_nodes: &'a [String],
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    peer_policies: &'a BTreeMap<String, PeerPolicy>,
     issued_at_unix: u64,
 }
 
@@ -79,6 +91,8 @@ pub struct ChannelManifestSummary {
     pub allowed_plugins: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub revoked_nodes: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub peer_policies: BTreeMap<String, PeerPolicy>,
     pub signature_valid: bool,
 }
 
@@ -114,6 +128,7 @@ impl ChannelManifest {
             allowed_plugins: &self.allowed_plugins,
             plugin_constraints: &self.plugin_constraints,
             revoked_nodes: &self.revoked_nodes,
+            peer_policies: &self.peer_policies,
             issued_at_unix: self.issued_at_unix,
         };
         serde_json::to_vec(&unsigned)
@@ -149,6 +164,7 @@ impl ChannelManifest {
             allowed_plugins: clean_plugins,
             plugin_constraints: BTreeMap::new(),
             revoked_nodes: Vec::new(),
+            peer_policies: BTreeMap::new(),
             issued_at_unix: now_unix(),
             signature: String::new(),
         };
@@ -339,6 +355,113 @@ impl ChannelManifest {
         Ok(())
     }
 
+    /// Deny remote `exec` / `shell` from one or more caller NodeIds onto one or more target peers
+    /// (target names like `"build-1"`, `"jetson-13"`, target NodeIds, or `"*"`), bump `seq`, and re-sign.
+    pub fn deny_exec_from(
+        &mut self,
+        targets: &[String],
+        caller_node_ids: &[String],
+        admin_key: &iroh::SecretKey,
+    ) -> Result<(), String> {
+        if targets.is_empty() || caller_node_ids.is_empty() {
+            return Err("deny_exec_from requires at least one target and one caller node_id".to_string());
+        }
+        let mut canonical_callers = Vec::new();
+        for raw_caller in caller_node_ids {
+            let parsed: iroh::EndpointId = raw_caller.trim().parse().map_err(|_| {
+                format!("invalid caller node_id {raw_caller:?}: expected 64-hex Ed25519 EndpointId")
+            })?;
+            let cid = parsed.to_string();
+            if cid.eq_ignore_ascii_case(&self.admin) {
+                return Err(format!(
+                    "refusing to deny channel admin {} from exec on '{}'",
+                    self.admin, self.channel_id
+                ));
+            }
+            if !canonical_callers.iter().any(|c: &String| c.eq_ignore_ascii_case(&cid)) {
+                canonical_callers.push(cid);
+            }
+        }
+        for raw_target in targets {
+            let target = raw_target.trim().to_ascii_lowercase();
+            if target.is_empty() {
+                continue;
+            }
+            let entry = self.peer_policies.entry(target).or_default();
+            for cid in &canonical_callers {
+                if !entry.deny_exec_from.iter().any(|n| n.eq_ignore_ascii_case(cid)) {
+                    entry.deny_exec_from.push(cid.clone());
+                }
+            }
+            entry.deny_exec_from.sort();
+        }
+        self.bump_and_sign(admin_key)
+    }
+
+    /// Remove caller NodeIds from `deny_exec_from` on target peers, bump `seq`, and re-sign.
+    pub fn allow_exec_from(
+        &mut self,
+        targets: &[String],
+        caller_node_ids: &[String],
+        admin_key: &iroh::SecretKey,
+    ) -> Result<(), String> {
+        let mut canonical_callers = Vec::new();
+        for raw_caller in caller_node_ids {
+            let parsed: iroh::EndpointId = raw_caller.trim().parse().map_err(|_| {
+                format!("invalid caller node_id {raw_caller:?}: expected 64-hex Ed25519 EndpointId")
+            })?;
+            canonical_callers.push(parsed.to_string());
+        }
+        for raw_target in targets {
+            let target = raw_target.trim().to_ascii_lowercase();
+            if let Some(entry) = self.peer_policies.get_mut(&target) {
+                entry.deny_exec_from.retain(|n| {
+                    !canonical_callers
+                        .iter()
+                        .any(|c| c.eq_ignore_ascii_case(n))
+                });
+                if entry.deny_exec_from.is_empty() {
+                    self.peer_policies.remove(&target);
+                }
+            }
+        }
+        self.bump_and_sign(admin_key)
+    }
+
+    /// Returns `Some(reason)` if `caller_node_id` is denied from executing shell/exec against
+    /// `target_node_name` / `target_node_id` under `peer_policies`.
+    pub fn is_exec_denied(
+        &self,
+        caller_node_id: &str,
+        target_node_id: Option<&str>,
+        target_node_name: &str,
+    ) -> Option<String> {
+        let caller = caller_node_id.trim();
+        if caller.is_empty() || self.peer_policies.is_empty() {
+            return None;
+        }
+        let target_name_lc = target_node_name.trim().to_ascii_lowercase();
+        let target_id_lc = target_node_id.map(|s| s.trim().to_ascii_lowercase());
+        for (policy_target, policy) in &self.peer_policies {
+            let pt = policy_target.trim().to_ascii_lowercase();
+            let matches_target = pt == "*"
+                || (!target_name_lc.is_empty() && pt == target_name_lc)
+                || target_id_lc.as_deref() == Some(pt.as_str());
+            if matches_target
+                && policy
+                    .deny_exec_from
+                    .iter()
+                    .any(|denied| denied.trim().eq_ignore_ascii_case(caller))
+            {
+                return Some(format!(
+                    "channel manifest (seq={}) denies remote exec/shell from peer {} on target '{}'",
+                    self.seq, caller, target_node_name
+                ));
+            }
+        }
+        None
+    }
+
     pub fn summary(&self) -> ChannelManifestSummary {
         ChannelManifestSummary {
             schema: self.schema.clone(),
@@ -346,6 +469,7 @@ impl ChannelManifest {
             admin: self.admin.clone(),
             allowed_plugins: self.allowed_plugins.clone(),
             revoked_nodes: self.revoked_nodes.clone(),
+            peer_policies: self.peer_policies.clone(),
             signature_valid: self.verify().is_ok(),
         }
     }
@@ -803,6 +927,29 @@ impl ChannelPolicyGuard {
         }
         Ok(decision)
     }
+
+    /// Fail-closed check enforcing `ChannelManifest.peer_policies` (`deny_exec_from`)
+    /// for incoming remote `exec` / `shell` requests from `caller_node_id`.
+    pub fn check_peer_exec_allowed(&self, caller_node_id: &str) -> Result<(), String> {
+        let Some(cid) = self.active_channel_id() else {
+            return Ok(());
+        };
+        let manifest = match load_channel_manifest(&self.state_dir, &cid)? {
+            Some(m) => m,
+            None => return Ok(()),
+        };
+        manifest.verify_for_channel(&cid)?;
+        let target_name = self
+            .node_name
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "node".to_string());
+        let target_id = self.node_key.as_ref().map(|k| k.public().to_string());
+        if let Some(reason) = manifest.is_exec_denied(caller_node_id, target_id.as_deref(), &target_name) {
+            return Err(reason);
+        }
+        Ok(())
+    }
 }
 
 /// Discover all channel IDs this node is subscribed to: the active channel (from argument
@@ -1248,6 +1395,73 @@ mod tests {
         manifest.verify().unwrap();
         save_channel_manifest(&dir, &manifest).unwrap();
         assert!(revoked_nodes_for_channel(&dir, Some(cid)).is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn peer_policies_deny_exec_from_bridge_vms_to_hardware_fail_closed() {
+        let dir = temp_state_dir("peer-policies");
+        let cid = "ch-b39d38af727e";
+        let admin = iroh::SecretKey::generate();
+        let vm_us = iroh::SecretKey::generate().public().to_string();
+        let vm_eu = iroh::SecretKey::generate().public().to_string();
+        let build1_key = iroh::SecretKey::generate();
+        let allowed_peer = iroh::SecretKey::generate().public().to_string();
+
+        let mut manifest =
+            ChannelManifest::new_signed(cid, "metal", &["shell".into()], &admin).unwrap();
+        // Empty peer_policies must be omitted from canonical signing bytes (legacy seq <= 15 compatible).
+        let canonical = String::from_utf8(manifest.canonical_signing_bytes().unwrap()).unwrap();
+        assert!(!canonical.contains("peer_policies"), "{canonical}");
+
+        // Deny bridge VMs from executing on build-1 and jetson-13.
+        manifest
+            .deny_exec_from(
+                &["build-1".into(), "jetson-13".into()],
+                &[vm_us.clone(), vm_eu.clone()],
+                &admin,
+            )
+            .unwrap();
+        assert_eq!(manifest.seq, 2);
+        manifest.verify().unwrap();
+        save_channel_manifest(&dir, &manifest).unwrap();
+
+        // ChannelPolicyGuard on build-1 rejects vm-us and vm-eu fail-closed, allows other peers.
+        let guard_build1 = ChannelPolicyGuard::new(
+            dir.clone(),
+            Some(cid.to_string()),
+            "build-1",
+            Some(build1_key.clone()),
+        );
+        let err = guard_build1.check_peer_exec_allowed(&vm_us).unwrap_err();
+        assert!(err.contains("denies remote exec/shell"), "{err}");
+        assert!(guard_build1.check_peer_exec_allowed(&vm_eu).is_err());
+        assert!(guard_build1.check_peer_exec_allowed(&allowed_peer).is_ok());
+
+        // ChannelPolicyGuard on jetson-9 (not in deny targets) still allows vm-us.
+        let guard_jetson9 = ChannelPolicyGuard::new(
+            dir.clone(),
+            Some(cid.to_string()),
+            "jetson-9",
+            None,
+        );
+        assert!(guard_jetson9.check_peer_exec_allowed(&vm_us).is_ok());
+
+        // Tampering with peer_policies invalidates signature.
+        let mut tampered = manifest.clone();
+        tampered.peer_policies.clear();
+        assert!(tampered.verify().is_err());
+
+        // allow_exec_from removes the restriction and bumps seq.
+        manifest
+            .allow_exec_from(&["build-1".into()], &[vm_us.clone()], &admin)
+            .unwrap();
+        assert_eq!(manifest.seq, 3);
+        manifest.verify().unwrap();
+        save_channel_manifest(&dir, &manifest).unwrap();
+        assert!(guard_build1.check_peer_exec_allowed(&vm_us).is_ok());
+        assert!(guard_build1.check_peer_exec_allowed(&vm_eu).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }
