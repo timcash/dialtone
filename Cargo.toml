@@ -1,6 +1,6 @@
 [package]
 name = "dialtone"
-version = "0.6.14"
+version = "0.6.15"
 edition = "2021"
 description = "Dialtone — Single-binary Iroh 1.5 mesh control plane, content-addressed deployment, process supervision, and operational evidence runtime"
 license = "MIT OR Apache-2.0"
@@ -59,6 +59,7 @@ base64 = { version = "0.22.1", default-features = false, features = ["std"] }
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc", "std"] }
 hex = { version = "0.4.3", default-features = false, features = ["std"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 ring = "0.17"
 postcard = { version = "1.1", default-features = false, features = ["alloc"] }
 form_urlencoded = { version = "1.2.2", default-features = false, features = ["std"] }

@@ -52,6 +52,10 @@ pub struct ChannelManifest {
     pub channel_id: String,
     pub channel_name: String,
     pub admin: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub admins: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub signed_by: String,
     pub seq: u64,
     #[serde(default)]
     pub allowed_plugins: Vec<String>,
@@ -71,6 +75,10 @@ struct ChannelManifestUnsigned<'a> {
     channel_id: &'a str,
     channel_name: &'a str,
     admin: &'a str,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    admins: &'a [String],
+    #[serde(skip_serializing_if = "str::is_empty")]
+    signed_by: &'a str,
     seq: u64,
     allowed_plugins: &'a [String],
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -88,6 +96,10 @@ pub struct ChannelManifestSummary {
     pub schema: String,
     pub seq: u64,
     pub admin: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub admins: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub signed_by: String,
     pub allowed_plugins: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub revoked_nodes: Vec<String>,
@@ -116,7 +128,61 @@ pub struct ChannelLocalMeta {
     pub joined_at_unix: u64,
 }
 
+/// Normalize a 64-hex Ed25519 public key (accepting an optional `ed25519:` prefix).
+pub fn normalize_admin_pubkey(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_start_matches("ed25519:").trim();
+    let parsed: iroh::PublicKey = trimmed
+        .parse()
+        .map_err(|_| format!("invalid admin pubkey '{raw}': expected 64-hex Ed25519 public key"))?;
+    Ok(parsed.to_string())
+}
+
 impl ChannelManifest {
+    /// Effective list of co-equal Ed25519 admin public keys for this channel.
+    /// Legacy v1 manifests with an empty `admins` vector fall back to `[self.admin]`.
+    pub fn effective_admins(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        if self.admins.is_empty() {
+            let legacy = self.admin.trim().trim_start_matches("ed25519:").trim();
+            if !legacy.is_empty() {
+                out.push(legacy.to_ascii_lowercase());
+            }
+            return out;
+        }
+        for raw in &self.admins {
+            let clean = raw
+                .trim()
+                .trim_start_matches("ed25519:")
+                .trim()
+                .to_ascii_lowercase();
+            if !clean.is_empty() && !out.iter().any(|existing| existing == &clean) {
+                out.push(clean);
+            }
+        }
+        out
+    }
+
+    /// Public key of the specific admin that signed this `seq` (falls back to `self.admin`).
+    pub fn effective_signer(&self) -> &str {
+        let sb = self.signed_by.trim().trim_start_matches("ed25519:").trim();
+        if !sb.is_empty() {
+            sb
+        } else {
+            self.admin.trim().trim_start_matches("ed25519:").trim()
+        }
+    }
+
+    /// Returns true if `pubkey` is in `self.effective_admins()`.
+    pub fn is_admin_pubkey(&self, pubkey: &str) -> bool {
+        let needle = pubkey.trim().trim_start_matches("ed25519:").trim();
+        if needle.is_empty() {
+            return false;
+        }
+        self.effective_admins()
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(needle))
+    }
+
     /// Canonical JSON bytes excluding the `signature` field.
     pub fn canonical_signing_bytes(&self) -> Result<Vec<u8>, String> {
         let unsigned = ChannelManifestUnsigned {
@@ -124,6 +190,8 @@ impl ChannelManifest {
             channel_id: &self.channel_id,
             channel_name: &self.channel_name,
             admin: &self.admin,
+            admins: &self.admins,
+            signed_by: &self.signed_by,
             seq: self.seq,
             allowed_plugins: &self.allowed_plugins,
             plugin_constraints: &self.plugin_constraints,
@@ -160,6 +228,8 @@ impl ChannelManifest {
             channel_id: cid,
             channel_name: channel_name.trim().to_string(),
             admin: admin_key.public().to_string(),
+            admins: Vec::new(),
+            signed_by: String::new(),
             seq: 1,
             allowed_plugins: clean_plugins,
             plugin_constraints: BTreeMap::new(),
@@ -172,16 +242,26 @@ impl ChannelManifest {
         Ok(manifest)
     }
 
-    /// Sign this manifest in place using `admin_key`. Refuses if `admin_key` does not match `self.admin`.
+    /// Sign this manifest in place using `admin_key`.
+    /// Accepts ANY co-equal key listed in `self.effective_admins()`.
     pub fn sign_in_place(&mut self, admin_key: &iroh::SecretKey) -> Result<(), String> {
         let key_pub = admin_key.public().to_string();
-        if !self.admin.eq_ignore_ascii_case(&key_pub) {
+        if !self.is_admin_pubkey(&key_pub) {
             return Err(format!(
-                "refusing to sign manifest for channel '{}': local key {} is not the recorded admin {}",
-                self.channel_id, key_pub, self.admin
+                "refusing to sign manifest for channel '{}': local key {} is not a recorded admin ({})",
+                self.channel_id,
+                key_pub,
+                self.effective_admins().join(", ")
             ));
         }
-        self.admin = key_pub;
+        if self.admins.is_empty() {
+            self.admin = key_pub.clone();
+            if !self.signed_by.is_empty() {
+                self.signed_by = key_pub;
+            }
+        } else {
+            self.signed_by = key_pub;
+        }
         let payload = self.canonical_signing_bytes()?;
         let sig = admin_key.sign(&payload);
         self.signature = crate::hex_encode(&sig.to_bytes());
@@ -193,6 +273,84 @@ impl ChannelManifest {
         self.seq = self.seq.saturating_add(1);
         self.issued_at_unix = now_unix();
         self.sign_in_place(admin_key)
+    }
+
+    /// Add a co-equal Ed25519 admin public key to `admins`, bump `seq`, and re-sign with `admin_key`.
+    pub fn add_admin(
+        &mut self,
+        pubkey: &str,
+        admin_key: &iroh::SecretKey,
+    ) -> Result<(), String> {
+        let signer_pub = admin_key.public().to_string();
+        if !self.is_admin_pubkey(&signer_pub) {
+            return Err(format!(
+                "refusing to add admin on '{}': local key {} is not a recorded admin",
+                self.channel_id, signer_pub
+            ));
+        }
+        let canonical_new = normalize_admin_pubkey(pubkey)?;
+        let mut next_admins = self.effective_admins();
+        if !next_admins
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(&canonical_new))
+        {
+            next_admins.push(canonical_new);
+        }
+        next_admins.sort();
+        next_admins.dedup();
+        self.admins = next_admins;
+        if self.admin.trim().is_empty() {
+            self.admin = self.admins[0].clone();
+        }
+        self.signed_by = signer_pub;
+        self.bump_and_sign(admin_key)
+    }
+
+    /// Remove an Ed25519 admin public key from `admins`, bump `seq`, and re-sign with `admin_key`.
+    /// Never allows removing the last remaining admin or removing the signing key itself.
+    pub fn remove_admin(
+        &mut self,
+        pubkey: &str,
+        admin_key: &iroh::SecretKey,
+    ) -> Result<(), String> {
+        let signer_pub = admin_key.public().to_string();
+        if !self.is_admin_pubkey(&signer_pub) {
+            return Err(format!(
+                "refusing to remove admin on '{}': local key {} is not a recorded admin",
+                self.channel_id, signer_pub
+            ));
+        }
+        let target = normalize_admin_pubkey(pubkey)?;
+        let current = self.effective_admins();
+        if !current.iter().any(|a| a.eq_ignore_ascii_case(&target)) {
+            return Err(format!(
+                "admin '{target}' is not in channel '{}' admins list",
+                self.channel_id
+            ));
+        }
+        let remaining: Vec<String> = current
+            .into_iter()
+            .filter(|a| !a.eq_ignore_ascii_case(&target))
+            .collect();
+        if remaining.is_empty() {
+            return Err(format!(
+                "refusing to remove the last remaining admin '{target}' on channel '{}'",
+                self.channel_id
+            ));
+        }
+        if target.eq_ignore_ascii_case(&signer_pub) {
+            return Err(format!(
+                "refusing self-removal of signing admin '{target}' on '{}': sign removal with another co-admin key so the manifest remains self-verifying",
+                self.channel_id
+            ));
+        }
+        self.admins = remaining;
+        self.admins.sort();
+        if self.admin.eq_ignore_ascii_case(&target) || !self.is_admin_pubkey(&self.admin) {
+            self.admin = self.admins[0].clone();
+        }
+        self.signed_by = signer_pub;
+        self.bump_and_sign(admin_key)
     }
 
     /// Allow `plugin` (with optional constraint), bump `seq`, and re-sign.
@@ -224,7 +382,7 @@ impl ChannelManifest {
     }
 
     /// Revoke a peer's Ed25519 NodeId on this channel, bump `seq`, and re-sign.
-    /// Refuses revoking the channel admin itself.
+    /// Refuses revoking any active channel admin.
     pub fn revoke_node(
         &mut self,
         node_id: &str,
@@ -234,8 +392,8 @@ impl ChannelManifest {
             format!("invalid node_id {node_id:?}: expected 64-hex Ed25519 EndpointId")
         })?;
         let canonical = parsed.to_string();
-        if canonical.eq_ignore_ascii_case(&self.admin) {
-            return Err("refusing to revoke the channel admin node_id".to_string());
+        if self.is_admin_pubkey(&canonical) {
+            return Err("refusing to revoke a channel admin node_id".to_string());
         }
         if !self
             .revoked_nodes
@@ -263,8 +421,8 @@ impl ChannelManifest {
         self.bump_and_sign(admin_key)
     }
 
-    /// Verify schema, sequence number, admin public key, and Ed25519 signature over canonical JSON.
-    pub fn verify(&self) -> Result<(), String> {
+    /// Verify schema, sequence number, admin public keys, signer membership, and Ed25519 signature over canonical JSON.
+    pub fn verify_signature(&self) -> Result<(), String> {
         if self.schema != CHANNEL_MANIFEST_SCHEMA {
             return Err(format!(
                 "unsupported channel manifest schema '{}' (expected '{CHANNEL_MANIFEST_SCHEMA}')",
@@ -275,25 +433,47 @@ impl ChannelManifest {
         if self.seq == 0 {
             return Err("channel manifest seq must be >= 1".to_string());
         }
-        let pubkey: iroh::PublicKey = self
-            .admin
-            .trim()
+        let admins = self.effective_admins();
+        if admins.is_empty() {
+            return Err(format!(
+                "channel manifest for '{}' has no admin public keys",
+                self.channel_id
+            ));
+        }
+        for admin_hex in &admins {
+            let _: iroh::PublicKey = admin_hex
+                .parse()
+                .map_err(|_| format!("invalid admin EndpointId '{admin_hex}'"))?;
+        }
+        let signer_hex = self.effective_signer();
+        let signer_pubkey: iroh::PublicKey = signer_hex
             .parse()
-            .map_err(|_| format!("invalid admin EndpointId '{}'", self.admin))?;
+            .map_err(|_| format!("invalid manifest signer pubkey '{signer_hex}'"))?;
+        if !self.is_admin_pubkey(signer_hex) {
+            return Err(format!(
+                "channel manifest signer '{signer_hex}' is not listed in effective admins for '{}'",
+                self.channel_id
+            ));
+        }
         let sig_vec = crate::hex_decode(&self.signature)
             .map_err(|e| format!("invalid manifest signature hex: {e}"))?;
         let sig_bytes: [u8; 64] = sig_vec
             .try_into()
             .map_err(|_| "manifest signature must be 64 bytes".to_string())?;
         let payload = self.canonical_signing_bytes()?;
-        pubkey
+        signer_pubkey
             .verify(&payload, &iroh::Signature::from_bytes(&sig_bytes))
             .map_err(|_| {
                 format!(
-                    "channel manifest signature verification failed for channel '{}' (admin={})",
-                    self.channel_id, self.admin
+                    "channel manifest signature verification failed for channel '{}' (signer={signer_hex})",
+                    self.channel_id
                 )
             })
+    }
+
+    /// Verify schema, sequence number, admin public key(s), and Ed25519 signature over canonical JSON.
+    pub fn verify(&self) -> Result<(), String> {
+        self.verify_signature()
     }
 
     /// Verify this manifest belongs to `expected_channel_id` and has a valid Ed25519 signature.
@@ -372,10 +552,10 @@ impl ChannelManifest {
                 format!("invalid caller node_id {raw_caller:?}: expected 64-hex Ed25519 EndpointId")
             })?;
             let cid = parsed.to_string();
-            if cid.eq_ignore_ascii_case(&self.admin) {
+            if self.is_admin_pubkey(&cid) {
                 return Err(format!(
                     "refusing to deny channel admin {} from exec on '{}'",
-                    self.admin, self.channel_id
+                    cid, self.channel_id
                 ));
             }
             if !canonical_callers.iter().any(|c: &String| c.eq_ignore_ascii_case(&cid)) {
@@ -467,6 +647,8 @@ impl ChannelManifest {
             schema: self.schema.clone(),
             seq: self.seq,
             admin: self.admin.clone(),
+            admins: self.effective_admins(),
+            signed_by: self.effective_signer().to_string(),
             allowed_plugins: self.allowed_plugins.clone(),
             revoked_nodes: self.revoked_nodes.clone(),
             peer_policies: self.peer_policies.clone(),
@@ -540,23 +722,20 @@ pub fn load_channel_admin_key(
     load_or_create_secret_key_at(&state_dir.join("iroh-secret-key"))
 }
 
-/// Return true if this node holds the Ed25519 private key matching `manifest.admin`.
+/// Return true if this node holds any Ed25519 private key matching `manifest.effective_admins()`.
 pub fn is_local_admin(
     state_dir: &Path,
     channel_id: &str,
     node_id: &str,
     manifest: &ChannelManifest,
 ) -> bool {
-    if !node_id.is_empty() && manifest.admin.eq_ignore_ascii_case(node_id) {
+    if !node_id.is_empty() && manifest.is_admin_pubkey(node_id) {
         return true;
     }
     let dedicated = channel_admin_key_path(state_dir, channel_id);
     if dedicated.is_file() {
         if let Ok(key) = load_or_create_secret_key_at(&dedicated) {
-            if manifest
-                .admin
-                .eq_ignore_ascii_case(&key.public().to_string())
-            {
+            if manifest.is_admin_pubkey(&key.public().to_string()) {
                 return true;
             }
         }
@@ -603,19 +782,38 @@ pub fn save_channel_manifest(
     Ok(path)
 }
 
-/// Validate an incoming manifest update against the currently stored manifest (if any).
-/// Accepts only valid signatures matching the recorded admin and with strictly greater `seq`.
-pub fn validate_manifest_update(
-    existing: Option<&ChannelManifest>,
+/// Returns true when emergency cloud-approver recovery mode is enabled via env
+/// (`DIALTONE_ALLOW_CLOUD_APPROVER=1|true`).
+pub fn cloud_approver_recovery_enabled() -> bool {
+    std::env::var("DIALTONE_ALLOW_CLOUD_APPROVER")
+        .ok()
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
+}
+
+/// Validate an incoming manifest update against `current` (if any) with explicit
+/// `allow_cloud_approver` recovery flag.
+///
+/// Accepts strictly higher `seq` signed by ANY co-equal key in `current.effective_admins()`
+/// (or `DEFAULT_APPROVER_PUBKEY_HEX` when `allow_cloud_approver` recovery mode is enabled).
+pub fn accept_update_with_options(
     incoming: &ChannelManifest,
+    current: Option<&ChannelManifest>,
     expected_channel_id: &str,
+    allow_cloud_approver: bool,
 ) -> Result<(), String> {
     incoming.verify_for_channel(expected_channel_id)?;
-    if let Some(cur) = existing {
-        if !incoming.admin.eq_ignore_ascii_case(&cur.admin) {
+    if let Some(cur) = current {
+        let signer = incoming.effective_signer();
+        let authorized_by_current = cur.is_admin_pubkey(signer);
+        let authorized_by_cloud_recovery = allow_cloud_approver
+            && signer.eq_ignore_ascii_case(crate::admin_lease::DEFAULT_APPROVER_PUBKEY_HEX);
+        if !authorized_by_current && !authorized_by_cloud_recovery {
             return Err(format!(
-                "manifest update for '{}' rejected: admin '{}' does not match recorded admin '{}'",
-                expected_channel_id, incoming.admin, cur.admin
+                "manifest update for '{}' rejected: signer '{}' does not match recorded admin(s) [{}]",
+                expected_channel_id,
+                signer,
+                cur.effective_admins().join(", ")
             ));
         }
         if incoming.seq <= cur.seq {
@@ -628,7 +826,78 @@ pub fn validate_manifest_update(
     Ok(())
 }
 
-/// Validate and apply an incoming manifest (from gossip, JoinAnswer, or local API).
+/// Validate an incoming manifest update against `current` (if any).
+pub fn accept_update(
+    incoming: &ChannelManifest,
+    current: Option<&ChannelManifest>,
+    expected_channel_id: &str,
+) -> Result<(), String> {
+    accept_update_with_options(
+        incoming,
+        current,
+        expected_channel_id,
+        cloud_approver_recovery_enabled(),
+    )
+}
+
+/// Validate an incoming manifest update against the currently stored manifest (if any).
+/// Accepts only valid signatures from any co-equal recorded admin (or cloud approver in recovery mode)
+/// with strictly greater `seq`.
+pub fn validate_manifest_update(
+    existing: Option<&ChannelManifest>,
+    incoming: &ChannelManifest,
+    expected_channel_id: &str,
+) -> Result<(), String> {
+    accept_update(incoming, existing, expected_channel_id)
+}
+
+/// Fetch the latest cloud-signed channel manifest from `hub_url` (e.g. `https://dialtone.earth`).
+/// Returns `Ok(None)` when the hub has no manifest stored for this channel yet.
+pub async fn fetch_manifest_from_hub(
+    hub_url: &str,
+    channel_name: &str,
+    channel_id: &str,
+    bearer_token: Option<&str>,
+) -> Result<Option<ChannelManifest>, String> {
+    let base = hub_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Ok(None);
+    }
+    let query = form_urlencoded::Serializer::new(String::new())
+        .append_pair("channel", channel_name.trim())
+        .append_pair("channel_id", channel_id.trim())
+        .finish();
+    let url = format!("{base}/api/channel-manifest?{query}");
+    let client = crate::update::http_client()?;
+    let mut req = client.get(&url).timeout(std::time::Duration::from_secs(15));
+    if let Some(tok) = bearer_token.map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.header("Authorization", format!("Bearer {tok}"));
+    }
+    let resp = req.send().await.map_err(|e| format!("GET {url}: {e}"))?;
+    let status = resp.status();
+    if status.as_u16() == 404 {
+        return Ok(None);
+    }
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("read response from {url}: {e}"))?;
+    if !status.is_success() {
+        return Err(format!("GET {url}: HTTP {status}: {}", text.trim()));
+    }
+    let val: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("parse manifest JSON from {url}: {e}"))?;
+    let manifest_val = match val.get("manifest") {
+        Some(serde_json::Value::Null) => return Ok(None),
+        Some(v) => v.clone(),
+        None => val,
+    };
+    let manifest: ChannelManifest = serde_json::from_value(manifest_val)
+        .map_err(|e| format!("decode channel manifest from {url}: {e}"))?;
+    Ok(Some(manifest))
+}
+
+/// Validate and apply an incoming manifest (from gossip, JoinAnswer, hub sync, or local API).
 /// Returns `Ok(true)` if the new manifest was persisted, `Ok(false)` if it was identical to current.
 pub fn apply_incoming_manifest(
     state_dir: &Path,
@@ -1462,6 +1731,113 @@ mod tests {
         save_channel_manifest(&dir, &manifest).unwrap();
         assert!(guard_build1.check_peer_exec_allowed(&vm_us).is_ok());
         assert!(guard_build1.check_peer_exec_allowed(&vm_eu).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dual_root_upgrade_from_v1_seq15_and_either_or_independent_signing() {
+        let dir = temp_state_dir("dual-root");
+        let cid = "ch-b39d38af727e";
+        let rosie_key = iroh::SecretKey::generate();
+        let cloud_key = iroh::SecretKey::generate();
+        let rogue_key = iroh::SecretKey::generate();
+        let lost_node = iroh::SecretKey::generate().public().to_string();
+
+        let rosie_pub = rosie_key.public().to_string();
+        let cloud_pub = cloud_key.public().to_string();
+
+        // 1. Legacy v1 manifest at seq=15 (no `admins`, no `signed_by` fields in JSON).
+        let mut m15 = ChannelManifest::new_signed(
+            cid,
+            "metal",
+            &["assembler".into(), "shell".into()],
+            &rosie_key,
+        )
+        .unwrap();
+        m15.seq = 15;
+        m15.sign_in_place(&rosie_key).unwrap();
+        assert!(m15.admins.is_empty());
+        assert!(m15.signed_by.is_empty());
+        assert_eq!(m15.effective_admins(), vec![rosie_pub.clone()]);
+        assert_eq!(m15.effective_signer(), rosie_pub.as_str());
+        let legacy_json = String::from_utf8(m15.canonical_signing_bytes().unwrap()).unwrap();
+        assert!(!legacy_json.contains("\"admins\""), "{legacy_json}");
+        assert!(!legacy_json.contains("\"signed_by\""), "{legacy_json}");
+        save_channel_manifest(&dir, &m15).unwrap();
+
+        // Non-admin (including cloud_key BEFORE handoff) is rejected fail-closed.
+        let mut premature_cloud = m15.clone();
+        premature_cloud.admins = vec![cloud_pub.clone(), rosie_pub.clone()];
+        premature_cloud.admins.sort();
+        premature_cloud.seq = 16;
+        premature_cloud.sign_in_place(&cloud_key).unwrap();
+        assert!(accept_update_with_options(&premature_cloud, Some(&m15), cid, false).is_err());
+
+        // 2. Rosie upgrades seq=15 -> seq=16 adding cloud_key as co-equal admin.
+        let mut m16 = m15.clone();
+        m16.add_admin(&format!("ed25519:{cloud_pub}"), &rosie_key)
+            .unwrap();
+        assert_eq!(m16.seq, 16);
+        assert_eq!(m16.effective_signer(), rosie_pub.as_str());
+        assert!(m16.is_admin_pubkey(&rosie_pub));
+        assert!(m16.is_admin_pubkey(&cloud_pub));
+        assert!(apply_incoming_manifest(&dir, cid, &m16).unwrap());
+
+        // 3. Cloud key independently signs seq=17 allowing `loopclimber` (without touching rosie!).
+        let mut m17 = m16.clone();
+        m17.allow_plugin("loopclimber", None, &cloud_key).unwrap();
+        assert_eq!(m17.seq, 17);
+        assert_eq!(m17.effective_signer(), cloud_pub.as_str());
+        assert!(m17.allows_plugin("loopclimber"));
+        assert!(m17.verify_signature().is_ok());
+        assert!(apply_incoming_manifest(&dir, cid, &m17).unwrap());
+
+        // 4. Cloud key independently signs seq=18 revoking a lost node; rosie can also sign seq=19.
+        let mut m18 = m17.clone();
+        m18.revoke_node(&lost_node, &cloud_key).unwrap();
+        assert_eq!(m18.seq, 18);
+        assert_eq!(m18.effective_signer(), cloud_pub.as_str());
+        assert_eq!(m18.revoked_nodes, vec![lost_node.clone()]);
+        assert!(apply_incoming_manifest(&dir, cid, &m18).unwrap());
+
+        // Rosie still has independent co-equal authority to sign seq=19.
+        let mut m19 = m18.clone();
+        m19.unrevoke_node(&lost_node, &rosie_key).unwrap();
+        assert_eq!(m19.seq, 19);
+        assert_eq!(m19.effective_signer(), rosie_pub.as_str());
+        assert!(apply_incoming_manifest(&dir, cid, &m19).unwrap());
+
+        // 5. Any rogue non-admin key is rejected fail-closed even if it puts itself in incoming.admins.
+        let mut rogue = m19.clone();
+        rogue.admins.push(rogue_key.public().to_string());
+        rogue.admins.sort();
+        rogue.seq = 20;
+        rogue.sign_in_place(&rogue_key).unwrap();
+        assert!(rogue.verify_signature().is_ok());
+        let err = accept_update_with_options(&rogue, Some(&m19), cid, false).unwrap_err();
+        assert!(err.contains("does not match recorded admin"), "{err}");
+
+        // 6. Co-admin removal works, refuses last remaining admin, and removed admin loses authority.
+        let mut m20 = m19.clone();
+        // Cannot self-remove.
+        assert!(m20.remove_admin(&cloud_pub, &cloud_key).is_err());
+        // Cloud removes rosie -> only cloud remains, and cloud cannot then remove itself (last admin).
+        m20.remove_admin(&rosie_pub, &cloud_key).unwrap();
+        assert_eq!(m20.seq, 20);
+        assert_eq!(m20.effective_admins(), vec![cloud_pub.clone()]);
+        assert_eq!(m20.admin, cloud_pub);
+        assert!(apply_incoming_manifest(&dir, cid, &m20).unwrap());
+
+        let mut try_empty = m20.clone();
+        let last_err = try_empty.remove_admin(&cloud_pub, &cloud_key).unwrap_err();
+        assert!(last_err.contains("last remaining admin"), "{last_err}");
+
+        // Removed rosie key can no longer push seq=21.
+        let mut stale_rosie = m19.clone();
+        stale_rosie.seq = 21;
+        stale_rosie.sign_in_place(&rosie_key).unwrap();
+        assert!(accept_update_with_options(&stale_rosie, Some(&m20), cid, false).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

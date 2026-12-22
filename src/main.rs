@@ -164,11 +164,14 @@ struct CliOptions {
     kv_args: Vec<String>,
     channel_subcmd: String,
     channel_manifest_subcmd: String,
+    channel_manifest_admin_subcmd: String,
     channel_target: Option<String>,
     channel_allow: Vec<String>,
     manifest_min_version: Option<String>,
     manifest_digest: Option<String>,
     manifest_from: Vec<String>,
+    manifest_file: Option<String>,
+    manifest_hub: Option<String>,
     lease_type: Option<String>,
     lease_scope: Option<String>,
     lease_hub: Option<String>,
@@ -267,11 +270,14 @@ fn parse_cli(args: Vec<String>) -> Result<CliOptions, String> {
         kv_args: Vec::new(),
         channel_subcmd: String::new(),
         channel_manifest_subcmd: "show".to_string(),
+        channel_manifest_admin_subcmd: "list".to_string(),
         channel_target: None,
         channel_allow: Vec::new(),
         manifest_min_version: None,
         manifest_digest: None,
         manifest_from: Vec::new(),
+        manifest_file: None,
+        manifest_hub: None,
         lease_type: None,
         lease_scope: None,
         lease_hub: None,
@@ -314,9 +320,27 @@ fn parse_cli(args: Vec<String>) -> Result<CliOptions, String> {
                         if let Some(msub) = args.get(idx + 1).filter(|s| !s.starts_with('-')) {
                             idx += 1;
                             opts.channel_manifest_subcmd = msub.clone();
-                            if matches!(
+                            if opts.channel_manifest_subcmd == "admin" {
+                                if let Some(asub) =
+                                    args.get(idx + 1).filter(|s| !s.starts_with('-'))
+                                {
+                                    idx += 1;
+                                    opts.channel_manifest_admin_subcmd = asub.clone();
+                                    if matches!(
+                                        opts.channel_manifest_admin_subcmd.as_str(),
+                                        "add" | "remove" | "rm"
+                                    ) {
+                                        if let Some(pk) =
+                                            args.get(idx + 1).filter(|s| !s.starts_with('-'))
+                                        {
+                                            idx += 1;
+                                            opts.channel_target = Some(pk.clone());
+                                        }
+                                    }
+                                }
+                            } else if matches!(
                                 opts.channel_manifest_subcmd.as_str(),
-                                "allow" | "deny" | "revoke" | "unrevoke" | "deny-exec" | "allow-exec"
+                                "allow" | "deny" | "revoke" | "unrevoke" | "deny-exec" | "allow-exec" | "apply"
                             ) {
                                 if let Some(plug) =
                                     args.get(idx + 1).filter(|s| !s.starts_with('-'))
@@ -360,6 +384,14 @@ fn parse_cli(args: Vec<String>) -> Result<CliOptions, String> {
             "--digest" if opts.action == "channel" => {
                 idx += 1;
                 opts.manifest_digest = Some(args.get(idx).ok_or("missing --digest value")?.clone());
+            }
+            "--file" if opts.action == "channel" => {
+                idx += 1;
+                opts.manifest_file = Some(args.get(idx).ok_or("missing --file value")?.clone());
+            }
+            "--hub" if opts.action == "channel" => {
+                idx += 1;
+                opts.manifest_hub = Some(args.get(idx).ok_or("missing --hub value")?.clone());
             }
             "--from" if opts.action == "channel" => {
                 idx += 1;
@@ -2126,6 +2158,7 @@ fn request_admin_lease_via_auth(
 
 #[tokio::main]
 async fn main() {
+    dialtone::update::ensure_rustls_crypto_provider();
     let args: Vec<String> = env::args().skip(1).collect();
     let opts = match parse_cli(args) {
         Ok(opts) => opts,
@@ -4002,6 +4035,8 @@ async fn main() {
                                                 "channel_id": target_cid,
                                                 "is_admin": is_admin,
                                                 "signature_valid": valid,
+                                                "admins": manifest.effective_admins(),
+                                                "signed_by": manifest.effective_signer(),
                                                 "manifest": manifest
                                             }))
                                             .unwrap_or_default()
@@ -4012,6 +4047,11 @@ async fn main() {
                                         println!("schema:          {}", manifest.schema);
                                         println!("seq:             {}", manifest.seq);
                                         println!("admin:           {}", manifest.admin);
+                                        println!(
+                                            "admins:          {}",
+                                            manifest.effective_admins().join(", ")
+                                        );
+                                        println!("signed_by:       {}", manifest.effective_signer());
                                         println!("is_admin:        {}", is_admin);
                                         println!("signature_valid: {}", valid);
                                         println!(
@@ -4320,8 +4360,273 @@ async fn main() {
                             }
                             Ok(())
                         }
+                        "admin" => match opts.channel_manifest_admin_subcmd.as_str() {
+                            "list" | "ls" => {
+                                let manifest =
+                                    dialtone::channel_manifest::load_channel_manifest(
+                                        &state_dir,
+                                        &target_cid,
+                                    )?
+                                    .ok_or_else(|| {
+                                        format!(
+                                            "channel '{target_cid}' has no manifest yet; run 'dialtone channel manifest init'"
+                                        )
+                                    })?;
+                                let admins = manifest.effective_admins();
+                                if opts.json {
+                                    println!(
+                                        "{}",
+                                        serde_json::to_string_pretty(&json!({
+                                            "channel_id": manifest.channel_id,
+                                            "seq": manifest.seq,
+                                            "admin": manifest.admin,
+                                            "admins": admins,
+                                            "signed_by": manifest.effective_signer(),
+                                        }))
+                                        .unwrap_or_default()
+                                    );
+                                } else {
+                                    for a in &admins {
+                                        println!("{a}");
+                                    }
+                                }
+                                Ok(())
+                            }
+                            "add" => {
+                                let pubkey = opts
+                                    .channel_target
+                                    .as_deref()
+                                    .ok_or("usage: dialtone channel manifest admin add <pubkey>")?;
+                                let mut manifest =
+                                    dialtone::channel_manifest::load_channel_manifest(
+                                        &state_dir,
+                                        &target_cid,
+                                    )?
+                                    .ok_or_else(|| {
+                                        format!(
+                                            "channel '{target_cid}' has no manifest yet; run 'dialtone channel manifest init'"
+                                        )
+                                    })?;
+                                let admin_key = dialtone::channel_manifest::load_channel_admin_key(
+                                    &state_dir,
+                                    &target_cid,
+                                )?;
+                                manifest.add_admin(pubkey, &admin_key)?;
+                                dialtone::channel_manifest::save_channel_manifest(
+                                    &state_dir,
+                                    &manifest,
+                                )?;
+                                broadcast_to_daemon(&manifest);
+                                if opts.json {
+                                    println!(
+                                        "{}",
+                                        serde_json::to_string_pretty(&manifest).unwrap_or_default()
+                                    );
+                                } else {
+                                    println!(
+                                        "added co-admin '{}' on '{}' (seq={}, admins={})",
+                                        pubkey,
+                                        manifest.channel_id,
+                                        manifest.seq,
+                                        manifest.effective_admins().len()
+                                    );
+                                }
+                                Ok(())
+                            }
+                            "remove" | "rm" => {
+                                let pubkey = opts
+                                    .channel_target
+                                    .as_deref()
+                                    .ok_or("usage: dialtone channel manifest admin remove <pubkey>")?;
+                                let mut manifest =
+                                    dialtone::channel_manifest::load_channel_manifest(
+                                        &state_dir,
+                                        &target_cid,
+                                    )?
+                                    .ok_or_else(|| {
+                                        format!(
+                                            "channel '{target_cid}' has no manifest yet; run 'dialtone channel manifest init'"
+                                        )
+                                    })?;
+                                let admin_key = dialtone::channel_manifest::load_channel_admin_key(
+                                    &state_dir,
+                                    &target_cid,
+                                )?;
+                                manifest.remove_admin(pubkey, &admin_key)?;
+                                dialtone::channel_manifest::save_channel_manifest(
+                                    &state_dir,
+                                    &manifest,
+                                )?;
+                                broadcast_to_daemon(&manifest);
+                                if opts.json {
+                                    println!(
+                                        "{}",
+                                        serde_json::to_string_pretty(&manifest).unwrap_or_default()
+                                    );
+                                } else {
+                                    println!(
+                                        "removed admin '{}' on '{}' (seq={}, admins={})",
+                                        pubkey,
+                                        manifest.channel_id,
+                                        manifest.seq,
+                                        manifest.effective_admins().len()
+                                    );
+                                }
+                                Ok(())
+                            }
+                            other => Err(format!(
+                                "unknown channel manifest admin subcommand '{other}' (expected list, add, or remove)"
+                            )),
+                        },
+                        "apply" => {
+                            let file_path = opts
+                                .manifest_file
+                                .as_deref()
+                                .or(opts.channel_target.as_deref())
+                                .ok_or("usage: dialtone channel manifest apply --file <manifest.json>")?;
+                            let raw = std::fs::read_to_string(file_path)
+                                .map_err(|e| format!("read {file_path}: {e}"))?;
+                            let parsed: serde_json::Value = serde_json::from_str(&raw)
+                                .map_err(|e| format!("parse {file_path}: {e}"))?;
+                            let manifest_val = parsed.get("manifest").cloned().unwrap_or(parsed);
+                            let manifest: dialtone::channel_manifest::ChannelManifest =
+                                serde_json::from_value(manifest_val)
+                                    .map_err(|e| format!("decode channel manifest in {file_path}: {e}"))?;
+                            let changed = dialtone::channel_manifest::apply_incoming_manifest(
+                                &state_dir,
+                                &target_cid,
+                                &manifest,
+                            )?;
+                            broadcast_to_daemon(&manifest);
+                            if opts.json {
+                                println!(
+                                    "{}",
+                                    serde_json::to_string_pretty(&json!({
+                                        "status": if changed { "updated" } else { "unchanged" },
+                                        "channel_id": target_cid,
+                                        "signature_valid": true,
+                                        "admins": manifest.effective_admins(),
+                                        "signed_by": manifest.effective_signer(),
+                                        "manifest": manifest
+                                    }))
+                                    .unwrap_or_default()
+                                );
+                            } else {
+                                println!(
+                                    "{} manifest for '{}' seq={} (signed_by={}, admins={}, allowed=[{}])",
+                                    if changed { "applied" } else { "unchanged" },
+                                    manifest.channel_id,
+                                    manifest.seq,
+                                    &manifest.effective_signer()[..manifest.effective_signer().len().min(12)],
+                                    manifest.effective_admins().len(),
+                                    manifest.allowed_plugins.join(", ")
+                                );
+                            }
+                            Ok(())
+                        }
+                        "sync" => {
+                            let hub = opts
+                                .manifest_hub
+                                .clone()
+                                .or_else(|| std::env::var("DIALTONE_MANIFEST_HUB_URL").ok())
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or_else(|| "https://dialtone.earth".to_string());
+                            let ch_name_owned = channel_name.clone();
+                            let cid_owned = target_cid.clone();
+                            let hub_owned = hub.clone();
+                            let fetched = std::thread::spawn(move || -> Result<Option<dialtone::channel_manifest::ChannelManifest>, String> {
+                                let rt = tokio::runtime::Builder::new_current_thread()
+                                    .enable_all()
+                                    .build()
+                                    .map_err(|e| format!("create http runtime: {e}"))?;
+                                rt.block_on(dialtone::channel_manifest::fetch_manifest_from_hub(
+                                    &hub_owned,
+                                    &ch_name_owned,
+                                    &cid_owned,
+                                    None,
+                                ))
+                            })
+                            .join()
+                            .map_err(|_| "manifest sync worker thread panicked".to_string())??;
+                            let Some(manifest) = fetched else {
+                                if opts.json {
+                                    println!(
+                                        "{}",
+                                        serde_json::to_string_pretty(&json!({
+                                            "status": "none",
+                                            "hub": hub,
+                                            "channel_id": target_cid,
+                                            "manifest": serde_json::Value::Null
+                                        }))
+                                        .unwrap_or_default()
+                                    );
+                                } else {
+                                    println!("no manifest published on {hub} for '{channel_name}' ({target_cid})");
+                                }
+                                return Ok(());
+                            };
+                            let local_seq = dialtone::channel_manifest::load_channel_manifest(
+                                &state_dir,
+                                &target_cid,
+                            )?
+                            .map(|m| m.seq)
+                            .unwrap_or(0);
+                            if manifest.seq <= local_seq {
+                                if opts.json {
+                                    println!(
+                                        "{}",
+                                        serde_json::to_string_pretty(&json!({
+                                            "status": "up_to_date",
+                                            "hub": hub,
+                                            "channel_id": target_cid,
+                                            "local_seq": local_seq,
+                                            "hub_seq": manifest.seq,
+                                            "signed_by": manifest.effective_signer()
+                                        }))
+                                        .unwrap_or_default()
+                                    );
+                                } else {
+                                    println!(
+                                        "manifest for '{}' is already up to date (local seq={}, hub seq={})",
+                                        target_cid, local_seq, manifest.seq
+                                    );
+                                }
+                                return Ok(());
+                            }
+                            let changed = dialtone::channel_manifest::apply_incoming_manifest(
+                                &state_dir,
+                                &target_cid,
+                                &manifest,
+                            )?;
+                            broadcast_to_daemon(&manifest);
+                            if opts.json {
+                                println!(
+                                    "{}",
+                                    serde_json::to_string_pretty(&json!({
+                                        "status": if changed { "updated" } else { "unchanged" },
+                                        "hub": hub,
+                                        "channel_id": target_cid,
+                                        "signature_valid": true,
+                                        "admins": manifest.effective_admins(),
+                                        "signed_by": manifest.effective_signer(),
+                                        "manifest": manifest
+                                    }))
+                                    .unwrap_or_default()
+                                );
+                            } else {
+                                println!(
+                                    "synced manifest for '{}' seq={} from {} (signed_by={}, allowed=[{}])",
+                                    manifest.channel_id,
+                                    manifest.seq,
+                                    hub,
+                                    &manifest.effective_signer()[..manifest.effective_signer().len().min(12)],
+                                    manifest.allowed_plugins.join(", ")
+                                );
+                            }
+                            Ok(())
+                        }
                         other => Err(format!(
-                            "unknown channel manifest subcommand '{other}' (expected init, sign, show, allow, deny, revoke, unrevoke, deny-exec, or allow-exec)"
+                            "unknown channel manifest subcommand '{other}' (expected init, sign, show, allow, deny, revoke, unrevoke, deny-exec, allow-exec, admin, apply, or sync)"
                         )),
                     }
                 }

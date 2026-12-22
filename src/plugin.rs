@@ -407,6 +407,7 @@ fn download_verified_plugin_from_urls(
             .build()
             .map_err(|e| format!("create http runtime: {e}"))?;
         rt.block_on(async move {
+            crate::update::ensure_rustls_crypto_provider();
             let tls = iroh::tls::CaTlsConfig::default()
                 .client_config(iroh::tls::default_provider())
                 .map_err(|e| format!("configure tls: {e}"))?;

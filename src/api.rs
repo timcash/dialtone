@@ -2745,6 +2745,8 @@ fn route_request(
                             "channel_id": target_cid,
                             "is_admin": is_admin,
                             "signature_valid": sig_valid,
+                            "admins": manifest.effective_admins(),
+                            "signed_by": manifest.effective_signer(),
                             "manifest": manifest
                         }),
                     )
@@ -2756,13 +2758,15 @@ fn route_request(
                         "channel_id": target_cid,
                         "is_admin": false,
                         "signature_valid": false,
+                        "admins": [],
+                        "signed_by": "",
                         "manifest": Value::Null
                     }),
                 ),
                 Err(err) => write_json(&mut stream, 400, &json!({ "error": err })),
             }
         }
-        ("POST", "/api/channel/manifest") => {
+        ("POST", "/api/channel/manifest") | ("POST", "/api/channel/manifest/apply") => {
             let parsed: Value = serde_json::from_str(body_part).unwrap_or_else(|_| json!({}));
             let manifest_val = parsed.get("manifest").cloned().unwrap_or(parsed);
             let manifest: crate::channel_manifest::ChannelManifest =
@@ -2801,6 +2805,9 @@ fn route_request(
                         &json!({
                             "status": if changed { "updated" } else { "unchanged" },
                             "channel_id": active_cid,
+                            "signature_valid": true,
+                            "admins": manifest.effective_admins(),
+                            "signed_by": manifest.effective_signer(),
                             "manifest": manifest
                         }),
                     )

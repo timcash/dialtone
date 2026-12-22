@@ -142,6 +142,7 @@ pub(crate) fn spawn_all(ctx: Ctx, mut start: MeshStart) -> Vec<JoinHandle<()>> {
     let (channel_kv_tx, channel_kv_rx) = mpsc::unbounded_channel();
     let (channel_kv_sync_tx, channel_kv_sync_rx) = mpsc::unbounded_channel();
     let (manifest_tx, manifest_rx) = mpsc::unbounded_channel();
+    let manifest_sync_tx = manifest_tx.clone();
     ctx.with_state(|st| {
         st.probe_tx = Some(probe_tx);
         st.channel_log_tx = Some(channel_log_tx.clone());
@@ -181,6 +182,20 @@ pub(crate) fn spawn_all(ctx: Ctx, mut start: MeshStart) -> Vec<JoinHandle<()>> {
     if let Some(mdns) = mdns {
         actors.push(tokio::spawn(mdns_actor(mdns, mdns_tx, ctx.cancel.clone())));
     }
+    let has_explicit_manifest_hub = std::env::var("DIALTONE_MANIFEST_HUB_URL")
+        .ok()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let manifest_sync_disabled = std::env::var("DIALTONE_MANIFEST_SYNC")
+        .ok()
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+        .unwrap_or(false);
+    if !manifest_sync_disabled && (update_paths.is_some() || has_explicit_manifest_hub) {
+        actors.push(tokio::spawn(manifest_sync_actor(
+            ctx.clone(),
+            manifest_sync_tx,
+        )));
+    }
     if let Some(paths) = update_paths {
         actors.push(tokio::spawn(update_actor(ctx, paths, update_rx)));
     }
@@ -208,6 +223,107 @@ async fn mdns_actor(
                 Some(DiscoveryEvent::Expired { .. }) | Some(_) => {}
                 None => break,
             },
+        }
+    }
+}
+
+/// Periodically poll the cloud control plane (default `https://dialtone.earth`) for newer
+/// dual-root signed channel manifests (`seq > local.seq`) and gossip accepted updates over Iroh
+/// so LAN / offline peers converge automatically.
+async fn manifest_sync_actor(
+    ctx: Ctx,
+    manifest_tx: mpsc::UnboundedSender<dialtone::channel_manifest::ChannelManifest>,
+) {
+    let hub_url = std::env::var("DIALTONE_MANIFEST_HUB_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "https://dialtone.earth".to_string());
+    let poll_secs = std::env::var("DIALTONE_MANIFEST_SYNC_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&s| s >= 5)
+        .unwrap_or(60);
+    let mut tick = every(Duration::from_secs(poll_secs));
+    // First quick sync 10s after boot so restarted peers pick up cloud-signed policy fast.
+    let first_delay = Duration::from_secs(poll_secs.min(10));
+    tokio::select! {
+        _ = ctx.cancel.cancelled() => return,
+        _ = tokio::time::sleep(first_delay) => {}
+    }
+    loop {
+        let state_dir = ctx
+            .config_path
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(dialtone::mesh::default_state_dir);
+        let (active_cid, channel_name) = ctx
+            .with_state(|st| {
+                let cid = st.active_channel_id();
+                let name = cid
+                    .as_deref()
+                    .and_then(|c| dialtone::channel_manifest::load_channel_local_meta(&state_dir, c))
+                    .map(|m| m.name)
+                    .unwrap_or_default();
+                (cid, name)
+            })
+            .unwrap_or((None, String::new()));
+        if let Some(cid) = active_cid {
+            let ch_name = if channel_name.is_empty() {
+                dialtone::mesh::try_load_mesh_config(&ctx.config_path)
+                    .map(|c| c.channel)
+                    .unwrap_or_else(|_| cid.clone())
+            } else {
+                channel_name
+            };
+            match dialtone::channel_manifest::fetch_manifest_from_hub(
+                &hub_url, &ch_name, &cid, None,
+            )
+            .await
+            {
+                Ok(Some(incoming)) => {
+                    let local_seq = dialtone::channel_manifest::load_channel_manifest(&state_dir, &cid)
+                        .ok()
+                        .flatten()
+                        .map(|m| m.seq)
+                        .unwrap_or(0);
+                    if incoming.seq > local_seq {
+                        match dialtone::channel_manifest::apply_incoming_manifest(
+                            &state_dir, &cid, &incoming,
+                        ) {
+                            Ok(true) => {
+                                let signer = incoming.effective_signer();
+                                dialtone::dt_info!(
+                                    "[manifest-sync] pulled & applied manifest for '{}' seq={} from {} (signed_by={})",
+                                    cid,
+                                    incoming.seq,
+                                    hub_url,
+                                    &signer[..signer.len().min(12)]
+                                );
+                                ctx.revoked.replace(&incoming.revoked_nodes);
+                                ctx.with_state(|st| {
+                                    st.live_revoked.replace(&incoming.revoked_nodes);
+                                    st.reconcile_managed_plugins();
+                                });
+                                let _ = manifest_tx.send(incoming);
+                            }
+                            Ok(false) => {}
+                            Err(reason) => {
+                                dialtone::dt_warn!(
+                                    "[manifest-sync] rejected manifest from {}: {reason}",
+                                    hub_url
+                                );
+                            }
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => {}
+            }
+        }
+        tokio::select! {
+            _ = ctx.cancel.cancelled() => return,
+            _ = tick.tick() => {}
         }
     }
 }
@@ -2786,11 +2902,13 @@ impl Mesh {
         let state_dir = self.state_dir();
         match dialtone::channel_manifest::apply_incoming_manifest(&state_dir, &cid, &env.manifest) {
             Ok(true) => {
+                let signer = env.manifest.effective_signer();
                 dialtone::dt_info!(
-                    "[manifest] accepted signed manifest for '{}' seq={} (admin={}, allowed=[{}])",
+                    "[manifest] accepted signed manifest for '{}' seq={} (signed_by={}, admins={}, allowed=[{}])",
                     cid,
                     env.manifest.seq,
-                    &env.manifest.admin[..env.manifest.admin.len().min(12)],
+                    &signer[..signer.len().min(12)],
+                    env.manifest.effective_admins().len(),
                     env.manifest.allowed_plugins.join(", ")
                 );
                 self.ctx.revoked.replace(&env.manifest.revoked_nodes);

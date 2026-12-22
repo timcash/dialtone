@@ -832,3 +832,168 @@ fn managed_plugins_start_with_channel_env_only_when_manifest_permits() {
 
     mgr.stop_all();
 }
+
+#[test]
+fn dual_root_cli_apply_and_multipeer_gossip_propagation() {
+    let dir_rosie = TempDir::new("dual-root-rosie");
+    let dir_peer = TempDir::new("dual-root-peer");
+    let cloud_key = iroh::SecretKey::generate();
+    let cloud_pub = cloud_key.public().to_string();
+    let rogue_key = iroh::SecretKey::generate();
+    let lost_node = iroh::SecretKey::generate().public().to_string();
+
+    // 1. Rosie creates channel and starts at legacy v1 single-admin seq=1.
+    let created: Value = serde_json::from_str(&run_ok(
+        Some(dir_rosie.path()),
+        &["channel", "create", "metal", "--allow", "shell", "--json"],
+    ))
+    .unwrap();
+    let cid = created["channel_id"].as_str().unwrap().to_string();
+
+    // 2. Rosie runs `dialtone channel manifest admin add <cloud_pub>` -> seq=2 with 2 co-equal admins.
+    let added: Value = serde_json::from_str(&run_ok(
+        Some(dir_rosie.path()),
+        &[
+            "channel",
+            "manifest",
+            "admin",
+            "add",
+            &cloud_pub,
+            "--json",
+        ],
+    ))
+    .unwrap();
+    assert_eq!(added["seq"].as_u64(), Some(2));
+    let m2: ChannelManifest = serde_json::from_value(added).unwrap();
+    assert!(m2.is_admin_pubkey(&cloud_pub));
+    assert_eq!(m2.effective_admins().len(), 2);
+
+    // `admin list --json` prints both co-equal admins.
+    let listed: Value = serde_json::from_str(&run_ok(
+        Some(dir_rosie.path()),
+        &["channel", "manifest", "admin", "list", "--json"],
+    ))
+    .unwrap();
+    assert_eq!(listed["admins"].as_array().unwrap().len(), 2);
+
+    // 3. Cloud key independently signs seq=3 allowing `loopclimber`, then seq=4 revoking `lost_node`.
+    let mut m3 = m2.clone();
+    m3.allow_plugin("loopclimber", None, &cloud_key).unwrap();
+    assert_eq!(m3.seq, 3);
+    assert_eq!(m3.effective_signer(), cloud_pub.as_str());
+
+    let mut m4 = m3.clone();
+    m4.revoke_node(&lost_node, &cloud_key).unwrap();
+    assert_eq!(m4.seq, 4);
+    assert_eq!(m4.effective_signer(), cloud_pub.as_str());
+
+    // 4. Import cloud-signed seq=3 via `dialtone channel manifest apply --file <path>` on rosie.
+    let m3_file = dir_rosie.join("cloud-seq3.json");
+    fs::write(
+        &m3_file,
+        serde_json::to_vec_pretty(&serde_json::json!({ "manifest": m3 })).unwrap(),
+    )
+    .unwrap();
+    let applied: Value = serde_json::from_str(&run_ok(
+        Some(dir_rosie.path()),
+        &[
+            "channel",
+            "manifest",
+            "apply",
+            "--file",
+            m3_file.to_str().unwrap(),
+            "--json",
+        ],
+    ))
+    .unwrap();
+    assert_eq!(applied["status"].as_str(), Some("updated"));
+    assert_eq!(applied["signed_by"].as_str(), Some(cloud_pub.as_str()));
+    assert_eq!(applied["manifest"]["seq"].as_u64(), Some(3));
+
+    // 5. Real multi-peer Iroh Gossip propagation of seq=2 -> seq=4 (cloud-signed) -> reject rogue seq=5.
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let keys = derive_channel_keys_v2("metal", SECRET_A);
+        let k_a = iroh::SecretKey::generate();
+        let k_b = iroh::SecretKey::generate();
+        let lookup = MemoryLookup::new();
+        let ep_a = build_endpoint_builder(&IrohTransportConfig::default())
+            .unwrap()
+            .secret_key(k_a.clone())
+            .address_lookup(lookup.clone())
+            .bind()
+            .await
+            .unwrap();
+        let ep_b = build_endpoint_builder(&IrohTransportConfig::default())
+            .unwrap()
+            .secret_key(k_b.clone())
+            .address_lookup(lookup.clone())
+            .bind()
+            .await
+            .unwrap();
+        lookup.add_endpoint_info(ep_a.addr());
+        lookup.add_endpoint_info(ep_b.addr());
+
+        let gossip_a = Gossip::builder().spawn(ep_a.clone());
+        let gossip_b = Gossip::builder().spawn(ep_b.clone());
+        let _router_a = Router::builder(ep_a.clone())
+            .accept(GOSSIP_ALPN, gossip_a.clone())
+            .spawn();
+        let _router_b = Router::builder(ep_b.clone())
+            .accept(GOSSIP_ALPN, gossip_b.clone())
+            .spawn();
+
+        let topic = events_topic_id(keys.topic_id);
+        let t_a = gossip_a.subscribe(topic, vec![ep_b.id()]).await.unwrap();
+        let t_b = gossip_b.subscribe(topic, vec![ep_a.id()]).await.unwrap();
+        let (tx_a, _rx_a) = t_a.split();
+        let (_tx_b, mut rx_b) = t_b.split();
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        // Seed Peer B with seq=2 (dual-root manifest from rosie).
+        save_channel_manifest(dir_peer.path(), &m2).unwrap();
+
+        // Peer A gossips cloud-signed seq=4 (revoking lost_node & allowing loopclimber).
+        let env4 = ManifestEnvelope {
+            node: "vm-us".to_string(),
+            node_id: ep_a.id().to_string(),
+            manifest: m4.clone(),
+            sent_unix_ms: 0,
+        };
+        let wire4 = seal_message(&Message::Manifest(env4), &keys, &k_a).unwrap();
+        tx_a.broadcast(wire4.into()).await.unwrap();
+
+        let received = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(ev) = rx_b.next().await {
+                if let Ok(GossipEvent::Received(msg)) = ev {
+                    if let Ok(Message::Manifest(env)) = open_message(&msg.content, &keys) {
+                        return Some(env.manifest);
+                    }
+                }
+            }
+            None
+        })
+        .await
+        .expect("timed out waiting for gossip manifest")
+        .expect("expected manifest envelope");
+
+        assert_eq!(received.seq, 4);
+        assert_eq!(received.effective_signer(), cloud_pub.as_str());
+        assert!(apply_incoming_manifest(dir_peer.path(), &cid, &received).unwrap());
+
+        // Rogue non-admin seq=5 is rejected fail-closed by Peer B.
+        let mut forged = received.clone();
+        forged.admins.push(rogue_key.public().to_string());
+        forged.admins.sort();
+        forged.seq = 5;
+        forged.sign_in_place(&rogue_key).unwrap();
+        assert!(apply_incoming_manifest(dir_peer.path(), &cid, &forged).is_err());
+
+        let persisted = load_channel_manifest(dir_peer.path(), &cid).unwrap().unwrap();
+        assert_eq!(persisted.seq, 4);
+        assert!(persisted.allows_plugin("loopclimber"));
+        assert_eq!(persisted.revoked_nodes, vec![lost_node]);
+    });
+}
+

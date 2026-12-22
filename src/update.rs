@@ -607,8 +607,16 @@ fn test_marker(exe: &Path) -> Option<TestMarker> {
     }
 }
 
+/// Install the process-wide `rustls` ring crypto provider once so no `reqwest` or `rustls`
+/// call path (including `dialtone plugin install`) can ever panic with
+/// "No rustls crypto provider is configured".
+pub fn ensure_rustls_crypto_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 /// An HTTPS client with the same TLS setup as iroh (webpki roots, ring).
 pub fn http_client() -> Result<reqwest::Client, String> {
+    ensure_rustls_crypto_provider();
     let tls = iroh::tls::CaTlsConfig::default()
         .client_config(iroh::tls::default_provider())
         .map_err(|e| format!("tls: {e}"))?;
