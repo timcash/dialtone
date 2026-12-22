@@ -139,10 +139,14 @@ pub(crate) fn spawn_all(ctx: Ctx, mut start: MeshStart) -> Vec<JoinHandle<()>> {
     let (deploy_tx, deploy_rx) = mpsc::unbounded_channel();
     let (probe_tx, probe_rx) = mpsc::unbounded_channel();
     let (channel_log_tx, channel_log_rx) = mpsc::unbounded_channel();
+    let (channel_kv_tx, channel_kv_rx) = mpsc::unbounded_channel();
+    let (channel_kv_sync_tx, channel_kv_sync_rx) = mpsc::unbounded_channel();
     let (manifest_tx, manifest_rx) = mpsc::unbounded_channel();
     ctx.with_state(|st| {
         st.probe_tx = Some(probe_tx);
         st.channel_log_tx = Some(channel_log_tx.clone());
+        st.channel_kv_tx = Some(channel_kv_tx);
+        st.channel_kv_sync_tx = Some(channel_kv_sync_tx);
         st.manifest_tx = Some(manifest_tx);
         if let Some(ref guard) = st.policy_guard {
             guard.set_channel_log_tx(Some(channel_log_tx));
@@ -160,6 +164,8 @@ pub(crate) fn spawn_all(ctx: Ctx, mut start: MeshStart) -> Vec<JoinHandle<()>> {
         deploy_tx,
         update_tx,
         channel_log_rx,
+        channel_kv_rx,
+        channel_kv_sync_rx,
         manifest_rx,
     );
     let mut actors = vec![
@@ -1274,6 +1280,9 @@ struct Mesh {
     /// The channel log topic (`channel_log_topic_id`): encrypted, signed append-only log entries.
     log_sender: Option<GossipSender>,
     log_receiver: Option<GossipReceiver>,
+    /// The channel CRDT KV topic (`channel_kv_topic_id`): encrypted, signed CRDT KV mutations.
+    kv_sender: Option<GossipSender>,
+    kv_receiver: Option<GossipReceiver>,
     subscribed: bool,
     resubscribe_backoff: Duration,
     keys: Option<ChannelKeys>,
@@ -1326,6 +1335,10 @@ struct Mesh {
     update_tx: mpsc::UnboundedSender<UpdateHint>,
     /// Outbound channel log entries written via local API to be sealed and gossiped.
     channel_log_rx: mpsc::UnboundedReceiver<dialtone::channel_log::ChannelLogEntry>,
+    /// Outbound channel CRDT KV entries written via local API to be sealed and gossiped.
+    channel_kv_rx: mpsc::UnboundedReceiver<dialtone::channel_kv::ChannelKvEntry>,
+    /// On-demand QUIC `dialtone/fetch/1` anti-entropy KV sync requests from local API.
+    channel_kv_sync_rx: mpsc::UnboundedReceiver<dialtone::channel_kv::KvSyncRequest>,
     /// Outbound signed channel manifests updated via CLI/API to broadcast on the events topic.
     manifest_rx: mpsc::UnboundedReceiver<dialtone::channel_manifest::ChannelManifest>,
     /// Last monotonic timestamp when the active channel's signed manifest was announced on gossip.
@@ -1364,6 +1377,8 @@ impl Mesh {
         deploy_tx: mpsc::UnboundedSender<Deploy>,
         update_tx: mpsc::UnboundedSender<UpdateHint>,
         channel_log_rx: mpsc::UnboundedReceiver<dialtone::channel_log::ChannelLogEntry>,
+        channel_kv_rx: mpsc::UnboundedReceiver<dialtone::channel_kv::ChannelKvEntry>,
+        channel_kv_sync_rx: mpsc::UnboundedReceiver<dialtone::channel_kv::KvSyncRequest>,
         manifest_rx: mpsc::UnboundedReceiver<dialtone::channel_manifest::ChannelManifest>,
     ) -> Self {
         let local_ipv4 = detect_non_tailnet_ipv4();
@@ -1388,6 +1403,8 @@ impl Mesh {
             events_receiver: None,
             log_sender: None,
             log_receiver: None,
+            kv_sender: None,
+            kv_receiver: None,
             subscribed: true,
             resubscribe_backoff: Duration::from_secs(1),
             keys: start.keys,
@@ -1420,6 +1437,8 @@ impl Mesh {
             deploy_tx,
             update_tx,
             channel_log_rx,
+            channel_kv_rx,
+            channel_kv_sync_rx,
             manifest_rx,
             manifest_announced_at: 0,
         }
@@ -1428,6 +1447,7 @@ impl Mesh {
     async fn run(mut self) {
         self.subscribe_events().await;
         self.subscribe_channel_log().await;
+        self.subscribe_channel_kv().await;
         update::READY.store(true, std::sync::atomic::Ordering::Relaxed);
         self.refresh_own_inventory(false).await;
         let mut beat_tick = every(Duration::from_secs(self.beat_interval_secs));
@@ -1460,11 +1480,29 @@ impl Mesh {
                         }
                     }
                 }
+                Some(entry) = self.channel_kv_rx.recv() => {
+                    if let (Some(ref keys), Some(ref tx)) = (&self.keys, &self.kv_sender) {
+                        if let Ok(frame) = dialtone::channel_kv::seal_kv_entry(&entry, keys) {
+                            self.ctx.net.count_out(frame.len());
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(600),
+                                tx.broadcast(frame.into()),
+                            )
+                            .await;
+                        }
+                    }
+                }
+                Some(req) = self.channel_kv_sync_rx.recv() => {
+                    self.spawn_kv_sync(req);
+                }
                 Some(manifest) = self.manifest_rx.recv() => {
                     self.broadcast_manifest(manifest).await;
                 }
                 _ = beat_tick.tick() => {
                     self.on_beat_tick().await;
+                    if self.kv_receiver.is_none() && self.keys.is_some() {
+                        self.subscribe_channel_kv().await;
+                    }
                     // Larger meshes beat less often (`beat_interval_for`).
                     let nodes = self.ctx.with_state(|st| st.nodes.len()).unwrap_or(1);
                     let interval = beat_interval_for(nodes);
@@ -1480,8 +1518,12 @@ impl Mesh {
                 }
                 event = self.receiver.next(), if self.subscribed => {
                     let ended = match event {
-                        Some(Ok(GossipEvent::NeighborUp(_))) => {
+                        Some(Ok(GossipEvent::NeighborUp(peer))) => {
                             self.neighbors_changed();
+                            if let Some(ref kv_tx) = self.kv_sender {
+                                let _ = kv_tx.join_peers(vec![peer]).await;
+                            }
+                            self.spawn_background_kv_catchup(peer);
                             None
                         }
                         Some(Ok(GossipEvent::NeighborDown(_))) => {
@@ -1533,6 +1575,20 @@ impl Mesh {
                         self.log_receiver = None;
                     }
                 },
+                event = next_event(&mut self.kv_receiver) => match event {
+                    Some(Ok(GossipEvent::NeighborUp(peer))) => {
+                        self.spawn_background_kv_catchup(peer);
+                    }
+                    Some(Ok(GossipEvent::Received(msg))) => {
+                        self.ctx.net.count_in(msg.content.len());
+                        self.on_channel_kv_received(&msg.content);
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(_)) | None => {
+                        self.kv_sender = None;
+                        self.kv_receiver = None;
+                    }
+                },
             }
         }
     }
@@ -1558,6 +1614,7 @@ impl Mesh {
                 self.subscribed = true;
                 self.resubscribe_backoff = Duration::from_secs(1);
                 self.subscribe_events().await;
+                self.subscribe_channel_kv().await;
                 dialtone::dt_info!("[gossip] re-subscribed to channel '{}'", self.channel);
                 Ok(())
             }
@@ -1634,6 +1691,194 @@ impl Mesh {
                     let _ = store.merge_verified(entry);
                 }
             }
+        });
+    }
+
+    /// Subscribe to the channel CRDT KV topic (`channel_kv_topic_id`).
+    async fn subscribe_channel_kv(&mut self) {
+        if self.keys.is_none() {
+            return;
+        }
+        let first_peers = self.join_candidates(None);
+        let kv_topic = dialtone::channel_kv::channel_kv_topic_id(self.topic_id);
+        match self.subscribe(kv_topic, first_peers).await {
+            Ok(topic) => {
+                let (sender, receiver) = topic.split();
+                self.kv_sender = Some(sender);
+                self.kv_receiver = Some(receiver);
+            }
+            Err(err) => {
+                dialtone::dt_warn!(
+                    "[gossip-err] could not subscribe to the channel kv topic: {err}"
+                )
+            }
+        }
+    }
+
+    fn on_channel_kv_received(&mut self, content: &[u8]) {
+        let Some(ref keys) = self.keys else {
+            return;
+        };
+        let Ok(entry) = dialtone::channel_kv::open_kv_entry(content, keys) else {
+            return;
+        };
+        if !self.ctx.allowlist.admits_str(&entry.author_node_id) {
+            return;
+        }
+        if let Ok(id) = entry.author_node_id.parse() {
+            self.ctx.members.insert(id);
+        }
+        self.ctx.with_state(|st| {
+            if let Some(ref kv_arc) = st.channel_kv {
+                if let Ok(mut store) = kv_arc.lock() {
+                    let _ = store.merge_verified(entry);
+                }
+            }
+        });
+    }
+
+    fn spawn_background_kv_catchup(&self, peer: EndpointId) {
+        let Some(ref keys) = self.keys else {
+            return;
+        };
+        if peer == self.ctx.endpoint.id() {
+            return;
+        }
+        let channel_id = keys.fingerprint();
+        let ctx = self.ctx.clone();
+        tokio::spawn(async move {
+            let Ok(entries) = dialtone::fetch::kv_snapshot(
+                &ctx.endpoint,
+                peer,
+                channel_id,
+                None,
+                None,
+                Duration::from_secs(4),
+            )
+            .await
+            else {
+                return;
+            };
+            let mut merged = 0usize;
+            ctx.with_state(|st| {
+                if let Some(ref kv_arc) = st.channel_kv {
+                    if let Ok(mut store) = kv_arc.lock() {
+                        for entry in entries {
+                            if !ctx.allowlist.admits_str(&entry.author_node_id) {
+                                continue;
+                            }
+                            if let Ok(true) = store.merge_verified(entry) {
+                                merged += 1;
+                            }
+                        }
+                    }
+                }
+            });
+            if merged > 0 {
+                dialtone::dt_info!(
+                    "[kv-sync] anti-entropy QUIC catch-up from {} merged {} entries",
+                    peer.fmt_short(),
+                    merged
+                );
+            }
+        });
+    }
+
+    fn spawn_kv_sync(&self, req: dialtone::channel_kv::KvSyncRequest) {
+        let Some(ref keys) = self.keys else {
+            let _ = req.reply.send(dialtone::channel_kv::KvSyncReport {
+                errors: vec!["no active channel keys".to_string()],
+                ..Default::default()
+            });
+            return;
+        };
+        let channel_id = keys.fingerprint();
+        let own = self.ctx.endpoint.id();
+        let mut targets: Vec<EndpointId> = Vec::new();
+        if let Some(ref peer_spec) = req.peer {
+            if let Ok(id) = peer_spec.parse::<EndpointId>() {
+                if id != own {
+                    targets.push(id);
+                }
+            } else {
+                // Match by node name in NodeState.nodes
+                self.ctx.with_state(|st| {
+                    for node in &st.nodes {
+                        if node.node.eq_ignore_ascii_case(peer_spec) {
+                            if let Ok(id) = node.node_id.parse::<EndpointId>() {
+                                if id != own && !targets.contains(&id) {
+                                    targets.push(id);
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        } else {
+            for id in self.receiver.neighbors() {
+                if id != own && !targets.contains(&id) {
+                    targets.push(id);
+                }
+            }
+            for id in self.known_peer_addrs.keys() {
+                if *id != own && !targets.contains(id) {
+                    targets.push(*id);
+                }
+            }
+            for id in &self.seed_ids {
+                if *id != own && !targets.contains(id) {
+                    targets.push(*id);
+                }
+            }
+        }
+
+        let ctx = self.ctx.clone();
+        let since_hlc_ms = req.since_hlc_ms;
+        let prefix = req.prefix;
+        let reply = req.reply;
+        tokio::spawn(async move {
+            let mut report = dialtone::channel_kv::KvSyncReport {
+                channel_id: channel_id.clone(),
+                ..Default::default()
+            };
+            for peer in targets {
+                report.peers_tried += 1;
+                match dialtone::fetch::kv_snapshot(
+                    &ctx.endpoint,
+                    peer,
+                    channel_id.clone(),
+                    since_hlc_ms,
+                    prefix.clone(),
+                    Duration::from_secs(4),
+                )
+                .await
+                {
+                    Ok(entries) => {
+                        report.peers_synced += 1;
+                        report.entries_received += entries.len();
+                        let mut merged = 0usize;
+                        ctx.with_state(|st| {
+                            if let Some(ref kv_arc) = st.channel_kv {
+                                if let Ok(mut store) = kv_arc.lock() {
+                                    for entry in entries {
+                                        if !ctx.allowlist.admits_str(&entry.author_node_id) {
+                                            continue;
+                                        }
+                                        if let Ok(true) = store.merge_verified(entry) {
+                                            merged += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                        report.entries_merged += merged;
+                    }
+                    Err(err) => {
+                        report.errors.push(format!("{}: {err}", peer.fmt_short()));
+                    }
+                }
+            }
+            let _ = reply.send(report);
         });
     }
 
@@ -2127,8 +2372,14 @@ impl Mesh {
                     dialtone::channel_log::ChannelLogStore::open(&log_path, fingerprint.clone())
                         .ok()
                         .map(|s| Arc::new(Mutex::new(s)));
+                let kv_path = dialtone::channel_kv::channel_kv_path(&state_dir, &fingerprint);
+                let new_kv_arc =
+                    dialtone::channel_kv::ChannelKvStore::open(&kv_path, fingerprint.clone())
+                        .ok()
+                        .map(|s| Arc::new(Mutex::new(s)));
                 self.ctx.with_state(|st| {
                     st.channel_log = new_log_arc.clone();
+                    st.channel_kv = new_kv_arc.clone();
                     if let Some(ref guard) = st.policy_guard {
                         guard.set_node_name(self.node.clone());
                         guard.set_active_channel(Some(fingerprint.clone()), new_log_arc.clone());
@@ -2157,6 +2408,7 @@ impl Mesh {
                     self.seed_ids = boot_ids.clone();
                     self.subscribe_events().await;
                     self.subscribe_channel_log().await;
+                    self.subscribe_channel_kv().await;
                     dialtone::dt_info!(
                         "[GOSSIP-JOIN] Unlocked '{}' gossip channel ({}) with {} peers",
                         self.channel,

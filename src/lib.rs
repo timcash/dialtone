@@ -1,6 +1,7 @@
 pub mod admin_lease;
 pub mod api;
 pub mod blob;
+pub mod channel_kv;
 pub mod channel_log;
 pub mod channel_manifest;
 pub mod deploy;

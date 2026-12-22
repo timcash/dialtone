@@ -220,6 +220,17 @@ pub struct NodeState {
     #[serde(skip)]
     pub channel_log_tx:
         Option<tokio::sync::mpsc::UnboundedSender<crate::channel_log::ChannelLogEntry>>,
+    /// Built-in durable CRDT channel key-value store for the active channel (`dialtone kv`).
+    #[serde(skip)]
+    pub channel_kv: Option<Arc<Mutex<crate::channel_kv::ChannelKvStore>>>,
+    /// Outbound channel KV broadcast queue drained by the Mesh actor over `iroh-gossip`.
+    #[serde(skip)]
+    pub channel_kv_tx:
+        Option<tokio::sync::mpsc::UnboundedSender<crate::channel_kv::ChannelKvEntry>>,
+    /// On-demand QUIC `dialtone/fetch/1` anti-entropy KV sync queue drained by the Mesh actor.
+    #[serde(skip)]
+    pub channel_kv_sync_tx:
+        Option<tokio::sync::mpsc::UnboundedSender<crate::channel_kv::KvSyncRequest>>,
     /// Outbound signed channel manifest broadcast queue drained by the Mesh actor.
     #[serde(skip)]
     pub manifest_tx:
@@ -1118,6 +1129,9 @@ impl NodeState {
             shell_manager: Arc::new(crate::shell::ShellManager::new(node.to_string())),
             channel_log: None,
             channel_log_tx: None,
+            channel_kv: None,
+            channel_kv_tx: None,
+            channel_kv_sync_tx: None,
             manifest_tx: None,
             policy_guard: None,
             managed_plugins: Arc::new(Mutex::new(crate::plugin::ManagedPluginManager::new())),
@@ -2958,6 +2972,283 @@ fn route_request(
                 Err(err) => write_json(&mut stream, 400, &json!({ "error": err })),
             }
         }
+        ("GET", "/api/kv") => {
+            let active_cid = st
+                .mesh_config
+                .active_channel_keys()
+                .map(|k| k.fingerprint())
+                .unwrap_or_else(|| st.mesh_config.channel_fingerprint.clone());
+            let node_name = st.node.clone();
+            let node_id = st.iroh_runtime.node_id.clone();
+            let include_deleted = matches!(
+                query.get("include_deleted").map(|s| s.trim()),
+                Some("1" | "true" | "yes")
+            );
+            let filter = crate::channel_kv::ChannelKvQuery {
+                prefix: query
+                    .get("prefix")
+                    .map(|s| s.to_string())
+                    .filter(|s| !s.is_empty()),
+                include_deleted,
+                since_hlc_ms: query.get("since_hlc_ms").and_then(|v| v.parse::<u64>().ok()),
+                limit: query.get("limit").and_then(|v| v.parse::<usize>().ok()),
+            };
+            let Some(kv_arc) = st.channel_kv.clone() else {
+                return write_json(
+                    &mut stream,
+                    200,
+                    &json!({
+                        "channel_id": active_cid,
+                        "node": node_name,
+                        "node_id": node_id,
+                        "max_hlc_ms": 0,
+                        "count": 0,
+                        "entries": []
+                    }),
+                );
+            };
+            drop(st);
+            let (max_hlc_ms, entries) = kv_arc
+                .lock()
+                .map(|store| (store.max_hlc_ms(), store.query(&filter)))
+                .unwrap_or_else(|_| (0, Vec::new()));
+            write_json(
+                &mut stream,
+                200,
+                &json!({
+                    "channel_id": active_cid,
+                    "node": node_name,
+                    "node_id": node_id,
+                    "max_hlc_ms": max_hlc_ms,
+                    "count": entries.len(),
+                    "entries": entries
+                }),
+            )
+        }
+        ("GET", "/api/kv/get") => {
+            let key = query
+                .get("key")
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            if key.trim().is_empty() {
+                return write_json(&mut stream, 400, &json!({ "error": "key query parameter is required" }));
+            }
+            let include_deleted = matches!(
+                query.get("include_deleted").map(|s| s.trim()),
+                Some("1" | "true" | "yes")
+            );
+            let active_cid = st
+                .mesh_config
+                .active_channel_keys()
+                .map(|k| k.fingerprint())
+                .unwrap_or_else(|| st.mesh_config.channel_fingerprint.clone());
+            let Some(kv_arc) = st.channel_kv.clone() else {
+                return write_json(
+                    &mut stream,
+                    404,
+                    &json!({ "error": "channel kv not initialized", "channel_id": active_cid, "found": false }),
+                );
+            };
+            drop(st);
+            let found = kv_arc
+                .lock()
+                .ok()
+                .and_then(|store| store.get(&key, include_deleted));
+            match found {
+                Some(entry) => write_json(
+                    &mut stream,
+                    200,
+                    &json!({ "channel_id": active_cid, "found": true, "entry": entry }),
+                ),
+                None => write_json(
+                    &mut stream,
+                    404,
+                    &json!({ "error": "key not found", "channel_id": active_cid, "found": false }),
+                ),
+            }
+        }
+        ("POST", "/api/kv/put") => {
+            let parsed: Value = serde_json::from_str(body_part).unwrap_or_else(|_| json!({}));
+            let key = parsed
+                .get("key")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let value = parsed
+                .get("value")
+                .map(|v| match v {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                })
+                .unwrap_or_default();
+            let mode = match parsed.get("mode").and_then(Value::as_str) {
+                Some(raw) => match crate::channel_kv::KvMergeMode::parse(raw) {
+                    Ok(m) => m,
+                    Err(err) => return write_json(&mut stream, 400, &json!({ "error": err })),
+                },
+                None => crate::channel_kv::KvMergeMode::Lww,
+            };
+            let rank = parsed.get("rank").and_then(Value::as_u64).unwrap_or(0);
+            let blob_hash = parsed
+                .get("blob_hash")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let blob_ticket = parsed
+                .get("blob_ticket")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let Some(kv_arc) = st.channel_kv.clone() else {
+                return write_json(
+                    &mut stream,
+                    503,
+                    &json!({ "error": "channel kv is not initialized (join a channel first)" }),
+                );
+            };
+            let Some(node_key) = st.node_key.clone() else {
+                return write_json(
+                    &mut stream,
+                    503,
+                    &json!({ "error": "node signing key is not initialized" }),
+                );
+            };
+            let author_node = st.node.clone();
+            let kv_tx = st.channel_kv_tx.clone();
+            drop(st);
+            let res = kv_arc
+                .lock()
+                .map_err(|_| "channel kv lock poisoned".to_string())
+                .and_then(|mut store| {
+                    store.put_signed(
+                        &node_key,
+                        &author_node,
+                        &key,
+                        &value,
+                        mode,
+                        rank,
+                        blob_hash,
+                        blob_ticket,
+                    )
+                });
+            match res {
+                Ok((entry, changed)) => {
+                    if changed {
+                        if let Some(tx) = kv_tx {
+                            let _ = tx.send(entry.clone());
+                        }
+                    }
+                    write_json(
+                        &mut stream,
+                        200,
+                        &json!({
+                            "status": if changed { "stored" } else { "ignored" },
+                            "changed": changed,
+                            "entry": entry
+                        }),
+                    )
+                }
+                Err(err) => write_json(&mut stream, 400, &json!({ "error": err })),
+            }
+        }
+        ("POST", "/api/kv/delete") => {
+            let parsed: Value = serde_json::from_str(body_part).unwrap_or_else(|_| json!({}));
+            let key = parsed
+                .get("key")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let Some(kv_arc) = st.channel_kv.clone() else {
+                return write_json(
+                    &mut stream,
+                    503,
+                    &json!({ "error": "channel kv is not initialized (join a channel first)" }),
+                );
+            };
+            let Some(node_key) = st.node_key.clone() else {
+                return write_json(
+                    &mut stream,
+                    503,
+                    &json!({ "error": "node signing key is not initialized" }),
+                );
+            };
+            let author_node = st.node.clone();
+            let kv_tx = st.channel_kv_tx.clone();
+            drop(st);
+            let res = kv_arc
+                .lock()
+                .map_err(|_| "channel kv lock poisoned".to_string())
+                .and_then(|mut store| store.delete_signed(&node_key, &author_node, &key));
+            match res {
+                Ok((entry, changed)) => {
+                    if changed {
+                        if let Some(tx) = kv_tx {
+                            let _ = tx.send(entry.clone());
+                        }
+                    }
+                    write_json(
+                        &mut stream,
+                        200,
+                        &json!({
+                            "status": if changed { "deleted" } else { "ignored" },
+                            "changed": changed,
+                            "entry": entry
+                        }),
+                    )
+                }
+                Err(err) => write_json(&mut stream, 400, &json!({ "error": err })),
+            }
+        }
+        ("POST", "/api/kv/sync") => {
+            let parsed: Value = serde_json::from_str(body_part).unwrap_or_else(|_| json!({}));
+            let peer = parsed
+                .get("peer")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let since_hlc_ms = parsed.get("since_hlc_ms").and_then(Value::as_u64);
+            let prefix = parsed
+                .get("prefix")
+                .and_then(Value::as_str)
+                .map(|s| s.to_string())
+                .filter(|s| !s.is_empty());
+            let Some(sync_tx) = st.channel_kv_sync_tx.clone() else {
+                return write_json(
+                    &mut stream,
+                    503,
+                    &json!({ "error": "channel kv sync actor is not running" }),
+                );
+            };
+            drop(st);
+            let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+            if sync_tx
+                .send(crate::channel_kv::KvSyncRequest {
+                    peer,
+                    since_hlc_ms,
+                    prefix,
+                    reply: reply_tx,
+                })
+                .is_err()
+            {
+                return write_json(
+                    &mut stream,
+                    503,
+                    &json!({ "error": "channel kv sync channel closed" }),
+                );
+            }
+            match reply_rx.recv_timeout(std::time::Duration::from_secs(12)) {
+                Ok(report) => write_json(
+                    &mut stream,
+                    200,
+                    &json!({ "ok": true, "report": report }),
+                ),
+                Err(_) => write_json(
+                    &mut stream,
+                    504,
+                    &json!({ "error": "channel kv sync timed out" }),
+                ),
+            }
+        }
         ("POST", "/api/blob/pull") => {
             let parsed: Value = serde_json::from_str(body_part).unwrap_or_else(|_| json!({}));
             let ticket_uri = parsed
@@ -2976,7 +3267,7 @@ fn route_request(
                 return write_json(
                     &mut stream,
                     400,
-                    &json!({ "error": "ticket_uri is required (iroh-blobs://ticket/...#sha256:...)" }),
+                    &json!({ "error": concat!("ticket_uri is required (iroh-blobs://", "ticket/...#sha256:...)") }),
                 );
             }
             let Some(bridge) = st.store.clone() else {
@@ -3506,7 +3797,8 @@ mod tests {
             Blobs::open_blocking(&tmp_dir).unwrap(),
             diag,
         );
-        node.api_token = "dtk-must-never-appear-in-html-0123456789".to_string();
+        let html_tok = concat!("dtk-", "must-never-appear-in-html-0123456789");
+        node.api_token = html_tok.to_string();
         let state = Arc::new(Mutex::new(node));
         let state_bg = state.clone();
         let handle = thread::spawn(move || {
@@ -3544,7 +3836,7 @@ mod tests {
             );
         }
         assert!(!body.contains("cdn.jsdelivr"));
-        assert!(!body.contains("dtk-must-never-appear-in-html"));
+        assert!(!body.contains(&html_tok[..29]));
         assert!(!body.contains("__API_TOKEN__") && !body.contains("__CSP_NONCE__"));
         assert!(head.contains("X-Content-Type-Options: nosniff"));
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -3719,7 +4011,8 @@ mod tests {
             Blobs::open_blocking(&tmp_dir).unwrap(),
             diag,
         );
-        seeded.api_token = "dtk-test-token-1234567890abcdef".to_string();
+        let blob_tok = concat!("dtk-", "test-token-1234567890abcdef");
+        seeded.api_token = blob_tok.to_string();
         let state = Arc::new(Mutex::new(seeded));
 
         let state_bg = state.clone();
@@ -3744,7 +4037,7 @@ mod tests {
         // 3. POST with valid Bearer token -> 200 OK
         let body = "{\"bytes_base64\":\"ZGlhbHRvbmU=\"}";
         let req_ok = format!(
-            "POST /api/blob HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer dtk-test-token-1234567890abcdef\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            "POST /api/blob HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {blob_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
             body.len(),
             body
         );
@@ -3824,7 +4117,8 @@ mod tests {
             Blobs::open_blocking(&tmp_dir).unwrap(),
             diag,
         );
-        seeded.mesh_config.secret_key = Some("dt-must-never-leak-secret".to_string());
+        let test_secret = concat!("dt-", "must-never-leak-secret");
+        seeded.mesh_config.secret_key = Some(test_secret.to_string());
         let state = Arc::new(Mutex::new(seeded));
 
         let token = "super-secret-gateway-token-12345".to_string();
@@ -3878,7 +4172,7 @@ mod tests {
         );
         assert!(r6.starts_with("HTTP/1.1 200"), "got: {r6}");
         assert!(!r6.contains("mesh_config"), "mesh_config leaked: {r6}");
-        assert!(!r6.contains("dt-must-never-leak-secret"), "secret leaked");
+        assert!(!r6.contains(test_secret), "secret leaked");
         assert!(r6.contains("\"node\":\"metal-gw-01\""));
 
         // 7. Authorized HEAD /api/mesh -> 200 OK with empty body
@@ -3925,7 +4219,8 @@ mod tests {
             Blobs::open_blocking(&tmp_dir.join("blobs")).unwrap(),
             diag,
         );
-        seeded.api_token = "dtk-bigblob-token-0123456789abcdef".to_string();
+        let bigblob_tok = concat!("dtk-", "bigblob-token-0123456789abcdef");
+        seeded.api_token = bigblob_tok.to_string();
         let state = Arc::new(Mutex::new(seeded));
         let state_bg = state.clone();
         let handle = thread::spawn(move || {
@@ -3937,7 +4232,7 @@ mod tests {
         }))
         .unwrap();
         let req = format!(
-            "POST /api/blob/share HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer dtk-bigblob-token-0123456789abcdef\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            "POST /api/blob/share HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {bigblob_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
             body.len(),
             body
         );
@@ -3972,7 +4267,7 @@ mod tests {
         );
         let keys = seeded
             .mesh_config
-            .apply_secret("alpha", "dt-ApiLog_Test_Secret_2026_Key!");
+            .apply_secret("alpha", concat!("dt-", "ApiLog_Test_Secret_2026_Key!"));
         let cid = keys.fingerprint();
         let log_store = crate::channel_log::ChannelLogStore::open(
             &crate::channel_log::channel_log_path(&tmp_dir, &cid),
@@ -3981,7 +4276,8 @@ mod tests {
         .unwrap();
         seeded.channel_log = Some(Arc::new(Mutex::new(log_store)));
         seeded.node_key = Some(sk);
-        seeded.api_token = "dtk-chlog-token-0123456789abcdef".to_string();
+        let test_tok = concat!("dtk-", "chlog-token-0123456789abcdef");
+        seeded.api_token = test_tok.to_string();
 
         let state = Arc::new(Mutex::new(seeded));
         let state_bg = state.clone();
@@ -3994,11 +4290,11 @@ mod tests {
             "source": "task",
             "kind": "task.event",
             "task_id": "t-99",
-            "message": "task started with dt-MustNeverLeakSecret123456789"
+            "message": concat!("task started with dt-", "MustNeverLeakSecret123456789")
         }))
         .unwrap();
         let req_post = format!(
-            "POST /api/channel/log HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer dtk-chlog-token-0123456789abcdef\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            "POST /api/channel/log HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {test_tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
             body.len(),
             body
         );

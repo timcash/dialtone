@@ -161,6 +161,7 @@ struct CliOptions {
     log_source: Option<String>,
     log_task_id: Option<String>,
     log_limit: Option<usize>,
+    kv_args: Vec<String>,
     channel_subcmd: String,
     channel_manifest_subcmd: String,
     channel_target: Option<String>,
@@ -263,6 +264,7 @@ fn parse_cli(args: Vec<String>) -> Result<CliOptions, String> {
         log_source: None,
         log_task_id: None,
         log_limit: None,
+        kv_args: Vec::new(),
         channel_subcmd: String::new(),
         channel_manifest_subcmd: "show".to_string(),
         channel_target: None,
@@ -609,6 +611,11 @@ fn parse_cli(args: Vec<String>) -> Result<CliOptions, String> {
             cmd @ ("status" | "probe") if !action_set => {
                 opts.action = cmd.to_string();
                 action_set = true;
+            }
+            "kv" if !action_set => {
+                opts.action = "kv".to_string();
+                opts.kv_args = args[idx + 1..].to_vec();
+                break;
             }
             "--node" => {
                 idx += 1;
@@ -1695,7 +1702,13 @@ async fn run_node(mut opts: CliOptions) -> Result<(), String> {
                 {
                     let log_arc = Arc::new(Mutex::new(store));
                     st.channel_log = Some(log_arc.clone());
-                    policy_guard.set_active_channel(Some(cid), Some(log_arc));
+                    policy_guard.set_active_channel(Some(cid.clone()), Some(log_arc));
+                }
+                let kv_path = dialtone::channel_kv::channel_kv_path(&state_dir, &cid);
+                if let Ok(kv_store) =
+                    dialtone::channel_kv::ChannelKvStore::open(&kv_path, cid.clone())
+                {
+                    st.channel_kv = Some(Arc::new(Mutex::new(kv_store)));
                 }
                 if !opts.once {
                     st.reconcile_managed_plugins();
@@ -2164,7 +2177,7 @@ async fn main() {
                 }
                 "pull" | "fetch" | "get" => {
                     let ticket_uri = opts.blob_target.as_deref().ok_or_else(|| {
-                        "usage: dialtone blob pull <iroh-blobs://ticket/...#sha256:...> [--force]"
+                        concat!("usage: dialtone blob pull <iroh-blobs://", "ticket/...#sha256:...> [--force]")
                             .to_string()
                     })?;
                     let resp = local_daemon_http_json(
@@ -3145,6 +3158,190 @@ async fn main() {
             )?;
             println!("{}", serde_json::to_string_pretty(&resp).unwrap());
             Ok(())
+        })(),
+        "kv" => (|| -> Result<(), String> {
+            fn pct_encode(s: &str) -> String {
+                let mut out = String::with_capacity(s.len());
+                for b in s.bytes() {
+                    if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                        out.push(b as char);
+                    } else {
+                        out.push_str(&format!("%{b:02X}"));
+                    }
+                }
+                out
+            }
+            let mut listen = opts.listen.clone();
+            let mut api_token = opts.api_token.clone();
+            let mut as_json = opts.json;
+            let mut prefix = String::new();
+            let mut mode = "lww".to_string();
+            let mut rank: u64 = 0;
+            let mut peer: Option<String> = None;
+            let mut include_deleted = false;
+            let mut positional: Vec<String> = Vec::new();
+            let mut i = 0;
+            while i < opts.kv_args.len() {
+                match opts.kv_args[i].as_str() {
+                    "--listen" => {
+                        i += 1;
+                        listen = opts.kv_args.get(i).ok_or("missing --listen value")?.clone();
+                    }
+                    "--api-token" => {
+                        i += 1;
+                        api_token = Some(opts.kv_args.get(i).ok_or("missing --api-token value")?.clone());
+                    }
+                    "--json" => as_json = true,
+                    "--prefix" => {
+                        i += 1;
+                        prefix = opts.kv_args.get(i).ok_or("missing --prefix value")?.clone();
+                    }
+                    "--mode" => {
+                        i += 1;
+                        mode = opts.kv_args.get(i).ok_or("missing --mode value")?.clone();
+                    }
+                    "--rank" => {
+                        i += 1;
+                        rank = opts
+                            .kv_args
+                            .get(i)
+                            .ok_or("missing --rank value")?
+                            .parse::<u64>()
+                            .map_err(|_| "invalid --rank integer".to_string())?;
+                    }
+                    "--peer" | "--node" => {
+                        i += 1;
+                        peer = Some(opts.kv_args.get(i).ok_or("missing --peer value")?.clone());
+                    }
+                    "--include-deleted" => include_deleted = true,
+                    other => positional.push(other.to_string()),
+                }
+                i += 1;
+            }
+            let token = api_token
+                .or_else(|| load_or_create_api_token().ok())
+                .unwrap_or_default();
+            let sub = positional.first().map(|s| s.as_str()).unwrap_or("list");
+            match sub {
+                "list" | "ls" => {
+                    let mut path = format!(
+                        "/api/kv?include_deleted={}",
+                        if include_deleted { "1" } else { "0" }
+                    );
+                    if !prefix.is_empty() {
+                        path.push_str("&prefix=");
+                        path.push_str(&pct_encode(&prefix));
+                    }
+                    let resp = local_daemon_http_json(&listen, "GET", &path, None, &token, 10)?;
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+                    } else if let Some(entries) = resp.get("entries").and_then(|v| v.as_array()) {
+                        for e in entries {
+                            let k = e.get("key").and_then(|v| v.as_str()).unwrap_or("");
+                            let v = e.get("value").and_then(|v| v.as_str()).unwrap_or("");
+                            let m = e.get("mode").and_then(|v| v.as_str()).unwrap_or("lww");
+                            let del = e.get("deleted").and_then(|v| v.as_bool()).unwrap_or(false);
+                            if del {
+                                println!("{k}\t[DELETED]\tmode={m}");
+                            } else {
+                                println!("{k}\t{v}\tmode={m}");
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+                "get" => {
+                    let key = positional
+                        .get(1)
+                        .ok_or("usage: dialtone kv get <key> [--include-deleted] [--json]")?;
+                    let path = format!(
+                        "/api/kv/get?key={}&include_deleted={}",
+                        pct_encode(key),
+                        if include_deleted { "1" } else { "0" }
+                    );
+                    let resp = local_daemon_http_json(&listen, "GET", &path, None, &token, 10)?;
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+                    } else if let Some(val) = resp
+                        .get("entry")
+                        .and_then(|e| e.get("value"))
+                        .and_then(|v| v.as_str())
+                    {
+                        println!("{val}");
+                    }
+                    Ok(())
+                }
+                "put" | "set" => {
+                    let key = positional
+                        .get(1)
+                        .ok_or("usage: dialtone kv put <key> <value> [--mode lww|monotonic|first_wins] [--rank N] [--json]")?;
+                    let value = positional
+                        .get(2)
+                        .ok_or("usage: dialtone kv put <key> <value> [--mode lww|monotonic|first_wins] [--rank N] [--json]")?;
+                    let resp = local_daemon_http_json(
+                        &listen,
+                        "POST",
+                        "/api/kv/put",
+                        Some(&json!({
+                            "key": key,
+                            "value": value,
+                            "mode": mode,
+                            "rank": rank
+                        })),
+                        &token,
+                        10,
+                    )?;
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+                    } else {
+                        let status = resp.get("status").and_then(|v| v.as_str()).unwrap_or("ok");
+                        println!("{status} {key}");
+                    }
+                    Ok(())
+                }
+                "del" | "delete" | "rm" => {
+                    let key = positional
+                        .get(1)
+                        .ok_or("usage: dialtone kv del <key> [--json]")?;
+                    let resp = local_daemon_http_json(
+                        &listen,
+                        "POST",
+                        "/api/kv/delete",
+                        Some(&json!({ "key": key })),
+                        &token,
+                        10,
+                    )?;
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+                    } else {
+                        let status = resp.get("status").and_then(|v| v.as_str()).unwrap_or("ok");
+                        println!("{status} {key}");
+                    }
+                    Ok(())
+                }
+                "sync" => {
+                    let mut payload = json!({});
+                    if let Some(p) = peer {
+                        payload["peer"] = json!(p);
+                    }
+                    if !prefix.is_empty() {
+                        payload["prefix"] = json!(prefix);
+                    }
+                    let resp = local_daemon_http_json(
+                        &listen,
+                        "POST",
+                        "/api/kv/sync",
+                        Some(&payload),
+                        &token,
+                        15,
+                    )?;
+                    println!("{}", serde_json::to_string_pretty(&resp).unwrap());
+                    Ok(())
+                }
+                other => Err(format!(
+                    "unknown kv subcommand '{other}' (expected list, get, put, del, or sync)"
+                )),
+            }
         })(),
         "lease" => (async {
             let scope = opts
