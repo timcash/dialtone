@@ -1512,12 +1512,12 @@ mod tests {
         let router = Router::builder(server_ep.clone())
             .accept(
                 ALPN,
-                ExecHandler::with_verifier("rosie-metal", verifier.clone())
+                ExecHandler::with_verifier("host-a-metal", verifier.clone())
                     .with_require_exec_approval(true),
             )
             .accept(
                 STREAM_ALPN,
-                ExecStreamHandler::with_verifier("rosie-metal", verifier)
+                ExecStreamHandler::with_verifier("host-a-metal", verifier)
                     .with_require_exec_approval(true),
             )
             .spawn();
@@ -1564,9 +1564,9 @@ mod tests {
         let now = crate::now_unix();
         let mut lease = crate::admin_lease::AdminLease {
             schema: crate::admin_lease::ADMIN_LEASE_SCHEMA.to_string(),
-            nonce: "gr_once_rosie_test_1".to_string(),
+            nonce: "gr_once_host_a_test_1".to_string(),
             caller_id: client_ep.id().to_string(),
-            target: "rosie-metal".to_string(),
+            target: "host-a-metal".to_string(),
             action: "exec".to_string(),
             mode: "once".to_string(),
             cmd_sha256: crate::admin_lease::command_sha256_hex(&cmd),

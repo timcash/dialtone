@@ -605,7 +605,11 @@ impl NodeState {
         Ok(self.capability_offers.clone())
     }
 
-    pub fn remove_capability_offer(&mut self, cap: Option<&str>, all: bool) -> Result<usize, String> {
+    pub fn remove_capability_offer(
+        &mut self,
+        cap: Option<&str>,
+        all: bool,
+    ) -> Result<usize, String> {
         let before = self.capability_offers.len();
         if all {
             self.capability_offers.clear();
@@ -2492,7 +2496,8 @@ fn route_request(
             if let Some(filter_raw) = query.get("cap").or_else(|| query.get("capability")) {
                 let filter = filter_raw.trim().to_ascii_lowercase();
                 if !filter.is_empty() {
-                    capability_hosts.retain(|k, _| k == &filter || k.starts_with(&format!("{filter}:")));
+                    capability_hosts
+                        .retain(|k, _| k == &filter || k.starts_with(&format!("{filter}:")));
                 }
             }
             let body = json!({
@@ -2997,7 +3002,9 @@ fn route_request(
                     .map(|s| s.to_string())
                     .filter(|s| !s.is_empty()),
                 include_deleted,
-                since_hlc_ms: query.get("since_hlc_ms").and_then(|v| v.parse::<u64>().ok()),
+                since_hlc_ms: query
+                    .get("since_hlc_ms")
+                    .and_then(|v| v.parse::<u64>().ok()),
                 limit: query.get("limit").and_then(|v| v.parse::<usize>().ok()),
             };
             let Some(kv_arc) = st.channel_kv.clone() else {
@@ -3033,12 +3040,13 @@ fn route_request(
             )
         }
         ("GET", "/api/kv/get") => {
-            let key = query
-                .get("key")
-                .map(|s| s.to_string())
-                .unwrap_or_default();
+            let key = query.get("key").map(|s| s.to_string()).unwrap_or_default();
             if key.trim().is_empty() {
-                return write_json(&mut stream, 400, &json!({ "error": "key query parameter is required" }));
+                return write_json(
+                    &mut stream,
+                    400,
+                    &json!({ "error": "key query parameter is required" }),
+                );
             }
             let include_deleted = matches!(
                 query.get("include_deleted").map(|s| s.trim()),
@@ -3244,11 +3252,9 @@ fn route_request(
                 );
             }
             match reply_rx.recv_timeout(std::time::Duration::from_secs(12)) {
-                Ok(report) => write_json(
-                    &mut stream,
-                    200,
-                    &json!({ "ok": true, "report": report }),
-                ),
+                Ok(report) => {
+                    write_json(&mut stream, 200, &json!({ "ok": true, "report": report }))
+                }
                 Err(_) => write_json(
                     &mut stream,
                     504,

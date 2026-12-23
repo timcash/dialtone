@@ -414,7 +414,12 @@ fn verify_candidate_binary(path: &Path) -> Result<(), String> {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .map_err(|e| format!("candidate binary pre-cutover self-test spawn failed ({}): {e}", path.display()))?;
+        .map_err(|e| {
+            format!(
+                "candidate binary pre-cutover self-test spawn failed ({}): {e}",
+                path.display()
+            )
+        })?;
     let timeout = Duration::from_secs(5);
     let start = Instant::now();
     loop {

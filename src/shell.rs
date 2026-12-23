@@ -1811,7 +1811,7 @@ mod tests {
             lookup.add_endpoint_info(server_ep.addr());
             client_ep.address_lookup().unwrap().add(lookup);
 
-            let mgr = Arc::new(ShellManager::new("legion-metal"));
+            let mgr = Arc::new(ShellManager::new("host-b-metal"));
             let router = Router::builder(server_ep.clone())
                 .accept(
                     ALPN,
@@ -1859,7 +1859,7 @@ mod tests {
                 schema: crate::admin_lease::ADMIN_LEASE_SCHEMA.to_string(),
                 nonce: "gr_shell_window_1".to_string(),
                 caller_id: client_ep.id().to_string(),
-                target: "legion-metal".to_string(),
+                target: "host-b-metal".to_string(),
                 action: "shell".to_string(),
                 mode: "window".to_string(),
                 cmd_sha256: String::new(),
@@ -1884,7 +1884,10 @@ mod tests {
             )
             .await
             .unwrap();
-            assert!(matches!(ok_new, ShellResponse::Created { .. }), "{ok_new:?}");
+            assert!(
+                matches!(ok_new, ShellResponse::Created { .. }),
+                "{ok_new:?}"
+            );
 
             let _ = router.shutdown().await;
             client_ep.close().await;

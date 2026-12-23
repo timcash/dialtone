@@ -178,7 +178,12 @@ fn manifest_enforces_install_dispatch_and_shell_fail_closed_and_legacy_no_manife
         "--secret",
         SECRET_A,
     ];
-    let mut node_default = Node::start(dir.path(), &dir.join("node-default.log"), api_port, &node_args);
+    let mut node_default = Node::start(
+        dir.path(),
+        &dir.join("node-default.log"),
+        api_port,
+        &node_args,
+    );
     until_ok(30, "node API up", || {
         get_json(api_port, "/api/channels").is_some()
     });
@@ -205,7 +210,10 @@ fn manifest_enforces_install_dispatch_and_shell_fail_closed_and_legacy_no_manife
         code_default, 403,
         "configured channel without signed manifest must fail closed by default: {body_default}"
     );
-    assert!(body_default.contains("no signed manifest"), "{body_default}");
+    assert!(
+        body_default.contains("no signed manifest"),
+        "{body_default}"
+    );
     node_default.stop();
 
     // Restart with explicit legacy opt-in (DIALTONE_ALLOW_LEGACY_NO_MANIFEST=1):
@@ -858,32 +866,25 @@ fn managed_plugins_start_with_channel_env_only_when_manifest_permits() {
 
 #[test]
 fn dual_root_cli_apply_and_multipeer_gossip_propagation() {
-    let dir_rosie = TempDir::new("dual-root-rosie");
+    let dir_local = TempDir::new("dual-root-local");
     let dir_peer = TempDir::new("dual-root-peer");
     let cloud_key = iroh::SecretKey::generate();
     let cloud_pub = cloud_key.public().to_string();
     let rogue_key = iroh::SecretKey::generate();
     let lost_node = iroh::SecretKey::generate().public().to_string();
 
-    // 1. Rosie creates channel and starts at legacy v1 single-admin seq=1.
+    // 1. Local admin creates channel and starts at legacy v1 single-admin seq=1.
     let created: Value = serde_json::from_str(&run_ok(
-        Some(dir_rosie.path()),
+        Some(dir_local.path()),
         &["channel", "create", "metal", "--allow", "shell", "--json"],
     ))
     .unwrap();
     let cid = created["channel_id"].as_str().unwrap().to_string();
 
-    // 2. Rosie runs `dialtone channel manifest admin add <cloud_pub>` -> seq=2 with 2 co-equal admins.
+    // 2. Local admin runs `dialtone channel manifest admin add <cloud_pub>` -> seq=2 with 2 co-equal admins.
     let added: Value = serde_json::from_str(&run_ok(
-        Some(dir_rosie.path()),
-        &[
-            "channel",
-            "manifest",
-            "admin",
-            "add",
-            &cloud_pub,
-            "--json",
-        ],
+        Some(dir_local.path()),
+        &["channel", "manifest", "admin", "add", &cloud_pub, "--json"],
     ))
     .unwrap();
     assert_eq!(added["seq"].as_u64(), Some(2));
@@ -893,7 +894,7 @@ fn dual_root_cli_apply_and_multipeer_gossip_propagation() {
 
     // `admin list --json` prints both co-equal admins.
     let listed: Value = serde_json::from_str(&run_ok(
-        Some(dir_rosie.path()),
+        Some(dir_local.path()),
         &["channel", "manifest", "admin", "list", "--json"],
     ))
     .unwrap();
@@ -910,15 +911,15 @@ fn dual_root_cli_apply_and_multipeer_gossip_propagation() {
     assert_eq!(m4.seq, 4);
     assert_eq!(m4.effective_signer(), cloud_pub.as_str());
 
-    // 4. Import cloud-signed seq=3 via `dialtone channel manifest apply --file <path>` on rosie.
-    let m3_file = dir_rosie.join("cloud-seq3.json");
+    // 4. Import cloud-signed seq=3 via `dialtone channel manifest apply --file <path>` on local admin.
+    let m3_file = dir_local.join("cloud-seq3.json");
     fs::write(
         &m3_file,
         serde_json::to_vec_pretty(&serde_json::json!({ "manifest": m3 })).unwrap(),
     )
     .unwrap();
     let applied: Value = serde_json::from_str(&run_ok(
-        Some(dir_rosie.path()),
+        Some(dir_local.path()),
         &[
             "channel",
             "manifest",
@@ -974,7 +975,7 @@ fn dual_root_cli_apply_and_multipeer_gossip_propagation() {
 
         tokio::time::sleep(Duration::from_millis(300)).await;
 
-        // Seed Peer B with seq=2 (dual-root manifest from rosie).
+        // Seed Peer B with seq=2 (dual-root manifest from local admin).
         save_channel_manifest(dir_peer.path(), &m2).unwrap();
 
         // Peer A gossips cloud-signed seq=4 (revoking lost_node & allowing loopclimber).
@@ -1013,10 +1014,11 @@ fn dual_root_cli_apply_and_multipeer_gossip_propagation() {
         forged.sign_in_place(&rogue_key).unwrap();
         assert!(apply_incoming_manifest(dir_peer.path(), &cid, &forged).is_err());
 
-        let persisted = load_channel_manifest(dir_peer.path(), &cid).unwrap().unwrap();
+        let persisted = load_channel_manifest(dir_peer.path(), &cid)
+            .unwrap()
+            .unwrap();
         assert_eq!(persisted.seq, 4);
         assert!(persisted.allows_plugin("loopclimber"));
         assert_eq!(persisted.revoked_nodes, vec![lost_node]);
     });
 }
-

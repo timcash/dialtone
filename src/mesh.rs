@@ -1861,20 +1861,23 @@ pub fn build_capability_hosts(
             } else {
                 offer.endpoint.clone()
             };
-            index.entry(cap.clone()).or_default().push(CapabilityHostPointer {
-                capability: cap,
-                node: node.node.clone(),
-                node_id: node.node_id.clone(),
-                os: node.os.clone(),
-                arch: node.arch.clone(),
-                plugin: offer.plugin.clone(),
-                endpoint,
-                summary: offer.summary.clone(),
-                max_jobs: offer.max_jobs,
-                priority: offer.priority,
-                metadata: offer.metadata.clone(),
-                updated_at_unix: node.updated_at_unix,
-            });
+            index
+                .entry(cap.clone())
+                .or_default()
+                .push(CapabilityHostPointer {
+                    capability: cap,
+                    node: node.node.clone(),
+                    node_id: node.node_id.clone(),
+                    os: node.os.clone(),
+                    arch: node.arch.clone(),
+                    plugin: offer.plugin.clone(),
+                    endpoint,
+                    summary: offer.summary.clone(),
+                    max_jobs: offer.max_jobs,
+                    priority: offer.priority,
+                    metadata: offer.metadata.clone(),
+                    updated_at_unix: node.updated_at_unix,
+                });
         }
         // Also index any explicit namespaced capabilities (e.g. "build:ios") advertised in `capabilities`.
         for cap_raw in &node.capabilities {
@@ -1887,20 +1890,23 @@ pub fn build_capability_hosts(
             if !seen_for_node.insert(cap.clone()) {
                 continue;
             }
-            index.entry(cap.clone()).or_default().push(CapabilityHostPointer {
-                capability: cap,
-                node: node.node.clone(),
-                node_id: node.node_id.clone(),
-                os: node.os.clone(),
-                arch: node.arch.clone(),
-                plugin: String::new(),
-                endpoint: format!("dialtone://{}", node.node),
-                summary: String::new(),
-                max_jobs: 0,
-                priority: 0,
-                metadata: std::collections::BTreeMap::new(),
-                updated_at_unix: node.updated_at_unix,
-            });
+            index
+                .entry(cap.clone())
+                .or_default()
+                .push(CapabilityHostPointer {
+                    capability: cap,
+                    node: node.node.clone(),
+                    node_id: node.node_id.clone(),
+                    os: node.os.clone(),
+                    arch: node.arch.clone(),
+                    plugin: String::new(),
+                    endpoint: format!("dialtone://{}", node.node),
+                    summary: String::new(),
+                    max_jobs: 0,
+                    priority: 0,
+                    metadata: std::collections::BTreeMap::new(),
+                    updated_at_unix: node.updated_at_unix,
+                });
         }
     }
     for hosts in index.values_mut() {
@@ -3399,14 +3405,14 @@ mod tests {
                 "offered",
                 vec![
                     "DIALTONE_MESH_DEPLOY=1",
-                    "DIALTONE_BLOB_TICKET=iroh-blobs://ticket/x",
+                    "DIALTONE_BLOB_TICKET=iroh-blobs://fixture-x",
                     "API_KEY=s3cret",
                 ],
             ),
             spec(
                 "private",
                 vec![
-                    "DIALTONE_BLOB_TICKET=iroh-blobs://ticket/y",
+                    "DIALTONE_BLOB_TICKET=iroh-blobs://fixture-y",
                     "API_KEY=s3cret",
                 ],
             ),
@@ -3454,14 +3460,14 @@ mod tests {
             "offered",
             vec![
                 "DIALTONE_MESH_DEPLOY=1",
-                "DIALTONE_BLOB_TICKET=iroh-blobs://ticket/x",
+                "DIALTONE_BLOB_TICKET=iroh-blobs://fixture-x",
                 "DIALTONE_MESH_TARGETS=node-beta, 0123abcd",
             ],
         );
         assert_eq!(
             mesh_offer(&offered),
             Some((
-                "iroh-blobs://ticket/x".to_string(),
+                "iroh-blobs://fixture-x".to_string(),
                 vec!["node-beta".to_string(), "0123abcd".to_string()]
             ))
         );
@@ -3482,7 +3488,7 @@ mod tests {
             node: beat.node.clone(),
             node_id: beat.node_id.clone(),
             process: offered.clone(),
-            ticket: "iroh-blobs://ticket/x".to_string(),
+            ticket: "iroh-blobs://fixture-x".to_string(),
             targets: vec!["0123abcd".to_string()],
             sent_unix_ms: 0,
         });
@@ -3492,7 +3498,7 @@ mod tests {
             panic!("expected a deploy");
         };
         assert!(opened.process.env.is_empty() && opened.process.args.is_empty());
-        assert_eq!(opened.ticket, "iroh-blobs://ticket/x");
+        assert_eq!(opened.ticket, "iroh-blobs://fixture-x");
         assert!(opened.sent_unix_ms > 0);
         assert_eq!(
             Message::Deploy(opened.clone()).replay_key(),
@@ -4066,24 +4072,24 @@ mod tests {
 
     #[test]
     fn test_gossip_inventory_carries_capability_host_pointers() {
-        let rosie_key = iroh::SecretKey::generate();
-        let legion_key = iroh::SecretKey::generate();
-        let mut rosie = test_beat(&rosie_key);
-        rosie.node = "rosie".to_string();
-        rosie.os = "macos".to_string();
-        rosie.arch = "aarch64".to_string();
-        let mut legion = test_beat(&legion_key);
-        legion.node = "legion".to_string();
-        legion.os = "windows".to_string();
-        legion.arch = "x86_64".to_string();
+        let mac_key = iroh::SecretKey::generate();
+        let win_key = iroh::SecretKey::generate();
+        let mut mac_host = test_beat(&mac_key);
+        mac_host.node = "mac-builder".to_string();
+        mac_host.os = "macos".to_string();
+        mac_host.arch = "aarch64".to_string();
+        let mut win_host = test_beat(&win_key);
+        win_host.node = "win-builder".to_string();
+        win_host.os = "windows".to_string();
+        win_host.arch = "x86_64".to_string();
 
         let mut nodes = Vec::new();
-        merge_beat(&mut nodes, rosie.clone());
-        merge_beat(&mut nodes, legion.clone());
+        merge_beat(&mut nodes, mac_host.clone());
+        merge_beat(&mut nodes, win_host.clone());
 
-        let rosie_inv = Inventory {
-            node: "rosie".to_string(),
-            node_id: rosie.node_id.clone(),
+        let mac_inv = Inventory {
+            node: "mac-builder".to_string(),
+            node_id: mac_host.node_id.clone(),
             version: 0,
             details: Some(NodeDetails {
                 role: "build-server".to_string(),
@@ -4092,16 +4098,19 @@ mod tests {
                     CapabilityOffer {
                         capability: "build:ios".to_string(),
                         plugin: "build".to_string(),
-                        endpoint: "dialtone://rosie/build".to_string(),
+                        endpoint: "dialtone://mac-builder/build".to_string(),
                         summary: "Apple Silicon Xcode iOS builder".to_string(),
                         max_jobs: 2,
                         priority: 10,
-                        metadata: std::collections::BTreeMap::from([("xcode".to_string(), "16.2".to_string())]),
+                        metadata: std::collections::BTreeMap::from([(
+                            "xcode".to_string(),
+                            "16.2".to_string(),
+                        )]),
                     },
                     CapabilityOffer {
                         capability: "build:rust".to_string(),
                         plugin: "build".to_string(),
-                        endpoint: "dialtone://rosie/build".to_string(),
+                        endpoint: "dialtone://mac-builder/build".to_string(),
                         summary: "macOS arm64 Rust builder".to_string(),
                         max_jobs: 2,
                         priority: 5,
@@ -4109,7 +4118,7 @@ mod tests {
                     },
                 ],
                 geo_location: None,
-                iroh_transport: rosie.iroh_transport.clone(),
+                iroh_transport: mac_host.iroh_transport.clone(),
             }),
             processes: Vec::new(),
             service_endpoints: Vec::new(),
@@ -4117,9 +4126,9 @@ mod tests {
         }
         .for_wire();
 
-        let legion_inv = Inventory {
-            node: "legion".to_string(),
-            node_id: legion.node_id.clone(),
+        let win_inv = Inventory {
+            node: "win-builder".to_string(),
+            node_id: win_host.node_id.clone(),
             version: 0,
             details: Some(NodeDetails {
                 role: "build-server".to_string(),
@@ -4128,16 +4137,19 @@ mod tests {
                     CapabilityOffer {
                         capability: "build:unreal-5.8".to_string(),
                         plugin: "build".to_string(),
-                        endpoint: "dialtone://legion/build".to_string(),
-                        summary: "Windows UE 5.8 + Quest/SteamDeck builder".to_string(),
+                        endpoint: "dialtone://win-builder/build".to_string(),
+                        summary: "Windows UE 5.8 + Quest/handheld builder".to_string(),
                         max_jobs: 2,
                         priority: 10,
-                        metadata: std::collections::BTreeMap::from([("ue".to_string(), "5.8".to_string())]),
+                        metadata: std::collections::BTreeMap::from([(
+                            "ue".to_string(),
+                            "5.8".to_string(),
+                        )]),
                     },
                     CapabilityOffer {
                         capability: "build:rust".to_string(),
                         plugin: "build".to_string(),
-                        endpoint: "dialtone://legion/build".to_string(),
+                        endpoint: "dialtone://win-builder/build".to_string(),
                         summary: "Windows x86_64 Rust builder".to_string(),
                         max_jobs: 4,
                         priority: 20,
@@ -4145,7 +4157,7 @@ mod tests {
                     },
                 ],
                 geo_location: None,
-                iroh_transport: legion.iroh_transport.clone(),
+                iroh_transport: win_host.iroh_transport.clone(),
             }),
             processes: Vec::new(),
             service_endpoints: Vec::new(),
@@ -4153,26 +4165,25 @@ mod tests {
         }
         .for_wire();
 
-        assert!(rosie_inv.version > 0);
-        assert!(legion_inv.version > 0);
-        assert!(merge_inventory(&mut nodes, &rosie_inv));
-        assert!(merge_inventory(&mut nodes, &legion_inv));
+        assert!(mac_inv.version > 0);
+        assert!(win_inv.version > 0);
+        assert!(merge_inventory(&mut nodes, &mac_inv));
+        assert!(merge_inventory(&mut nodes, &win_inv));
 
         // Compact wire beat must preserve capability_offers learned from Inventory.
-        let mut rosie_next = rosie.for_wire().unwrap();
-        rosie_next.counter += 1;
-        merge_beat(&mut nodes, rosie_next);
+        let mut mac_next = mac_host.for_wire().unwrap();
+        mac_next.counter += 1;
+        merge_beat(&mut nodes, mac_next);
 
         let dir = build_capability_hosts(&nodes);
         assert_eq!(dir["build:ios"].len(), 1);
-        assert_eq!(dir["build:ios"][0].node, "rosie");
-        assert_eq!(dir["build:ios"][0].endpoint, "dialtone://rosie/build");
+        assert_eq!(dir["build:ios"][0].node, "mac-builder");
+        assert_eq!(dir["build:ios"][0].endpoint, "dialtone://mac-builder/build");
         assert_eq!(dir["build:unreal-5.8"].len(), 1);
-        assert_eq!(dir["build:unreal-5.8"][0].node, "legion");
-        // Higher priority host (legion=20) comes before rosie=5 for shared build:rust capability.
+        assert_eq!(dir["build:unreal-5.8"][0].node, "win-builder");
+        // Higher priority host (win-builder=20) comes before mac-builder=5 for shared build:rust capability.
         assert_eq!(dir["build:rust"].len(), 2);
-        assert_eq!(dir["build:rust"][0].node, "legion");
-        assert_eq!(dir["build:rust"][1].node, "rosie");
+        assert_eq!(dir["build:rust"][0].node, "win-builder");
+        assert_eq!(dir["build:rust"][1].node, "mac-builder");
     }
-
 }

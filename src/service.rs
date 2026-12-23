@@ -138,8 +138,7 @@ pub fn load_managed_service(state_dir: &Path, name: &str) -> Result<ManagedServi
 
 fn save_managed_service(state_dir: &Path, st: &ManagedServiceState) -> Result<(), String> {
     let dir = services_dir(state_dir);
-    fs::create_dir_all(&dir)
-        .map_err(|e| format!("create services dir {}: {e}", dir.display()))?;
+    fs::create_dir_all(&dir).map_err(|e| format!("create services dir {}: {e}", dir.display()))?;
     let path = service_state_path(state_dir, &st.name);
     let raw = serde_json::to_string_pretty(st)
         .map_err(|e| format!("encode service '{}': {e}", st.name))?;
@@ -372,7 +371,10 @@ pub fn stop_managed_service(state_dir: &Path, name: &str) -> Result<ManagedServi
     Ok(state_to_status(&st))
 }
 
-pub fn managed_service_status(state_dir: &Path, name: &str) -> Result<ManagedServiceStatus, String> {
+pub fn managed_service_status(
+    state_dir: &Path,
+    name: &str,
+) -> Result<ManagedServiceStatus, String> {
     let st = load_managed_service(state_dir, name)?;
     Ok(state_to_status(&st))
 }
@@ -502,4 +504,3 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 }
-

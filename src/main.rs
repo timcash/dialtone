@@ -340,7 +340,13 @@ fn parse_cli(args: Vec<String>) -> Result<CliOptions, String> {
                                 }
                             } else if matches!(
                                 opts.channel_manifest_subcmd.as_str(),
-                                "allow" | "deny" | "revoke" | "unrevoke" | "deny-exec" | "allow-exec" | "apply"
+                                "allow"
+                                    | "deny"
+                                    | "revoke"
+                                    | "unrevoke"
+                                    | "deny-exec"
+                                    | "allow-exec"
+                                    | "apply"
                             ) {
                                 if let Some(plug) =
                                     args.get(idx + 1).filter(|s| !s.starts_with('-'))
@@ -787,7 +793,10 @@ fn parse_cli(args: Vec<String>) -> Result<CliOptions, String> {
             }
             other
                 if opts.action == "plugin"
-                    && matches!(opts.plugin_subcmd.as_str(), "install" | "share" | "release" | "remove" | "rm")
+                    && matches!(
+                        opts.plugin_subcmd.as_str(),
+                        "install" | "share" | "release" | "remove" | "rm"
+                    )
                     && opts.plugin_name.is_none()
                     && !other.starts_with('-') =>
             {
@@ -2821,8 +2830,8 @@ async fn main() {
                             println!("no managed services");
                         } else {
                             println!(
-                                "{:<16} {:<6} {:<8} {:<10} {:<8} {}",
-                                "SERVICE", "ALIVE", "PID", "UPTIME", "RESTARTS", "LOG"
+                                "{:<16} {:<6} {:<8} {:<10} {:<8} LOG",
+                                "SERVICE", "ALIVE", "PID", "UPTIME", "RESTARTS"
                             );
                             for st in list {
                                 println!(
@@ -4547,7 +4556,7 @@ async fn main() {
                                 ))
                             })
                             .join()
-                            .map_err(|_| "manifest sync worker thread panicked".to_string())??;
+                            .map_err(|_| "manifest sync background thread panicked".to_string())??;
                             let Some(manifest) = fetched else {
                                 if opts.json {
                                     println!(

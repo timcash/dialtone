@@ -495,7 +495,9 @@ impl ChannelKvStore {
             ));
         }
         if !self.entries.contains_key(key) && self.entries.len() >= MAX_CHANNEL_KV_KEYS {
-            return Err(format!("channel kv store reached max keys ({MAX_CHANNEL_KV_KEYS})"));
+            return Err(format!(
+                "channel kv store reached max keys ({MAX_CHANNEL_KV_KEYS})"
+            ));
         }
         let (hlc_ms, hlc_seq) = self.next_hlc();
         let mut entry = ChannelKvEntry {
@@ -515,11 +517,7 @@ impl ChannelKvStore {
         };
         entry.sign(node_key);
         let changed = self.merge_verified(entry.clone())?;
-        let winner = self
-            .entries
-            .get(key)
-            .cloned()
-            .unwrap_or(entry);
+        let winner = self.entries.get(key).cloned().unwrap_or(entry);
         Ok((winner, changed))
     }
 
@@ -549,11 +547,7 @@ impl ChannelKvStore {
         };
         entry.sign(node_key);
         let changed = self.merge_verified(entry.clone())?;
-        let winner = self
-            .entries
-            .get(key)
-            .cloned()
-            .unwrap_or(entry);
+        let winner = self.entries.get(key).cloned().unwrap_or(entry);
         Ok((winner, changed))
     }
 
@@ -569,7 +563,9 @@ impl ChannelKvStore {
         entry.verify_signature()?;
         self.observe_hlc(entry.hlc_ms, entry.hlc_seq);
         if !self.entries.contains_key(&entry.key) && self.entries.len() >= MAX_CHANNEL_KV_KEYS {
-            return Err(format!("channel kv store reached max keys ({MAX_CHANNEL_KV_KEYS})"));
+            return Err(format!(
+                "channel kv store reached max keys ({MAX_CHANNEL_KV_KEYS})"
+            ));
         }
         let wins = match self.entries.get(&entry.key) {
             Some(current) => kv_entry_wins(&entry, current),
@@ -762,11 +758,17 @@ mod tests {
         assert!(store_b.merge_verified(v_a.clone()).unwrap());
 
         assert_eq!(
-            store_a.get("loopclimber/verifier/task-1", false).unwrap().value,
+            store_a
+                .get("loopclimber/verifier/task-1", false)
+                .unwrap()
+                .value,
             "sha256:aaaa"
         );
         assert_eq!(
-            store_b.get("loopclimber/verifier/task-1", false).unwrap().value,
+            store_b
+                .get("loopclimber/verifier/task-1", false)
+                .unwrap()
+                .value,
             "sha256:aaaa"
         );
 
@@ -799,11 +801,17 @@ mod tests {
         assert!(!store_a.merge_verified(stage_stale.clone()).unwrap());
         assert!(store_b.merge_verified(stage_work.clone()).unwrap());
         assert_eq!(
-            store_a.get("loopclimber/stage/task-1", false).unwrap().value,
+            store_a
+                .get("loopclimber/stage/task-1", false)
+                .unwrap()
+                .value,
             "work"
         );
         assert_eq!(
-            store_b.get("loopclimber/stage/task-1", false).unwrap().value,
+            store_b
+                .get("loopclimber/stage/task-1", false)
+                .unwrap()
+                .value,
             "work"
         );
 
@@ -828,7 +836,12 @@ mod tests {
         assert!(changed_del);
         assert!(store_a.merge_verified(tomb).unwrap());
         assert!(store_a.get("loopclimber/node/temp-task", false).is_none());
-        assert!(store_a.get("loopclimber/node/temp-task", true).unwrap().deleted);
+        assert!(
+            store_a
+                .get("loopclimber/node/temp-task", true)
+                .unwrap()
+                .deleted
+        );
 
         // 4. Tampered signature is rejected.
         let mut tampered = stage_work.clone();
@@ -839,11 +852,17 @@ mod tests {
         let reopened =
             ChannelKvStore::open(&channel_kv_path(&dir.join("a"), &cid), cid.clone()).unwrap();
         assert_eq!(
-            reopened.get("loopclimber/verifier/task-1", false).unwrap().value,
+            reopened
+                .get("loopclimber/verifier/task-1", false)
+                .unwrap()
+                .value,
             "sha256:aaaa"
         );
         assert_eq!(
-            reopened.get("loopclimber/stage/task-1", false).unwrap().value,
+            reopened
+                .get("loopclimber/stage/task-1", false)
+                .unwrap()
+                .value,
             "work"
         );
         assert!(reopened.get("loopclimber/node/temp-task", false).is_none());
@@ -859,12 +878,17 @@ mod tests {
             .unwrap();
         rt.block_on(async {
             let dir = temp_dir("iroh-gossip");
-            let keys_a = derive_channel_keys_v2("alpha", concat!("dt-", "kv-gossip-channel-alpha-1!"));
-            let keys_b = derive_channel_keys_v2("beta", concat!("dt-", "kv-gossip-channel-beta-2!"));
+            let keys_a =
+                derive_channel_keys_v2("alpha", concat!("dt-", "kv-gossip-channel-alpha-1!"));
+            let keys_b =
+                derive_channel_keys_v2("beta", concat!("dt-", "kv-gossip-channel-beta-2!"));
             let topic_a = channel_kv_topic_id(keys_a.topic_id);
             let topic_b = channel_kv_topic_id(keys_b.topic_id);
             assert_ne!(topic_a, topic_b);
-            assert_ne!(derive_channel_kv_key(&keys_a), derive_channel_kv_key(&keys_b));
+            assert_ne!(
+                derive_channel_kv_key(&keys_a),
+                derive_channel_kv_key(&keys_b)
+            );
 
             let key_a1 = iroh::SecretKey::generate();
             let key_a2 = iroh::SecretKey::generate();
@@ -901,8 +925,14 @@ mod tests {
             l_a1.add_endpoint_info(ep_a2.addr());
             l_a2.add_endpoint_info(ep_a1.addr());
 
-            let t_a1 = gossip_a1.subscribe(topic_a, vec![ep_a2.id()]).await.unwrap();
-            let t_a2 = gossip_a2.subscribe(topic_a, vec![ep_a1.id()]).await.unwrap();
+            let t_a1 = gossip_a1
+                .subscribe(topic_a, vec![ep_a2.id()])
+                .await
+                .unwrap();
+            let t_a2 = gossip_a2
+                .subscribe(topic_a, vec![ep_a1.id()])
+                .await
+                .unwrap();
             let (tx_a1, _rx_a1) = t_a1.split();
             let (_tx_a2, mut rx_a2) = t_a2.split();
 
@@ -965,7 +995,10 @@ mod tests {
             let got = received.expect("peer A2 did not receive gossiped CRDT KV entry");
             assert_eq!(got.key, "loopclimber/node/task-iroh-1");
             assert_eq!(
-                store_a2.get("loopclimber/node/task-iroh-1", false).unwrap().value,
+                store_a2
+                    .get("loopclimber/node/task-iroh-1", false)
+                    .unwrap()
+                    .value,
                 "{\"id\":\"task-iroh-1\",\"title\":\"Pure Iroh CRDT\"}"
             );
 

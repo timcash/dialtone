@@ -188,7 +188,12 @@ pub(crate) fn spawn_all(ctx: Ctx, mut start: MeshStart) -> Vec<JoinHandle<()>> {
         .unwrap_or(false);
     let manifest_sync_disabled = std::env::var("DIALTONE_MANIFEST_SYNC")
         .ok()
-        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off"
+            )
+        })
         .unwrap_or(false);
     if !manifest_sync_disabled && (update_paths.is_some() || has_explicit_manifest_hub) {
         actors.push(tokio::spawn(manifest_sync_actor(
@@ -262,7 +267,9 @@ async fn manifest_sync_actor(
                 let cid = st.active_channel_id();
                 let name = cid
                     .as_deref()
-                    .and_then(|c| dialtone::channel_manifest::load_channel_local_meta(&state_dir, c))
+                    .and_then(|c| {
+                        dialtone::channel_manifest::load_channel_local_meta(&state_dir, c)
+                    })
                     .map(|m| m.name)
                     .unwrap_or_default();
                 (cid, name)
@@ -282,11 +289,12 @@ async fn manifest_sync_actor(
             .await
             {
                 Ok(Some(incoming)) => {
-                    let local_seq = dialtone::channel_manifest::load_channel_manifest(&state_dir, &cid)
-                        .ok()
-                        .flatten()
-                        .map(|m| m.seq)
-                        .unwrap_or(0);
+                    let local_seq =
+                        dialtone::channel_manifest::load_channel_manifest(&state_dir, &cid)
+                            .ok()
+                            .flatten()
+                            .map(|m| m.seq)
+                            .unwrap_or(0);
                     if incoming.seq > local_seq {
                         match dialtone::channel_manifest::apply_incoming_manifest(
                             &state_dir, &cid, &incoming,

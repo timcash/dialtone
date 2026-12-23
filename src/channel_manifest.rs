@@ -276,11 +276,7 @@ impl ChannelManifest {
     }
 
     /// Add a co-equal Ed25519 admin public key to `admins`, bump `seq`, and re-sign with `admin_key`.
-    pub fn add_admin(
-        &mut self,
-        pubkey: &str,
-        admin_key: &iroh::SecretKey,
-    ) -> Result<(), String> {
+    pub fn add_admin(&mut self, pubkey: &str, admin_key: &iroh::SecretKey) -> Result<(), String> {
         let signer_pub = admin_key.public().to_string();
         if !self.is_admin_pubkey(&signer_pub) {
             return Err(format!(
@@ -536,7 +532,7 @@ impl ChannelManifest {
     }
 
     /// Deny remote `exec` / `shell` from one or more caller NodeIds onto one or more target peers
-    /// (target names like `"build-1"`, `"jetson-13"`, target NodeIds, or `"*"`), bump `seq`, and re-sign.
+    /// (target names like `"node-a"`, `"edge-1"`, target NodeIds, or `"*"`), bump `seq`, and re-sign.
     pub fn deny_exec_from(
         &mut self,
         targets: &[String],
@@ -544,7 +540,9 @@ impl ChannelManifest {
         admin_key: &iroh::SecretKey,
     ) -> Result<(), String> {
         if targets.is_empty() || caller_node_ids.is_empty() {
-            return Err("deny_exec_from requires at least one target and one caller node_id".to_string());
+            return Err(
+                "deny_exec_from requires at least one target and one caller node_id".to_string(),
+            );
         }
         let mut canonical_callers = Vec::new();
         for raw_caller in caller_node_ids {
@@ -558,7 +556,10 @@ impl ChannelManifest {
                     cid, self.channel_id
                 ));
             }
-            if !canonical_callers.iter().any(|c: &String| c.eq_ignore_ascii_case(&cid)) {
+            if !canonical_callers
+                .iter()
+                .any(|c: &String| c.eq_ignore_ascii_case(&cid))
+            {
                 canonical_callers.push(cid);
             }
         }
@@ -569,7 +570,11 @@ impl ChannelManifest {
             }
             let entry = self.peer_policies.entry(target).or_default();
             for cid in &canonical_callers {
-                if !entry.deny_exec_from.iter().any(|n| n.eq_ignore_ascii_case(cid)) {
+                if !entry
+                    .deny_exec_from
+                    .iter()
+                    .any(|n| n.eq_ignore_ascii_case(cid))
+                {
                     entry.deny_exec_from.push(cid.clone());
                 }
             }
@@ -595,11 +600,9 @@ impl ChannelManifest {
         for raw_target in targets {
             let target = raw_target.trim().to_ascii_lowercase();
             if let Some(entry) = self.peer_policies.get_mut(&target) {
-                entry.deny_exec_from.retain(|n| {
-                    !canonical_callers
-                        .iter()
-                        .any(|c| c.eq_ignore_ascii_case(n))
-                });
+                entry
+                    .deny_exec_from
+                    .retain(|n| !canonical_callers.iter().any(|c| c.eq_ignore_ascii_case(n)));
                 if entry.deny_exec_from.is_empty() {
                     self.peer_policies.remove(&target);
                 }
@@ -1242,7 +1245,9 @@ impl ChannelPolicyGuard {
             .map(|g| g.clone())
             .unwrap_or_else(|_| "node".to_string());
         let target_id = self.node_key.as_ref().map(|k| k.public().to_string());
-        if let Some(reason) = manifest.is_exec_denied(caller_node_id, target_id.as_deref(), &target_name) {
+        if let Some(reason) =
+            manifest.is_exec_denied(caller_node_id, target_id.as_deref(), &target_name)
+        {
             return Err(reason);
         }
         Ok(())
@@ -1707,9 +1712,9 @@ mod tests {
         let dir = temp_state_dir("peer-policies");
         let cid = "ch-b39d38af727e";
         let admin = iroh::SecretKey::generate();
-        let vm_us = iroh::SecretKey::generate().public().to_string();
-        let vm_eu = iroh::SecretKey::generate().public().to_string();
-        let build1_key = iroh::SecretKey::generate();
+        let bridge_a = iroh::SecretKey::generate().public().to_string();
+        let bridge_b = iroh::SecretKey::generate().public().to_string();
+        let node_a_key = iroh::SecretKey::generate();
         let allowed_peer = iroh::SecretKey::generate().public().to_string();
 
         let mut manifest =
@@ -1718,11 +1723,11 @@ mod tests {
         let canonical = String::from_utf8(manifest.canonical_signing_bytes().unwrap()).unwrap();
         assert!(!canonical.contains("peer_policies"), "{canonical}");
 
-        // Deny bridge VMs from executing on build-1 and jetson-13.
+        // Deny bridge VMs from executing on node-a and edge-1.
         manifest
             .deny_exec_from(
-                &["build-1".into(), "jetson-13".into()],
-                &[vm_us.clone(), vm_eu.clone()],
+                &["node-a".into(), "edge-1".into()],
+                &[bridge_a.clone(), bridge_b.clone()],
                 &admin,
             )
             .unwrap();
@@ -1730,26 +1735,22 @@ mod tests {
         manifest.verify().unwrap();
         save_channel_manifest(&dir, &manifest).unwrap();
 
-        // ChannelPolicyGuard on build-1 rejects vm-us and vm-eu fail-closed, allows other peers.
-        let guard_build1 = ChannelPolicyGuard::new(
+        // ChannelPolicyGuard on node-a rejects bridge_a and bridge_b fail-closed, allows other peers.
+        let guard_node_a = ChannelPolicyGuard::new(
             dir.clone(),
             Some(cid.to_string()),
-            "build-1",
-            Some(build1_key.clone()),
+            "node-a",
+            Some(node_a_key.clone()),
         );
-        let err = guard_build1.check_peer_exec_allowed(&vm_us).unwrap_err();
+        let err = guard_node_a.check_peer_exec_allowed(&bridge_a).unwrap_err();
         assert!(err.contains("denies remote exec/shell"), "{err}");
-        assert!(guard_build1.check_peer_exec_allowed(&vm_eu).is_err());
-        assert!(guard_build1.check_peer_exec_allowed(&allowed_peer).is_ok());
+        assert!(guard_node_a.check_peer_exec_allowed(&bridge_b).is_err());
+        assert!(guard_node_a.check_peer_exec_allowed(&allowed_peer).is_ok());
 
-        // ChannelPolicyGuard on jetson-9 (not in deny targets) still allows vm-us.
-        let guard_jetson9 = ChannelPolicyGuard::new(
-            dir.clone(),
-            Some(cid.to_string()),
-            "jetson-9",
-            None,
-        );
-        assert!(guard_jetson9.check_peer_exec_allowed(&vm_us).is_ok());
+        // ChannelPolicyGuard on edge-2 (not in deny targets) still allows bridge_a.
+        let guard_edge2 =
+            ChannelPolicyGuard::new(dir.clone(), Some(cid.to_string()), "edge-2", None);
+        assert!(guard_edge2.check_peer_exec_allowed(&bridge_a).is_ok());
 
         // Tampering with peer_policies invalidates signature.
         let mut tampered = manifest.clone();
@@ -1758,13 +1759,13 @@ mod tests {
 
         // allow_exec_from removes the restriction and bumps seq.
         manifest
-            .allow_exec_from(&["build-1".into()], &[vm_us.clone()], &admin)
+            .allow_exec_from(&["node-a".into()], std::slice::from_ref(&bridge_a), &admin)
             .unwrap();
         assert_eq!(manifest.seq, 3);
         manifest.verify().unwrap();
         save_channel_manifest(&dir, &manifest).unwrap();
-        assert!(guard_build1.check_peer_exec_allowed(&vm_us).is_ok());
-        assert!(guard_build1.check_peer_exec_allowed(&vm_eu).is_err());
+        assert!(guard_node_a.check_peer_exec_allowed(&bridge_a).is_ok());
+        assert!(guard_node_a.check_peer_exec_allowed(&bridge_b).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1773,12 +1774,12 @@ mod tests {
     fn dual_root_upgrade_from_v1_seq15_and_either_or_independent_signing() {
         let dir = temp_state_dir("dual-root");
         let cid = "ch-b39d38af727e";
-        let rosie_key = iroh::SecretKey::generate();
+        let local_key = iroh::SecretKey::generate();
         let cloud_key = iroh::SecretKey::generate();
         let rogue_key = iroh::SecretKey::generate();
         let lost_node = iroh::SecretKey::generate().public().to_string();
 
-        let rosie_pub = rosie_key.public().to_string();
+        let local_pub = local_key.public().to_string();
         let cloud_pub = cloud_key.public().to_string();
 
         // 1. Legacy v1 manifest at seq=15 (no `admins`, no `signed_by` fields in JSON).
@@ -1786,15 +1787,15 @@ mod tests {
             cid,
             "metal",
             &["assembler".into(), "shell".into()],
-            &rosie_key,
+            &local_key,
         )
         .unwrap();
         m15.seq = 15;
-        m15.sign_in_place(&rosie_key).unwrap();
+        m15.sign_in_place(&local_key).unwrap();
         assert!(m15.admins.is_empty());
         assert!(m15.signed_by.is_empty());
-        assert_eq!(m15.effective_admins(), vec![rosie_pub.clone()]);
-        assert_eq!(m15.effective_signer(), rosie_pub.as_str());
+        assert_eq!(m15.effective_admins(), vec![local_pub.clone()]);
+        assert_eq!(m15.effective_signer(), local_pub.as_str());
         let legacy_json = String::from_utf8(m15.canonical_signing_bytes().unwrap()).unwrap();
         assert!(!legacy_json.contains("\"admins\""), "{legacy_json}");
         assert!(!legacy_json.contains("\"signed_by\""), "{legacy_json}");
@@ -1802,23 +1803,23 @@ mod tests {
 
         // Non-admin (including cloud_key BEFORE handoff) is rejected fail-closed.
         let mut premature_cloud = m15.clone();
-        premature_cloud.admins = vec![cloud_pub.clone(), rosie_pub.clone()];
+        premature_cloud.admins = vec![cloud_pub.clone(), local_pub.clone()];
         premature_cloud.admins.sort();
         premature_cloud.seq = 16;
         premature_cloud.sign_in_place(&cloud_key).unwrap();
         assert!(accept_update_with_options(&premature_cloud, Some(&m15), cid, false).is_err());
 
-        // 2. Rosie upgrades seq=15 -> seq=16 adding cloud_key as co-equal admin.
+        // 2. Local admin upgrades seq=15 -> seq=16 adding cloud_key as co-equal admin.
         let mut m16 = m15.clone();
-        m16.add_admin(&format!("ed25519:{cloud_pub}"), &rosie_key)
+        m16.add_admin(&format!("ed25519:{cloud_pub}"), &local_key)
             .unwrap();
         assert_eq!(m16.seq, 16);
-        assert_eq!(m16.effective_signer(), rosie_pub.as_str());
-        assert!(m16.is_admin_pubkey(&rosie_pub));
+        assert_eq!(m16.effective_signer(), local_pub.as_str());
+        assert!(m16.is_admin_pubkey(&local_pub));
         assert!(m16.is_admin_pubkey(&cloud_pub));
         assert!(apply_incoming_manifest(&dir, cid, &m16).unwrap());
 
-        // 3. Cloud key independently signs seq=17 allowing `loopclimber` (without touching rosie!).
+        // 3. Cloud key independently signs seq=17 allowing `loopclimber` (without touching local admin).
         let mut m17 = m16.clone();
         m17.allow_plugin("loopclimber", None, &cloud_key).unwrap();
         assert_eq!(m17.seq, 17);
@@ -1827,7 +1828,7 @@ mod tests {
         assert!(m17.verify_signature().is_ok());
         assert!(apply_incoming_manifest(&dir, cid, &m17).unwrap());
 
-        // 4. Cloud key independently signs seq=18 revoking a lost node; rosie can also sign seq=19.
+        // 4. Cloud key independently signs seq=18 revoking a lost node; local admin can also sign seq=19.
         let mut m18 = m17.clone();
         m18.revoke_node(&lost_node, &cloud_key).unwrap();
         assert_eq!(m18.seq, 18);
@@ -1835,11 +1836,11 @@ mod tests {
         assert_eq!(m18.revoked_nodes, vec![lost_node.clone()]);
         assert!(apply_incoming_manifest(&dir, cid, &m18).unwrap());
 
-        // Rosie still has independent co-equal authority to sign seq=19.
+        // Local admin still has independent co-equal authority to sign seq=19.
         let mut m19 = m18.clone();
-        m19.unrevoke_node(&lost_node, &rosie_key).unwrap();
+        m19.unrevoke_node(&lost_node, &local_key).unwrap();
         assert_eq!(m19.seq, 19);
-        assert_eq!(m19.effective_signer(), rosie_pub.as_str());
+        assert_eq!(m19.effective_signer(), local_pub.as_str());
         assert!(apply_incoming_manifest(&dir, cid, &m19).unwrap());
 
         // 5. Any rogue non-admin key is rejected fail-closed even if it puts itself in incoming.admins.
@@ -1856,8 +1857,8 @@ mod tests {
         let mut m20 = m19.clone();
         // Cannot self-remove.
         assert!(m20.remove_admin(&cloud_pub, &cloud_key).is_err());
-        // Cloud removes rosie -> only cloud remains, and cloud cannot then remove itself (last admin).
-        m20.remove_admin(&rosie_pub, &cloud_key).unwrap();
+        // Cloud removes local admin -> only cloud remains, and cloud cannot then remove itself (last admin).
+        m20.remove_admin(&local_pub, &cloud_key).unwrap();
         assert_eq!(m20.seq, 20);
         assert_eq!(m20.effective_admins(), vec![cloud_pub.clone()]);
         assert_eq!(m20.admin, cloud_pub);
@@ -1867,11 +1868,11 @@ mod tests {
         let last_err = try_empty.remove_admin(&cloud_pub, &cloud_key).unwrap_err();
         assert!(last_err.contains("last remaining admin"), "{last_err}");
 
-        // Removed rosie key can no longer push seq=21.
-        let mut stale_rosie = m19.clone();
-        stale_rosie.seq = 21;
-        stale_rosie.sign_in_place(&rosie_key).unwrap();
-        assert!(accept_update_with_options(&stale_rosie, Some(&m20), cid, false).is_err());
+        // Removed local key can no longer push seq=21.
+        let mut stale_local = m19.clone();
+        stale_local.seq = 21;
+        stale_local.sign_in_place(&local_key).unwrap();
+        assert!(accept_update_with_options(&stale_local, Some(&m20), cid, false).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

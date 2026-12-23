@@ -3,7 +3,7 @@
 //! `<RFC3339-ms-offset> <LEVEL> <file>:<parent-function>:<line> <message>`
 //!
 //! Example:
-//! `2026-12-21T21:38:04.127-08:00 INFO src/exec.rs:run_local_sync:487 node=build-1 exit=0`
+//! `2026-12-21T21:38:04.127-08:00 INFO src/exec.rs:run_local_sync:487 node=peer-1 exit=0`
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -241,9 +241,7 @@ fn redact_prefix(input: &str, prefix: &str, replacement: &str) -> String {
 
 /// Collapse newlines and redact Dialtone/Bearer/Vault credentials from log text (zero regex crate needed).
 pub fn sanitize_log_message(msg: &str) -> String {
-    let mut s = msg
-        .replace("\r\n", " ")
-        .replace(['\n', '\r'], " ");
+    let mut s = msg.replace("\r\n", " ").replace(['\n', '\r'], " ");
     for bearer in ["Bearer ", "bearer "] {
         s = redact_prefix(&s, bearer, "Bearer [REDACTED]");
     }
@@ -348,8 +346,15 @@ mod tests {
         assert_eq!(parts[3], "hello world");
 
         let ts = parts[0];
-        assert!(ts.len() >= 29, "expected millisecond RFC3339 with offset, got {ts:?}");
-        assert_eq!(ts.as_bytes()[19], b'.', "expected millisecond dot in {ts:?}");
+        assert!(
+            ts.len() >= 29,
+            "expected millisecond RFC3339 with offset, got {ts:?}"
+        );
+        assert_eq!(
+            ts.as_bytes()[19],
+            b'.',
+            "expected millisecond dot in {ts:?}"
+        );
         let offset_sign = ts.as_bytes()[ts.len() - 6];
         assert!(offset_sign == b'+' || offset_sign == b'-', "ts={ts:?}");
         assert_eq!(ts.as_bytes()[ts.len() - 3], b':', "ts={ts:?}");
