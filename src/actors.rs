@@ -1130,6 +1130,13 @@ async fn consider_release(
         .asset(name)
         .ok_or_else(|| format!("v{} has no {name}", manifest.version))?
         .clone();
+    if update::is_robot_armed(&paths.state_dir) {
+        dialtone::dt_warn!(
+            "[update] deferring v{} cutover while robot cell is armed",
+            manifest.version
+        );
+        return Ok(());
+    }
     dialtone::dt_info!(
         "[update] v{} is out (this node runs v{running}, heard from {from}); fetching {name}",
         manifest.version
@@ -1236,7 +1243,7 @@ async fn maybe_update_plugins(ctx: &Ctx, paths: &update::Paths, client: Option<&
         &target_version,
         fetch_asset,
         client,
-        None,
+        Some(&dialtone::plugin::verify_staged_plugin_binary),
     )
     .await;
 

@@ -88,15 +88,27 @@ pub struct Node {
 
 impl Node {
     pub fn start(state_dir: &Path, log: &Path, api_port: u16, args: &[&str]) -> Node {
+        Self::start_with_env(state_dir, log, api_port, args, &[])
+    }
+
+    pub fn start_with_env(
+        state_dir: &Path,
+        log: &Path,
+        api_port: u16,
+        args: &[&str],
+        envs: &[(&str, &str)],
+    ) -> Node {
         let log = fs::File::create(log).unwrap();
-        let child = Command::new(BIN)
-            .args(args)
+        let mut cmd = Command::new(BIN);
+        cmd.args(args)
             .env("DIALTONE_STATE_DIR", state_dir)
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
-            .stderr(log)
-            .spawn()
-            .expect("start dialtone");
+            .stderr(log);
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        let child = cmd.spawn().expect("start dialtone");
         Node {
             child: Some(child),
             api_port,

@@ -165,29 +165,24 @@ fn manifest_enforces_install_dispatch_and_shell_fail_closed_and_legacy_no_manife
     let api_port: u16 = 18961;
     let listen = format!("127.0.0.1:{api_port}");
 
-    // Start node joined to `metal` with NO manifest yet (legacy channel mode).
-    let _node = Node::start(
-        dir.path(),
-        &dir.join("node.log"),
-        api_port,
-        &[
-            "up",
-            "--node",
-            "enforce-node",
-            "--listen",
-            &listen,
-            "--private-mesh",
-            "--channel",
-            "metal",
-            "--secret",
-            SECRET_A,
-        ],
-    );
+    // Start node joined to `metal` with NO manifest yet: must fail closed by default.
+    let node_args = [
+        "up",
+        "--node",
+        "enforce-node",
+        "--listen",
+        &listen,
+        "--private-mesh",
+        "--channel",
+        "metal",
+        "--secret",
+        SECRET_A,
+    ];
+    let mut node_default = Node::start(dir.path(), &dir.join("node-default.log"), api_port, &node_args);
     until_ok(30, "node API up", || {
         get_json(api_port, "/api/channels").is_some()
     });
 
-    // Legacy channel (no manifest): GET /api/channels reports manifest=null.
     let ch_before = get_json(api_port, "/api/channels").unwrap();
     assert_eq!(ch_before["schema"].as_str(), Some("dialtone.channels.v1"));
     assert!(ch_before["channels"][0]["manifest"].is_null());
@@ -197,7 +192,35 @@ fn manifest_enforces_install_dispatch_and_shell_fail_closed_and_legacy_no_manife
         .unwrap()
         .to_string();
 
-    // Legacy channel allows installing `shell` and calling POST /api/shell, and logs a warning to channel log.
+    let token = api_token(dir.path());
+    let (code_default, body_default) = http(
+        api_port,
+        "POST",
+        "/api/plugins/install",
+        Some(&token),
+        Some(r#"{"name":"shell"}"#),
+    )
+    .unwrap();
+    assert_eq!(
+        code_default, 403,
+        "configured channel without signed manifest must fail closed by default: {body_default}"
+    );
+    assert!(body_default.contains("no signed manifest"), "{body_default}");
+    node_default.stop();
+
+    // Restart with explicit legacy opt-in (DIALTONE_ALLOW_LEGACY_NO_MANIFEST=1):
+    // allows installing `shell` and calling POST /api/shell, and logs a warning to channel log.
+    let _node = Node::start_with_env(
+        dir.path(),
+        &dir.join("node.log"),
+        api_port,
+        &node_args,
+        &[("DIALTONE_ALLOW_LEGACY_NO_MANIFEST", "1")],
+    );
+    until_ok(30, "legacy opt-in node API up", || {
+        get_json(api_port, "/api/channels").is_some()
+    });
+
     let token = api_token(dir.path());
     let inst_ok = post_json(
         api_port,
@@ -205,7 +228,7 @@ fn manifest_enforces_install_dispatch_and_shell_fail_closed_and_legacy_no_manife
         &token,
         r#"{"name":"shell"}"#,
     )
-    .expect("legacy channel should allow install");
+    .expect("legacy opt-in channel should allow install");
     assert_eq!(inst_ok["name"].as_str(), Some("shell"));
 
     let shell_ok = post_json(
@@ -214,7 +237,7 @@ fn manifest_enforces_install_dispatch_and_shell_fail_closed_and_legacy_no_manife
         &token,
         r#"{"request":{"action":"list"}}"#,
     )
-    .expect("legacy channel should allow shell");
+    .expect("legacy opt-in channel should allow shell");
     assert_eq!(shell_ok["kind"].as_str(), Some("listed"));
 
     let log_json = get_json(api_port, &format!("/api/channel/log?channel={cid}")).unwrap();

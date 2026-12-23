@@ -184,6 +184,15 @@ fn cli_dispatches_plugin_with_channel_derived_key_and_hides_raw_secret() {
     let mut cfg = dialtone::mesh::MeshConfig::default();
     let keys = cfg.apply_secret("metal", raw_secret);
     dialtone::mesh::save_mesh_config(&dir.path().join("config.json"), &cfg).unwrap();
+    let admin_key = iroh::SecretKey::generate();
+    let ch_manifest = dialtone::channel_manifest::ChannelManifest::new_signed(
+        &keys.fingerprint(),
+        "metal",
+        &["task".into()],
+        &admin_key,
+    )
+    .unwrap();
+    dialtone::channel_manifest::save_channel_manifest(dir.path(), &ch_manifest).unwrap();
 
     install_mock_plugin(
         dir.path(),

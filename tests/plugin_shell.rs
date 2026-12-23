@@ -315,7 +315,19 @@ fn cli_two_node_channel_remote_shell_replaces_ssh_and_tmux() {
             .unwrap_or(false)
     });
 
-    // Install `shell` plugin on `worker`.
+    // Initialize a signed channel manifest allowing `shell` on `worker`, then install `shell`.
+    run_ok(
+        Some(&work_dir),
+        &[
+            "channel",
+            "manifest",
+            "init",
+            "--allow",
+            "shell",
+            "--listen",
+            &work_listen,
+        ],
+    );
     run_ok(
         Some(&work_dir),
         &["plugin", "install", "shell", "--listen", &work_listen],

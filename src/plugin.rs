@@ -802,6 +802,79 @@ pub struct PluginUpdatePayload<'a> {
 pub type PluginVerifyHook<'a> =
     &'a (dyn Fn(&PluginManifest, Option<&Path>) -> Result<(), String> + Sync);
 
+fn run_plugin_probe(path: &Path, arg: &str, timeout: std::time::Duration) -> Result<(), String> {
+    let mut child = std::process::Command::new(path)
+        .arg(arg)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("spawn {} {arg}: {e}", path.display()))?;
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    return Ok(());
+                }
+                return Err(format!("{} {arg} exited with {status}", path.display()));
+            }
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "{} {arg} timed out after {}s",
+                        path.display(),
+                        timeout.as_secs()
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("wait {} {arg}: {e}", path.display()));
+            }
+        }
+    }
+}
+
+/// Production post-install verification hook for `blob-binary` plugins: runs `--version`
+/// (falling back to `--help`) with a 5-second timeout and rejects any binary that crashes,
+/// hangs, or exits non-zero so `update_installed_plugin_from_bytes` rolls back cleanly.
+pub fn verify_staged_plugin_binary(
+    manifest: &PluginManifest,
+    staged_path: Option<&Path>,
+) -> Result<(), String> {
+    if manifest.kind != "blob-binary" {
+        return Ok(());
+    }
+    let Some(path) = staged_path else {
+        return Err(format!(
+            "plugin '{}' self-test failed: missing staged binary path",
+            manifest.name
+        ));
+    };
+    if !path.is_file() {
+        return Err(format!(
+            "plugin '{}' self-test failed: staged binary {} does not exist",
+            manifest.name,
+            path.display()
+        ));
+    }
+    let timeout = std::time::Duration::from_secs(5);
+    if run_plugin_probe(path, "--version", timeout).is_ok() {
+        return Ok(());
+    }
+    run_plugin_probe(path, "--help", timeout).map_err(|e| {
+        format!(
+            "plugin '{}' self-test failed on --version and --help: {e}",
+            manifest.name
+        )
+    })
+}
+
 /// Atomically update an already-installed plugin from verified `payload` bytes, preserving the
 /// previous plugin manifest (`manifest.prev.json`), previous blob, and previous binary on disk.
 /// If staging, manifest installation, integrity verification, or `verify_hook` fails, the plugin

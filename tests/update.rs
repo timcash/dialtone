@@ -594,13 +594,11 @@ fn a_node_without_a_service_restarts_itself() {
 }
 
 fn fake_plugin_binary(tag: &str) -> Vec<u8> {
-    let mut bytes = if cfg!(windows) {
-        b"MZ\x90\x00\x03\x00\x00\x00".to_vec()
+    if cfg!(windows) {
+        format!("@echo off\r\necho {tag}\r\nexit /b 0\r\n").into_bytes()
     } else {
-        b"\x7fELF\x02\x01\x01\x00".to_vec()
-    };
-    bytes.extend_from_slice(tag.as_bytes());
-    bytes
+        format!("#!/bin/sh\necho \"{tag}\"\nexit 0\n").into_bytes()
+    }
 }
 
 fn seed_plugin_binary(

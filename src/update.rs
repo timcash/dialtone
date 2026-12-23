@@ -374,6 +374,84 @@ pub fn enabled(paths: &Paths) -> bool {
     std::env::var("DIALTONE_AUTO_UPDATE").map_or(true, |v| v.trim() != "0") && paths.managed()
 }
 
+/// Whether a robot cell on this host is currently armed and must not undergo a live binary cutover.
+pub fn is_robot_armed(state_dir: &Path) -> bool {
+    if std::env::var("DIALTONE_ROBOT_ARMED")
+        .ok()
+        .as_deref()
+        .map(str::trim)
+        == Some("1")
+    {
+        return true;
+    }
+    state_dir.join("robot.armed").exists() || state_dir.join("robot-armed.lock").exists()
+}
+
+/// Evaluate whether an active `Trial` must roll back immediately due to repeated restarts
+/// (`starts > MAX_TRIAL_STARTS`) or exceeding wall-clock trial age (`DIALTONE_TRIAL_MAX_AGE_SECS`,
+/// default 600s).
+pub fn check_trial_should_rollback(trial: &Trial, now_unix: u64) -> Option<String> {
+    if trial.starts > MAX_TRIAL_STARTS {
+        return Some(format!(
+            "v{} started {} times without becoming healthy",
+            trial.version, MAX_TRIAL_STARTS
+        ));
+    }
+    let max_age_secs = env_secs("DIALTONE_TRIAL_MAX_AGE_SECS", Duration::from_secs(600)).as_secs();
+    if trial.installed_unix > 0 && now_unix.saturating_sub(trial.installed_unix) > max_age_secs {
+        return Some(format!(
+            "v{} trial exceeded wall-clock max age of {}s without becoming healthy",
+            trial.version, max_age_secs
+        ));
+    }
+    None
+}
+
+fn verify_candidate_binary(path: &Path) -> Result<(), String> {
+    let mut child = std::process::Command::new(path)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("candidate binary pre-cutover self-test spawn failed ({}): {e}", path.display()))?;
+    let timeout = Duration::from_secs(5);
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    return Ok(());
+                }
+                return Err(format!(
+                    "candidate binary pre-cutover self-test failed: {} --version exited with {status}",
+                    path.display()
+                ));
+            }
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "candidate binary pre-cutover self-test timed out after {}s ({})",
+                        timeout.as_secs(),
+                        path.display()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "candidate binary pre-cutover self-test wait failed ({}): {e}",
+                    path.display()
+                ));
+            }
+        }
+    }
+}
+
 /// Called first when a node that owns its state dir starts. Sets the running version, and
 /// for a binary on trial counts the start, rolls back after too many, or starts the watchdog
 /// that keeps or rolls back the binary.
@@ -397,14 +475,8 @@ pub fn on_start(paths: &Paths) {
             trial.starts += 1;
             state.trial = Some(trial.clone());
             let _ = paths.save(&state);
-            if trial.starts > MAX_TRIAL_STARTS {
-                rollback(
-                    paths,
-                    &format!(
-                        "v{} started {} times without becoming healthy",
-                        trial.version, MAX_TRIAL_STARTS
-                    ),
-                );
+            if let Some(why) = check_trial_should_rollback(&trial, crate::now_unix()) {
+                rollback(paths, &why);
             }
             crate::dt_info!(
                 "[update] v{} is on trial (start {} of {MAX_TRIAL_STARTS}); it is kept once it is healthy",
@@ -533,6 +605,9 @@ pub fn install(
     asset: &Asset,
     bytes: &[u8],
 ) -> Result<(), String> {
+    if is_robot_armed(&paths.state_dir) {
+        return Err("refusing core update cutover: robot cell is currently armed".to_string());
+    }
     let sha = sha256_hex(bytes);
     if sha != asset.sha256 || bytes.len() as u64 != asset.size {
         return Err(format!("{} does not match the signed manifest", asset.name));
@@ -544,6 +619,12 @@ pub fn install(
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755))
             .map_err(|e| e.to_string())?;
+    }
+    if test_marker(&new).is_none() {
+        if let Err(err) = verify_candidate_binary(&new) {
+            let _ = std::fs::remove_file(&new);
+            return Err(err);
+        }
     }
     write_signed(&paths.staged_manifest(), signed)?;
     let prev = paths.prev();
@@ -844,6 +925,7 @@ async fn fetch_plugin_from_recorded_repo(
     repo: &str,
     pinned_digest: Option<&str>,
     target_version: &str,
+    release_key: Option<&iroh::PublicKey>,
 ) -> Result<FetchedPlugin, String> {
     let validated_repo = crate::plugin::validate_plugin_repo(repo)?;
     let base = plugin_repo_releases_url(&validated_repo);
@@ -861,9 +943,11 @@ async fn fetch_plugin_from_recorded_repo(
                 .map_err(|_| format!("{validated_repo}: manifest is not UTF-8"))?,
             sig: String::from_utf8_lossy(&s_bytes).trim().to_string(),
         };
-        let manifest = signed
-            .verify()
-            .map_err(|e| format!("{validated_repo}: {e}"))?;
+        let manifest = match release_key {
+            Some(key) => verify_manifest(signed.manifest.as_bytes(), &signed.sig, key),
+            None => signed.verify(),
+        }
+        .map_err(|e| format!("{validated_repo}: {e}"))?;
         let asset = candidates
             .iter()
             .find_map(|c| manifest.asset(c))
@@ -969,7 +1053,7 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn auto_update_plugins_with_key<F, Fut>(
+pub async fn auto_update_plugins_with_key<F, Fut>(
     paths: &Paths,
     blobs: &crate::blob::Blobs,
     plugins_dir: &Path,
@@ -1059,7 +1143,9 @@ where
             continue;
         }
 
-        if !newer(target_version, &current.version) {
+        let has_independent_repo =
+            current.kind != "builtin-protocol" && current.source_repo.is_some();
+        if !has_independent_repo && !newer(target_version, &current.version) {
             crate::dt_info!(
                 "[plugin-update] skip '{name}': already up to date (v{} >= v{target_version})",
                 current.version
@@ -1094,7 +1180,10 @@ where
             }
         } else if let Some(ref rel) = verified_release {
             let candidates = crate::plugin::plugin_asset_candidates(&name).unwrap_or_default();
-            if let Some(asset) = candidates.iter().find_map(|c| rel.asset(c)).cloned() {
+            let core_asset = candidates.iter().find_map(|c| rel.asset(c)).cloned();
+            if let Some(asset) = core_asset
+                .filter(|_| !has_independent_repo || newer(&rel.version, &current.version))
+            {
                 match fetch_asset(rel.clone(), asset.clone()).await {
                     Ok((bytes, source)) => Ok(Some(FetchedPlugin {
                         version: rel.version.clone(),
@@ -1115,6 +1204,7 @@ where
                     repo,
                     policies.pinned_digest(&name).as_deref(),
                     target_version,
+                    release_key,
                 )
                 .await
                 .map(Some)
@@ -1128,6 +1218,7 @@ where
                 repo,
                 policies.pinned_digest(&name).as_deref(),
                 target_version,
+                release_key,
             )
             .await
             .map(Some)
@@ -1330,6 +1421,14 @@ mod tests {
         assert_eq!(asset_name("freebsd", "x86_64"), None);
     }
 
+    fn runnable_stub(tag: &str) -> Vec<u8> {
+        if cfg!(windows) {
+            format!("@echo off\r\necho {tag}\r\nexit /b 0\r\n").into_bytes()
+        } else {
+            format!("#!/bin/sh\necho \"{tag}\"\nexit 0\n").into_bytes()
+        }
+    }
+
     /// install moves the running binary to the B slot and puts the new one on trial; the
     /// A/B files and state are what `on_start` and `rollback` work from.
     #[test]
@@ -1341,14 +1440,15 @@ mod tests {
         std::fs::write(&exe, b"old").unwrap();
         let paths = Paths::new(&dir, &exe);
         assert!(paths.managed());
+        let new_bytes = runnable_stub("dialtone 0.9.0");
         let manifest = Manifest {
             schema: MANIFEST_SCHEMA.into(),
             version: "0.9.0".into(),
             assets: vec![Asset {
                 name: "x".into(),
-                sha256: sha256_hex(b"new"),
+                sha256: sha256_hex(&new_bytes),
                 blake3: String::new(),
-                size: 3,
+                size: new_bytes.len() as u64,
             }],
         };
         let signed = SignedManifest {
@@ -1359,13 +1459,13 @@ mod tests {
             sha256: sha256_hex(b"other"),
             ..manifest.assets[0].clone()
         };
-        assert!(install(&paths, &signed, &manifest, &wrong, b"new").is_err());
-        install(&paths, &signed, &manifest, &manifest.assets[0], b"new").unwrap();
-        assert_eq!(std::fs::read(&exe).unwrap(), b"new");
+        assert!(install(&paths, &signed, &manifest, &wrong, &new_bytes).is_err());
+        install(&paths, &signed, &manifest, &manifest.assets[0], &new_bytes).unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), new_bytes);
         assert_eq!(std::fs::read(paths.prev()).unwrap(), b"old");
         let trial = paths.load().trial.unwrap();
         assert_eq!((trial.version.as_str(), trial.starts), ("0.9.0", 0));
-        assert_eq!(trial.sha256, sha256_hex(b"new"));
+        assert_eq!(trial.sha256, sha256_hex(&new_bytes));
         commit(&paths, &trial).unwrap();
         let state = paths.load();
         assert!(state.trial.is_none());
@@ -1492,9 +1592,9 @@ mod tests {
         let logs_m =
             install_test_binary_plugin(&blobs, &plugins_dir, "logs", "0.6.4", &logs_old, None);
 
-        let main_new = b"new-main-v0.9.0";
+        let main_new = runnable_stub("new-main-v0.9.0");
         let logs_new = fake_executable("logs-v0.9.0");
-        let main_asset = asset_for_bytes("dialtone-test", main_new);
+        let main_asset = asset_for_bytes("dialtone-test", &main_new);
         let logs_asset_name = crate::plugin::plugin_asset_name("logs").unwrap();
         let logs_asset = asset_for_bytes(&logs_asset_name, &logs_new);
         let (signed, manifest) = sign_release_with_assets(
@@ -1504,7 +1604,7 @@ mod tests {
         );
 
         // Install main binary onto trial (NOT yet healthy).
-        install(&paths, &signed, &manifest, &main_asset, main_new).unwrap();
+        install(&paths, &signed, &manifest, &main_asset, &main_new).unwrap();
         assert!(paths.load().trial.is_some());
         assert!(paths.load().pending_plugin_update.is_none());
 

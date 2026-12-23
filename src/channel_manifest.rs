@@ -992,14 +992,37 @@ fn is_configured_channel_id(raw: Option<&str>) -> Option<String> {
 ///   signature for `channel_id`, list `plugin_name` in `allowed_plugins`, and satisfy any
 ///   configured `plugin_constraints`. Any failure returns `Err`.
 /// - When the active channel has no manifest file (legacy channel) or no channel is active:
-///   returns `Ok(PluginPolicyDecision::LegacyNoManifest { .. })` so legacy channels continue to
-///   work while emitting a channel log warning.
+///   configured channel has no signed manifest on disk, it fails closed by default unless
+///   `DIALTONE_ALLOW_LEGACY_NO_MANIFEST=1` is set explicitly for migration.
 pub fn check_plugin_allowed(
     state_dir: &Path,
     channel_id: Option<&str>,
     plugin_name: &str,
     plugin_version: Option<&str>,
     plugin_digest: Option<&str>,
+) -> Result<PluginPolicyDecision, String> {
+    let allow_legacy = std::env::var("DIALTONE_ALLOW_LEGACY_NO_MANIFEST")
+        .ok()
+        .as_deref()
+        .map(str::trim)
+        == Some("1");
+    check_plugin_allowed_inner(
+        state_dir,
+        channel_id,
+        plugin_name,
+        plugin_version,
+        plugin_digest,
+        allow_legacy,
+    )
+}
+
+fn check_plugin_allowed_inner(
+    state_dir: &Path,
+    channel_id: Option<&str>,
+    plugin_name: &str,
+    plugin_version: Option<&str>,
+    plugin_digest: Option<&str>,
+    allow_legacy_no_manifest: bool,
 ) -> Result<PluginPolicyDecision, String> {
     let canonical = validate_plugin_name(plugin_name)?;
     let Some(cid) = is_configured_channel_id(channel_id) else {
@@ -1014,10 +1037,15 @@ pub fn check_plugin_allowed(
     let manifest = match load_channel_manifest(state_dir, &cid) {
         Ok(Some(m)) => m,
         Ok(None) => {
+            if !allow_legacy_no_manifest {
+                return Err(format!(
+                    "refusing plugin '{canonical}': channel '{cid}' has no signed manifest (initialize with 'dialtone channel manifest init' or set DIALTONE_ALLOW_LEGACY_NO_MANIFEST=1 during migration)"
+                ));
+            }
             return Ok(PluginPolicyDecision::LegacyNoManifest {
                 channel_id: Some(cid.clone()),
                 warning: format!(
-                    "legacy channel '{cid}' has no signed manifest; allowing plugin '{canonical}' without manifest enforcement (initialize a manifest with 'dialtone channel manifest init')"
+                    "legacy channel '{cid}' has no signed manifest; allowing plugin '{canonical}' because DIALTONE_ALLOW_LEGACY_NO_MANIFEST=1 is set (initialize a manifest with 'dialtone channel manifest init')"
                 ),
             });
         }
@@ -1500,8 +1528,14 @@ mod tests {
         let cid = "ch-112233445566";
         let admin_key = iroh::SecretKey::generate();
 
-        // Legacy channel (no manifest.json): allowed with warning logged to channel log.
-        let decision = check_plugin_allowed(&dir, Some(cid), "task", None, None).unwrap();
+        // Configured channel without manifest.json fails closed by default.
+        let refused =
+            check_plugin_allowed_inner(&dir, Some(cid), "task", None, None, false).unwrap_err();
+        assert!(refused.contains("no signed manifest"), "{refused}");
+
+        // Explicit legacy migration opt-in allows with warning logged to channel log.
+        let decision =
+            check_plugin_allowed_inner(&dir, Some(cid), "task", None, None, true).unwrap();
         assert!(matches!(
             decision,
             PluginPolicyDecision::LegacyNoManifest { .. }
