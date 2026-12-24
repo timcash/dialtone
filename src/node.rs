@@ -599,8 +599,19 @@ fn build_endpoint_builder_with_proxy(
 
 pub fn advertised_endpoint_addr(addr: &EndpointAddr, config: &IrohTransportConfig) -> EndpointAddr {
     let mut filtered = EndpointAddr::new(addr.id);
-    for relay_url in addr.relay_urls() {
-        filtered = filtered.with_relay_url(relay_url.clone());
+    if config.relay_mode != IrohRelayPolicy::Disabled {
+        let mut has_relay = false;
+        for relay_url in addr.relay_urls() {
+            filtered = filtered.with_relay_url(relay_url.clone());
+            has_relay = true;
+        }
+        if !has_relay {
+            for raw_url in &config.relay_urls {
+                if let Ok(parsed) = raw_url.parse::<iroh::RelayUrl>() {
+                    filtered = filtered.with_relay_url(parsed);
+                }
+            }
+        }
     }
     if config.relay_mode != IrohRelayPolicy::RelayOnly {
         for sock_addr in addr.ip_addrs() {
@@ -611,6 +622,23 @@ pub fn advertised_endpoint_addr(addr: &EndpointAddr, config: &IrohTransportConfi
         }
     }
     filtered
+}
+
+/// Build the advertised `EndpointAddr` for tickets and diagnostics, briefly awaiting
+/// `endpoint.online()` when relays are enabled (`wan_with_relay` / `relay_only`) and no
+/// home relay URL has been observed yet so NAT-traversing blob tickets include the relay URL.
+pub async fn advertised_endpoint_addr_online(
+    endpoint: &Endpoint,
+    config: &IrohTransportConfig,
+    wait: std::time::Duration,
+) -> EndpointAddr {
+    if config.relay_mode != IrohRelayPolicy::Disabled
+        && endpoint.addr().relay_urls().next().is_none()
+        && !wait.is_zero()
+    {
+        let _ = tokio::time::timeout(wait, endpoint.online()).await;
+    }
+    advertised_endpoint_addr(&endpoint.addr(), config)
 }
 
 pub fn build_diagnostics(
@@ -808,5 +836,29 @@ mod tests {
                 .expect("proxy_from_env endpoint should bind with system CA");
             ep_proxy.close().await;
         });
+    }
+
+    #[test]
+    fn advertised_addr_includes_relay_in_wan_with_relay_mode() {
+        let id = SecretKey::generate().public();
+        let ip_only = EndpointAddr::new(id).with_ip_addr("192.168.0.2:54668".parse().unwrap());
+        let mut wan_cfg = IrohTransportConfig::default();
+        wan_cfg.relay_urls = vec!["https://use1-2.relay.n0.iroh.link./".to_string()];
+
+        let adv = advertised_endpoint_addr(&ip_only, &wan_cfg);
+        let relays: Vec<String> = adv.relay_urls().map(|u| u.to_string()).collect();
+        assert_eq!(
+            relays,
+            vec!["https://use1-2.relay.n0.iroh.link./".to_string()]
+        );
+        let diag = build_diagnostics(&wan_cfg, &adv, None, &id.to_string());
+        assert!(diag.ticket_addr_modes.contains(&"relay".to_string()));
+        assert!(diag.ticket_addr_modes.contains(&"direct-ip".to_string()));
+
+        let disabled_cfg = IrohTransportConfig::private_mesh(None);
+        let with_relay =
+            ip_only.with_relay_url("https://use1-2.relay.n0.iroh.link./".parse().unwrap());
+        let adv_disabled = advertised_endpoint_addr(&with_relay, &disabled_cfg);
+        assert_eq!(adv_disabled.relay_urls().count(), 0);
     }
 }

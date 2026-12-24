@@ -169,8 +169,9 @@ pub fn base64_decode(raw: &str) -> Result<Vec<u8>, String> {
 }
 
 use crate::node::{
-    advertised_endpoint_addr, build_diagnostics, build_endpoint_builder, default_secret_key_path,
-    load_or_create_secret_key_at, IrohTransportConfig, IrohTransportDiagnostics,
+    advertised_endpoint_addr_online, build_diagnostics, build_endpoint_builder,
+    default_secret_key_path, load_or_create_secret_key_at, IrohTransportConfig,
+    IrohTransportDiagnostics,
 };
 
 pub async fn collect_node_diagnostics(
@@ -184,7 +185,8 @@ pub async fn collect_node_diagnostics(
         .await
         .map_err(|e| format!("bind iroh endpoint: {e}"))?;
     let node_id = endpoint.id().to_string();
-    let advertised = advertised_endpoint_addr(&endpoint.addr(), config);
+    let advertised =
+        advertised_endpoint_addr_online(&endpoint, config, std::time::Duration::from_secs(3)).await;
     let diagnostics = build_diagnostics(config, &advertised, Some(&key_path), &node_id);
     endpoint.close().await;
     Ok(diagnostics)

@@ -648,16 +648,18 @@ impl Blobs {
     }
 }
 
+const BLOB_TICKET_URI_PREFIX: &str = concat!("iroh-blobs://", "ticket/");
+
 /// Format a native `iroh-blobs` ticket URI with its canonical SHA-256 verification anchor.
 pub fn format_blob_ticket_uri(ticket: &BlobTicket, digest: &str) -> String {
-    format!("iroh-blobs://ticket/{}#{}", ticket, digest)
+    format!("{BLOB_TICKET_URI_PREFIX}{ticket}#{digest}")
 }
 
 pub fn parse_blob_ticket_uri(uri: &str) -> Result<(BlobTicket, String), String> {
     let rest = uri
         .trim()
-        .strip_prefix("iroh-blobs://ticket/")
-        .ok_or_else(|| format!("URI {uri:?} does not start with iroh-blobs://ticket/"))?;
+        .strip_prefix(BLOB_TICKET_URI_PREFIX)
+        .ok_or_else(|| format!("URI {uri:?} does not start with {BLOB_TICKET_URI_PREFIX}"))?;
     let (ticket_str, digest_str) = rest
         .split_once('#')
         .ok_or_else(|| format!("URI {uri:?} missing #sha256:<digest> fragment"))?;
@@ -769,6 +771,20 @@ impl Store {
         block_on(self.runtime_handle.spawn(fut)).map_err(|_| "blob task panicked".to_string())?
     }
 
+    fn ticket_addr(&self) -> iroh::EndpointAddr {
+        let ep = self.endpoint.clone();
+        let cfg = self.transport_config.clone();
+        self.run(async move {
+            Ok(
+                crate::node::advertised_endpoint_addr_online(&ep, &cfg, Duration::from_secs(3))
+                    .await,
+            )
+        })
+        .unwrap_or_else(|_| {
+            crate::node::advertised_endpoint_addr(&self.endpoint.addr(), &self.transport_config)
+        })
+    }
+
     /// Add `bytes` to the store and return a ticket other nodes can pull it with.
     pub fn share_blob(
         &self,
@@ -776,8 +792,7 @@ impl Store {
         expected_digest: Option<&str>,
     ) -> Result<SharedBlobTicketReport, String> {
         let (digest, hash) = block_on(self.blobs.put(bytes, expected_digest))?;
-        let addr =
-            crate::node::advertised_endpoint_addr(&self.endpoint.addr(), &self.transport_config);
+        let addr = self.ticket_addr();
         let ticket = BlobTicket::new(addr, hash, iroh_blobs::BlobFormat::Raw);
         Ok(SharedBlobTicketReport {
             status: "shared".to_string(),
@@ -796,8 +811,7 @@ impl Store {
         expected_digest: Option<&str>,
     ) -> Result<SharedBlobTicketReport, String> {
         let (digest, hash, size) = block_on(self.blobs.put_file(path, expected_digest))?;
-        let addr =
-            crate::node::advertised_endpoint_addr(&self.endpoint.addr(), &self.transport_config);
+        let addr = self.ticket_addr();
         let ticket = BlobTicket::new(addr, hash, iroh_blobs::BlobFormat::Raw);
         Ok(SharedBlobTicketReport {
             status: "shared".to_string(),
