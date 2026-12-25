@@ -1722,6 +1722,539 @@ impl Drop for ManagedPluginManager {
     }
 }
 
+pub const PLUGIN_ROLLOUT_SCHEMA: &str = "dialtone.plugin.rollout.v1";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PluginSlot {
+    A,
+    B,
+}
+
+impl PluginSlot {
+    pub fn other(self) -> Self {
+        match self {
+            PluginSlot::A => PluginSlot::B,
+            PluginSlot::B => PluginSlot::A,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PluginSlot::A => "slot-a",
+            PluginSlot::B => "slot-b",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginRolloutState {
+    pub schema: String,
+    pub plugin: String,
+    pub active_slot: PluginSlot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_slot: Option<PluginSlot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_digest: Option<String>,
+    #[serde(default)]
+    pub bad_digests: Vec<String>,
+    pub last_rollout_unix: u64,
+    #[serde(default)]
+    pub last_outcome: String,
+}
+
+impl PluginRolloutState {
+    pub fn new(plugin: &str) -> Self {
+        Self {
+            schema: PLUGIN_ROLLOUT_SCHEMA.to_string(),
+            plugin: plugin.to_string(),
+            active_slot: PluginSlot::A,
+            active_digest: None,
+            active_version: None,
+            previous_slot: None,
+            previous_digest: None,
+            bad_digests: Vec::new(),
+            last_rollout_unix: 0,
+            last_outcome: "init".to_string(),
+        }
+    }
+
+    pub fn record_bad_digest(&mut self, digest: &str) {
+        if !self.bad_digests.iter().any(|d| d == digest) {
+            self.bad_digests.push(digest.to_string());
+            if self.bad_digests.len() > 32 {
+                let drop_n = self.bad_digests.len() - 32;
+                self.bad_digests.drain(..drop_n);
+            }
+        }
+    }
+}
+
+pub fn rollout_state_path(plugins_dir: &Path, name: &str) -> PathBuf {
+    plugins_dir.join(name).join("rollout.json")
+}
+
+pub fn slot_binary_path(plugins_dir: &Path, name: &str, slot: PluginSlot) -> PathBuf {
+    let ext = if cfg!(windows) { ".exe" } else { "" };
+    plugins_dir
+        .join(name)
+        .join("slots")
+        .join(slot.as_str())
+        .join(format!("dialtone-{name}{ext}"))
+}
+
+pub fn load_rollout_state(plugins_dir: &Path, name: &str) -> PluginRolloutState {
+    let canonical = validate_plugin_name(name).unwrap_or_else(|_| name.to_string());
+    let path = rollout_state_path(plugins_dir, &canonical);
+    fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<PluginRolloutState>(&raw).ok())
+        .filter(|s| s.schema == PLUGIN_ROLLOUT_SCHEMA && s.plugin == canonical)
+        .unwrap_or_else(|| PluginRolloutState::new(&canonical))
+}
+
+pub fn save_rollout_state(plugins_dir: &Path, state: &PluginRolloutState) -> Result<(), String> {
+    let path = rollout_state_path(plugins_dir, &state.plugin);
+    let dir = path
+        .parent()
+        .ok_or_else(|| format!("invalid rollout state path {}", path.display()))?;
+    fs::create_dir_all(dir).map_err(|e| format!("create rollout dir {}: {e}", dir.display()))?;
+    let body =
+        serde_json::to_vec_pretty(state).map_err(|e| format!("serialize rollout state: {e}"))?;
+    let tmp = dir.join(format!("rollout.json.tmp.{}", std::process::id()));
+    fs::write(&tmp, body).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    fs::rename(&tmp, &path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("install rollout state {}: {e}", path.display())
+    })
+}
+
+#[derive(Clone, Debug)]
+pub struct PluginRolloutOptions {
+    pub version: String,
+    pub bytes: Vec<u8>,
+    pub expected_sha256: Option<String>,
+    pub expected_blake3: Option<String>,
+    pub source_repo: Option<String>,
+    pub offline_args: Vec<String>,
+    pub canary_args: Vec<String>,
+    pub canary_http_paths: Vec<String>,
+    pub canary_timeout_secs: u64,
+    pub force: bool,
+}
+
+impl PluginRolloutOptions {
+    pub fn from_file(version: impl Into<String>, path: &Path) -> Result<Self, String> {
+        let bytes =
+            fs::read(path).map_err(|e| format!("read plugin candidate {}: {e}", path.display()))?;
+        Ok(Self {
+            version: version.into(),
+            bytes,
+            expected_sha256: None,
+            expected_blake3: None,
+            source_repo: None,
+            offline_args: Vec::new(),
+            canary_args: Vec::new(),
+            canary_http_paths: Vec::new(),
+            canary_timeout_secs: 10,
+            force: false,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginRolloutReport {
+    pub ok: bool,
+    pub plugin: String,
+    pub version: String,
+    pub active_slot: PluginSlot,
+    pub previous_slot: Option<PluginSlot>,
+    pub staged_path: String,
+    pub blob_digest: String,
+    pub blake3_hash: String,
+    pub offline_test_passed: bool,
+    pub canary_probes_passed: usize,
+    pub rolled_back: bool,
+    pub elapsed_ms: u64,
+}
+
+fn run_plugin_args_probe(
+    path: &Path,
+    args: &[String],
+    timeout: std::time::Duration,
+) -> Result<(), String> {
+    let mut child = Command::new(path)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn {} {:?}: {e}", path.display(), args))?;
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    return Ok(());
+                }
+                let out = child.wait_with_output().ok();
+                let detail = out
+                    .map(|o| {
+                        let se = String::from_utf8_lossy(&o.stderr);
+                        let so = String::from_utf8_lossy(&o.stdout);
+                        format!("{se}{so}")
+                    })
+                    .unwrap_or_default();
+                let trimmed = detail.trim();
+                return Err(format!(
+                    "{} {:?} exited with {status}{}",
+                    path.display(),
+                    args,
+                    if trimmed.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}", &trimmed[..trimmed.len().min(300)])
+                    }
+                ));
+            }
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "{} {:?} timed out after {}s",
+                        path.display(),
+                        args,
+                        timeout.as_secs()
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("wait {} {:?}: {e}", path.display(), args));
+            }
+        }
+    }
+}
+
+fn probe_loopback_http_200(port: u16, path: &str) -> Result<(), String> {
+    use std::io::Write;
+    let addr = format!("127.0.0.1:{port}");
+    let mut stream = std::net::TcpStream::connect_timeout(
+        &addr.parse().map_err(|e| format!("addr {addr}: {e}"))?,
+        std::time::Duration::from_millis(500),
+    )
+    .map_err(|e| format!("connect {addr}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+    let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("write GET {path}: {e}"))?;
+    let mut buf = [0u8; 256];
+    let n = stream
+        .read(&mut buf)
+        .map_err(|e| format!("read GET {path}: {e}"))?;
+    let header = String::from_utf8_lossy(&buf[..n]);
+    let status_line = header.lines().next().unwrap_or("");
+    if status_line.contains(" 200 ") || status_line.ends_with(" 200") {
+        Ok(())
+    } else {
+        Err(format!("GET {path} returned '{status_line}'"))
+    }
+}
+
+fn run_loopback_http_canary(
+    bin_path: &Path,
+    canary_args: &[String],
+    http_paths: &[String],
+    timeout_secs: u64,
+) -> Result<usize, String> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("bind ephemeral canary port: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("canary local_addr: {e}"))?
+        .port();
+    drop(listener);
+
+    let expanded_args: Vec<String> = canary_args
+        .iter()
+        .map(|a| a.replace("{port}", &port.to_string()))
+        .collect();
+    let mut child = Command::new(bin_path)
+        .args(&expanded_args)
+        .env("DIALTONE_CANARY_PORT", port.to_string())
+        .env("PORT", port.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| {
+            format!(
+                "spawn canary {} {:?}: {e}",
+                bin_path.display(),
+                expanded_args
+            )
+        })?;
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs.max(2));
+    let mut last_err = "canary never became ready".to_string();
+    let mut passed_all = false;
+    while std::time::Instant::now() < deadline {
+        if let Ok(Some(status)) = child.try_wait() {
+            last_err = format!("canary exited prematurely with {status}");
+            break;
+        }
+        let mut ok_count = 0usize;
+        let mut step_err: Option<String> = None;
+        for p in http_paths {
+            match probe_loopback_http_200(port, p) {
+                Ok(()) => ok_count += 1,
+                Err(e) => {
+                    step_err = Some(e);
+                    break;
+                }
+            }
+        }
+        if ok_count == http_paths.len() {
+            passed_all = true;
+            break;
+        }
+        if let Some(e) = step_err {
+            last_err = e;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+    if passed_all {
+        Ok(http_paths.len())
+    } else {
+        Err(format!(
+            "slot canary probe failed on 127.0.0.1:{port}: {last_err}"
+        ))
+    }
+}
+
+/// Zero-downtime A/B slot rollout for a standalone `blob-binary` plugin.
+///
+/// 1. Safety interlock: refuses rollout when `state_dir` indicates an armed robot.
+/// 2. Stages candidate into the INACTIVE slot (`slot-a` / `slot-b`) while active slot stays live.
+/// 3. Runs pre-cutover checks (`--version`/`--help`, optional offline self-test, optional loopback
+///    HTTP canary) against the inactive slot binary. On any failure, marks the digest bad in
+///    `rollout.json`, cleans up the inactive slot, and leaves the active slot untouched.
+/// 4. Atomically cuts over `manifest.json` (preserving `manifest.prev.json` for instant rollback)
+///    and updates `rollout.json` to flip active/previous slots.
+/// 5. Runs optional `post_cutover_hook`; if it fails, automatically rolls back `manifest.json` and
+///    `rollout.json` to the previous slot and marks the candidate digest bad.
+pub fn rollout_plugin_ab(
+    blobs: &Blobs,
+    state_dir: &Path,
+    plugins_dir: &Path,
+    name: &str,
+    opts: &PluginRolloutOptions,
+    post_cutover_hook: Option<PluginVerifyHook<'_>>,
+) -> Result<PluginRolloutReport, String> {
+    let started = std::time::Instant::now();
+    let canonical = validate_plugin_name(name)?;
+    if crate::update::is_robot_armed(state_dir) {
+        return Err(format!(
+            "refused A/B rollout for '{canonical}': robot drives are armed (safety interlock)"
+        ));
+    }
+    if opts.bytes.is_empty() || opts.bytes.len() > MAX_PLUGIN_BYTES {
+        return Err(format!(
+            "plugin '{canonical}' candidate size {} bytes is out of bounds (1..={MAX_PLUGIN_BYTES})",
+            opts.bytes.len()
+        ));
+    }
+    let observed_digest = digest_of(&opts.bytes);
+    if let Some(ref exp) = opts.expected_sha256 {
+        let norm = normalize_digest(exp)?;
+        if observed_digest != norm {
+            return Err(format!(
+                "plugin '{canonical}' SHA-256 mismatch: expected {norm}, got {observed_digest}"
+            ));
+        }
+    }
+    let observed_blake3 = iroh_blobs::Hash::new(&opts.bytes).to_hex().to_string();
+    if let Some(ref exp_b3) = opts.expected_blake3 {
+        let clean = exp_b3.trim().to_ascii_lowercase();
+        if !clean.is_empty() && observed_blake3 != clean {
+            return Err(format!(
+                "plugin '{canonical}' BLAKE3 mismatch: expected {clean}, got {observed_blake3}"
+            ));
+        }
+    }
+
+    let mut state = load_rollout_state(plugins_dir, &canonical);
+    if !opts.force && state.bad_digests.iter().any(|d| d == &observed_digest) {
+        return Err(format!(
+            "plugin '{canonical}' candidate {observed_digest} is marked bad in rollout.json (pass --force to retry)"
+        ));
+    }
+
+    let current_manifest = load_plugin_manifest(plugins_dir, &canonical).ok();
+    let target_slot = if current_manifest.is_some() {
+        state.active_slot.other()
+    } else {
+        PluginSlot::A
+    };
+    let slot_bin = slot_binary_path(plugins_dir, &canonical, target_slot);
+    if let Some(parent) = slot_bin.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("create slot dir {}: {e}", parent.display()))?;
+    }
+    let tmp_slot = slot_bin.with_extension(format!("tmp.{}", std::process::id()));
+    fs::write(&tmp_slot, &opts.bytes)
+        .map_err(|e| format!("write inactive slot binary {}: {e}", tmp_slot.display()))?;
+    finalize_staged_binary(&tmp_slot, &slot_bin)?;
+
+    // Pre-cutover checks run strictly on the inactive slot while the active slot stays live.
+    let probe_manifest = PluginManifest {
+        schema: PLUGIN_MANIFEST_SCHEMA.to_string(),
+        name: canonical.clone(),
+        version: opts.version.trim().to_string(),
+        kind: "blob-binary".to_string(),
+        description: String::new(),
+        protocols: Vec::new(),
+        blob_digest: observed_digest.clone(),
+        blake3_hash: observed_blake3.clone(),
+        bytes: opts.bytes.len() as u64,
+        entrypoint: None,
+        ticket_uri: None,
+        source_repo: opts.source_repo.clone(),
+        installed_at_unix: now_unix(),
+    };
+
+    let mut offline_passed = false;
+    let mut canary_probes_passed = 0usize;
+    let pre_check: Result<(), String> = (|| {
+        verify_staged_plugin_binary(&probe_manifest, Some(&slot_bin))?;
+        if !opts.offline_args.is_empty() {
+            let timeout = std::time::Duration::from_secs(opts.canary_timeout_secs.max(5));
+            run_plugin_args_probe(&slot_bin, &opts.offline_args, timeout)?;
+            offline_passed = true;
+        }
+        if !opts.canary_http_paths.is_empty() {
+            canary_probes_passed = run_loopback_http_canary(
+                &slot_bin,
+                &opts.canary_args,
+                &opts.canary_http_paths,
+                opts.canary_timeout_secs,
+            )?;
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = pre_check {
+        let _ = fs::remove_file(&slot_bin);
+        state.record_bad_digest(&observed_digest);
+        state.last_rollout_unix = now_unix();
+        state.last_outcome = format!("rejected_pre_cutover: {err}");
+        let _ = save_rollout_state(plugins_dir, &state);
+        return Err(format!(
+            "pre-cutover {} check failed for '{canonical}' (active slot {} untouched): {err}",
+            target_slot.as_str(),
+            state.active_slot.as_str()
+        ));
+    }
+
+    // Atomic cutover into manifest.json (preserving manifest.prev.json if updating).
+    let prev_slot_before = current_manifest.as_ref().map(|_| state.active_slot);
+    let prev_digest_before = current_manifest
+        .as_ref()
+        .map(|m| m.blob_digest.clone())
+        .or_else(|| state.active_digest.clone());
+
+    let cutover_res: Result<PluginManifest, String> = if let Some(ref current) = current_manifest {
+        let payload = PluginUpdatePayload {
+            target_version: opts.version.trim(),
+            bytes: &opts.bytes,
+            expected_sha256: Some(&observed_digest),
+            expected_blake3: Some(&observed_blake3),
+            expected_size: Some(opts.bytes.len() as u64),
+            source_repo: opts.source_repo.clone(),
+        };
+        update_installed_plugin_from_bytes(blobs, plugins_dir, current, &payload, post_cutover_hook)
+    } else {
+        let installed = install_plugin_from_bytes(
+            blobs,
+            plugins_dir,
+            &canonical,
+            "blob-binary",
+            &format!("Standalone blob-backed Dialtone plugin binary '{canonical}'"),
+            Vec::new(),
+            &opts.bytes,
+            None,
+        )?;
+        let mut updated = installed;
+        updated.version = opts.version.trim().to_string();
+        updated.source_repo = opts.source_repo.clone();
+        let short_hex = updated
+            .blob_digest
+            .strip_prefix("sha256:")
+            .unwrap_or(&updated.blob_digest);
+        let short = &short_hex[..short_hex.len().min(12)];
+        let ext = if cfg!(windows) { ".exe" } else { "" };
+        updated.entrypoint = Some(format!("bin/dialtone-{canonical}-{short}{ext}"));
+        write_manifest(plugins_dir, &updated)?;
+        if let Some(hook) = post_cutover_hook {
+            if let Err(err) = hook(&updated, Some(&slot_bin)) {
+                let _ = remove_installed_plugin(plugins_dir, &canonical);
+                return Err(err);
+            }
+        }
+        Ok(updated)
+    };
+
+    match cutover_res {
+        Ok(new_manifest) => {
+            state.previous_slot = prev_slot_before;
+            state.previous_digest = prev_digest_before;
+            state.active_slot = target_slot;
+            state.active_digest = Some(new_manifest.blob_digest.clone());
+            state.active_version = Some(new_manifest.version.clone());
+            state.last_rollout_unix = now_unix();
+            state.last_outcome = format!("promoted_{}", target_slot.as_str());
+            save_rollout_state(plugins_dir, &state)?;
+            Ok(PluginRolloutReport {
+                ok: true,
+                plugin: canonical,
+                version: new_manifest.version,
+                active_slot: target_slot,
+                previous_slot: prev_slot_before,
+                staged_path: slot_bin.display().to_string(),
+                blob_digest: new_manifest.blob_digest,
+                blake3_hash: new_manifest.blake3_hash,
+                offline_test_passed: offline_passed,
+                canary_probes_passed,
+                rolled_back: false,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            })
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&slot_bin);
+            state.record_bad_digest(&observed_digest);
+            state.last_rollout_unix = now_unix();
+            state.last_outcome = format!("rolled_back_post_cutover: {err}");
+            let _ = save_rollout_state(plugins_dir, &state);
+            Err(format!(
+                "post-cutover check failed for '{canonical}' (automatically rolled back to {}): {err}",
+                state.active_slot.as_str()
+            ))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2304,5 +2837,137 @@ mod tests {
             err.contains("GET http://127.0.0.1:"),
             "expected HTTP transport error (proving client built cleanly), got: {err}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ab_rollout_stages_inactive_slot_promotes_rejects_bad_and_rolls_back() {
+        let root = std::env::temp_dir().join(format!(
+            "dialtone-ab-rollout-test-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let state_dir = root.join("state");
+        let store_dir = state_dir.join("store");
+        let plugins_dir = plugins_dir_for_store(&store_dir);
+        fs::create_dir_all(&state_dir).unwrap();
+        let blobs = futures_lite::future::block_on(Blobs::open(&store_dir)).unwrap();
+
+        let good_v1 = b"#!/bin/sh\nif [ \"$1\" = \"test\" ]; then echo '{\"ok\":true}'; exit 0; fi\necho 'v1.0.0'\nexit 0\n".to_vec();
+        let good_v2 = b"#!/bin/sh\nif [ \"$1\" = \"test\" ]; then echo '{\"ok\":true}'; exit 0; fi\necho 'v2.0.0'\nexit 0\n".to_vec();
+        let bad_offline = b"#!/bin/sh\nif [ \"$1\" = \"test\" ]; then echo 'offline fail' >&2; exit 2; fi\necho 'v2.1.0-bad'\nexit 0\n".to_vec();
+        let good_v3 = b"#!/bin/sh\nif [ \"$1\" = \"test\" ]; then echo '{\"ok\":true}'; exit 0; fi\necho 'v3.0.0'\nexit 0\n".to_vec();
+
+        // 1. Initial rollout installs into slot-a.
+        let mut opts1 = PluginRolloutOptions {
+            version: "1.0.0".to_string(),
+            bytes: good_v1.clone(),
+            expected_sha256: None,
+            expected_blake3: None,
+            source_repo: Some("robot-chat".to_string()),
+            offline_args: vec!["test".to_string(), "--offline".to_string()],
+            canary_args: Vec::new(),
+            canary_http_paths: Vec::new(),
+            canary_timeout_secs: 5,
+            force: false,
+        };
+        let r1 = rollout_plugin_ab(&blobs, &state_dir, &plugins_dir, "robot-chat", &opts1, None)
+            .expect("v1 rollout should succeed");
+        assert_eq!(r1.active_slot, PluginSlot::A);
+        assert!(r1.offline_test_passed);
+        assert_eq!(r1.version, "1.0.0");
+
+        // 2. Armed robot safety interlock blocks rollout completely.
+        fs::write(state_dir.join("robot.armed"), "1").unwrap();
+        opts1.version = "2.0.0".to_string();
+        opts1.bytes = good_v2.clone();
+        let armed_err =
+            rollout_plugin_ab(&blobs, &state_dir, &plugins_dir, "robot-chat", &opts1, None)
+                .expect_err("armed robot must block rollout");
+        assert!(armed_err.contains("safety interlock"), "got: {armed_err}");
+        let _ = fs::remove_file(state_dir.join("robot.armed"));
+
+        // 3. Second good rollout flips from slot-a to slot-b while preserving manifest.prev.json.
+        let r2 = rollout_plugin_ab(&blobs, &state_dir, &plugins_dir, "robot-chat", &opts1, None)
+            .expect("v2 rollout should flip to slot-b");
+        assert_eq!(r2.active_slot, PluginSlot::B);
+        assert_eq!(r2.previous_slot, Some(PluginSlot::A));
+        assert_eq!(
+            load_plugin_manifest(&plugins_dir, "robot-chat")
+                .unwrap()
+                .version,
+            "2.0.0"
+        );
+
+        // 4. Candidate failing pre-cutover offline self-test is rejected, recorded in bad_digests,
+        // and leaves active slot-b (v2.0.0) untouched!
+        let mut opts_bad = opts1.clone();
+        opts_bad.version = "2.1.0".to_string();
+        opts_bad.bytes = bad_offline.clone();
+        let bad_err = rollout_plugin_ab(
+            &blobs,
+            &state_dir,
+            &plugins_dir,
+            "robot-chat",
+            &opts_bad,
+            None,
+        )
+        .expect_err("failing offline test must abort before cutover");
+        assert!(
+            bad_err.contains("pre-cutover slot-a check failed"),
+            "got: {bad_err}"
+        );
+        assert_eq!(
+            load_plugin_manifest(&plugins_dir, "robot-chat")
+                .unwrap()
+                .version,
+            "2.0.0"
+        );
+        // Retrying same bad digest without --force is immediately refused.
+        let repeat_err = rollout_plugin_ab(
+            &blobs,
+            &state_dir,
+            &plugins_dir,
+            "robot-chat",
+            &opts_bad,
+            None,
+        )
+        .expect_err("known bad digest must be skipped without --force");
+        assert!(repeat_err.contains("marked bad"), "got: {repeat_err}");
+
+        // 5. Post-cutover failure automatically rolls back manifest.json to v2.0.0 on slot-b.
+        let mut opts3 = opts1.clone();
+        opts3.version = "3.0.0".to_string();
+        opts3.bytes = good_v3;
+        let fail_hook = |_m: &PluginManifest, _p: Option<&Path>| -> Result<(), String> {
+            Err("live /api/health returned 503".to_string())
+        };
+        let post_err = rollout_plugin_ab(
+            &blobs,
+            &state_dir,
+            &plugins_dir,
+            "robot-chat",
+            &opts3,
+            Some(&fail_hook),
+        )
+        .expect_err("post-cutover failure must trigger auto-rollback");
+        assert!(
+            post_err.contains("automatically rolled back"),
+            "got: {post_err}"
+        );
+        assert_eq!(
+            load_plugin_manifest(&plugins_dir, "robot-chat")
+                .unwrap()
+                .version,
+            "2.0.0"
+        );
+        assert_eq!(
+            load_rollout_state(&plugins_dir, "robot-chat").active_slot,
+            PluginSlot::B
+        );
+
+        blobs.close_blocking();
+        let _ = fs::remove_dir_all(&root);
     }
 }

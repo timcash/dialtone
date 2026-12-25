@@ -593,6 +593,9 @@ async fn paths_actor(
                 });
             }
         }
+        let direct_count = direct_map.values().filter(|&&d| d).count() as u64;
+        dialtone::update::DIRECT_NEIGHBORS
+            .store(direct_count, std::sync::atomic::Ordering::Relaxed);
         rtt_tx.send_replace(rtt);
         direct_tx.send_replace(direct_map);
     }
@@ -1171,21 +1174,103 @@ async fn consider_release(
     Ok(())
 }
 
-fn same_platform_providers(ctx: &Ctx, version: &str) -> Vec<EndpointId> {
-    let own = ctx.node_id.clone();
-    ctx.with_state(|st| {
-        st.nodes
-            .iter()
-            .filter(|n| {
-                n.node_id != own
-                    && n.version == version
-                    && n.os == std::env::consts::OS
-                    && n.arch == std::env::consts::ARCH
+#[derive(Clone, Debug, PartialEq)]
+struct ProviderCandidate {
+    endpoint_id: EndpointId,
+    same_lan: bool,
+    direct_route: bool,
+    rtt_p50_ms: f64,
+    same_platform: bool,
+}
+
+fn rank_blob_providers(mut candidates: Vec<ProviderCandidate>) -> Vec<EndpointId> {
+    candidates.sort_by(|a, b| {
+        b.same_lan
+            .cmp(&a.same_lan)
+            .then_with(|| b.direct_route.cmp(&a.direct_route))
+            .then_with(|| {
+                a.rtt_p50_ms
+                    .partial_cmp(&b.rtt_p50_ms)
+                    .unwrap_or(std::cmp::Ordering::Equal)
             })
-            .filter_map(|n| n.node_id.parse().ok())
-            .collect()
-    })
-    .unwrap_or_default()
+            .then_with(|| b.same_platform.cmp(&a.same_platform))
+            .then_with(|| a.endpoint_id.cmp(&b.endpoint_id))
+    });
+    let mut seen = std::collections::HashSet::new();
+    candidates
+        .into_iter()
+        .filter(|c| seen.insert(c.endpoint_id))
+        .map(|c| c.endpoint_id)
+        .collect()
+}
+
+fn same_platform_providers(ctx: &Ctx, version: &str) -> Vec<EndpointId> {
+    same_platform_or_lan_seed_providers(ctx, version, &[])
+}
+
+fn same_platform_or_lan_seed_providers(
+    ctx: &Ctx,
+    version: &str,
+    explicit_seed_nodes: &[String],
+) -> Vec<EndpointId> {
+    let own = ctx.node_id.clone();
+    let local_ipv4 = detect_non_tailnet_ipv4();
+    let candidates = ctx
+        .with_state(|st| {
+            st.nodes
+                .iter()
+                .filter_map(|n| {
+                    if n.node_id == own {
+                        return None;
+                    }
+                    let same_platform = n.version == version
+                        && n.os == std::env::consts::OS
+                        && n.arch == std::env::consts::ARCH;
+                    let is_explicit_seed = explicit_seed_nodes
+                        .iter()
+                        .any(|s| s == &n.node_id || s == &n.node);
+                    if !same_platform && !is_explicit_seed {
+                        return None;
+                    }
+                    let endpoint_id = n.node_id.parse::<EndpointId>().ok()?;
+                    let direct_route = n
+                        .route_metrics
+                        .as_ref()
+                        .is_some_and(|m| m.route == "direct");
+                    let rtt_p50_ms = n
+                        .route_metrics
+                        .as_ref()
+                        .map(|m| m.p50_rtt_ms)
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .unwrap_or(if direct_route { 25.0 } else { 250.0 });
+                    let addr_on_same_lan = |raw: &str| -> bool {
+                        let clean = raw.strip_prefix("direct-ip:").unwrap_or(raw).trim();
+                        let ip = clean
+                            .parse::<std::net::SocketAddr>()
+                            .map(|s| s.ip())
+                            .or_else(|_| clean.parse::<std::net::IpAddr>());
+                        match (local_ipv4, ip) {
+                            (Some(loc), Ok(std::net::IpAddr::V4(v4))) => same_lan_subnet(loc, v4),
+                            _ => false,
+                        }
+                    };
+                    let same_lan = n.observed_remote_addrs.iter().any(|a| addr_on_same_lan(a))
+                        || n.iroh_transport
+                            .advertised_ip_addrs
+                            .iter()
+                            .any(|a| addr_on_same_lan(a));
+                    Some(ProviderCandidate {
+                        endpoint_id,
+                        same_lan,
+                        direct_route,
+                        rtt_p50_ms,
+                        same_platform,
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    rank_blob_providers(candidates)
 }
 
 /// The release binary from peers' stores, by its BLAKE3 hash, checked against its SHA-256.
@@ -3116,5 +3201,80 @@ impl Mesh {
         if joined == Some(true) {
             self.new_node_seen = true;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_endpoint_id(seed: u8) -> EndpointId {
+        iroh::SecretKey::from_bytes(&[seed; 32]).public()
+    }
+
+    #[test]
+    fn rank_blob_providers_prefers_same_lan_direct_then_rtt_and_cross_arch_lan_seeder() {
+        let lan_cross_arch_fast = test_endpoint_id(1);
+        let lan_same_arch_slower = test_endpoint_id(2);
+        let wan_direct_fast = test_endpoint_id(3);
+        let wan_direct_slow = test_endpoint_id(4);
+        let wan_relay = test_endpoint_id(5);
+
+        let ranked = rank_blob_providers(vec![
+            ProviderCandidate {
+                endpoint_id: wan_relay,
+                same_lan: false,
+                direct_route: false,
+                rtt_p50_ms: 42.0,
+                same_platform: true,
+            },
+            ProviderCandidate {
+                endpoint_id: wan_direct_slow,
+                same_lan: false,
+                direct_route: true,
+                rtt_p50_ms: 85.0,
+                same_platform: true,
+            },
+            ProviderCandidate {
+                endpoint_id: wan_direct_fast,
+                same_lan: false,
+                direct_route: true,
+                rtt_p50_ms: 19.0,
+                same_platform: true,
+            },
+            ProviderCandidate {
+                endpoint_id: lan_same_arch_slower,
+                same_lan: true,
+                direct_route: true,
+                rtt_p50_ms: 1.8,
+                same_platform: true,
+            },
+            ProviderCandidate {
+                endpoint_id: lan_cross_arch_fast,
+                same_lan: true,
+                direct_route: true,
+                rtt_p50_ms: 0.6,
+                same_platform: false,
+            },
+            // Duplicate candidate should be deduplicated keeping best rank.
+            ProviderCandidate {
+                endpoint_id: lan_cross_arch_fast,
+                same_lan: false,
+                direct_route: false,
+                rtt_p50_ms: 200.0,
+                same_platform: false,
+            },
+        ]);
+
+        assert_eq!(
+            ranked,
+            vec![
+                lan_cross_arch_fast,
+                lan_same_arch_slower,
+                wan_direct_fast,
+                wan_direct_slow,
+                wan_relay,
+            ]
+        );
     }
 }

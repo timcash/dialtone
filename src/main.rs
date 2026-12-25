@@ -2698,8 +2698,81 @@ async fn main() {
                     }
                     Ok(())
                 }
+                "rollout" => {
+                    let name = opts
+                        .plugin_name
+                        .as_deref()
+                        .ok_or("usage: dialtone plugin rollout <plugin> --file <path> [--force] [--json]")?;
+                    let file_path = opts
+                        .plugin_file
+                        .as_deref()
+                        .ok_or("usage: dialtone plugin rollout <plugin> --file <path> [--force] [--json]")?;
+                    let state_dir = dialtone::mesh::default_state_dir();
+                    let store_dir = default_store_dir();
+                    let plugins_dir = dialtone::plugin::plugins_dir_for_store(&store_dir);
+                    let mut rollout_opts = dialtone::plugin::PluginRolloutOptions::from_file(
+                        env!("CARGO_PKG_VERSION"),
+                        std::path::Path::new(file_path),
+                    )?;
+                    rollout_opts.source_repo = opts.plugin_repo.clone();
+                    rollout_opts.offline_args = vec![
+                        "test".to_string(),
+                        "--offline".to_string(),
+                        "--json".to_string(),
+                    ];
+                    rollout_opts.force = opts.force;
+                    let blobs = Blobs::open(&store_dir).await?;
+                    let report = dialtone::plugin::rollout_plugin_ab(
+                        &blobs,
+                        &state_dir,
+                        &plugins_dir,
+                        name,
+                        &rollout_opts,
+                        None,
+                    );
+                    blobs.close().await;
+                    let report = report?;
+                    if opts.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&report).unwrap_or_default()
+                        );
+                    } else {
+                        println!(
+                            "rolled out plugin '{}' -> {} (digest={} offline_test={} elapsed={}ms)",
+                            report.plugin,
+                            report.active_slot.as_str(),
+                            report.blob_digest,
+                            report.offline_test_passed,
+                            report.elapsed_ms
+                        );
+                    }
+                    Ok(())
+                }
+                "rollback" => {
+                    let name = opts
+                        .plugin_name
+                        .as_deref()
+                        .ok_or("usage: dialtone plugin rollback <plugin> [--json]")?;
+                    let plugins_dir =
+                        dialtone::plugin::plugins_dir_for_store(&default_store_dir());
+                    let restored =
+                        dialtone::plugin::rollback_installed_plugin(&plugins_dir, name)?;
+                    if opts.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&restored).unwrap_or_default()
+                        );
+                    } else {
+                        println!(
+                            "rolled back plugin '{}' to version {} ({})",
+                            restored.name, restored.version, restored.blob_digest
+                        );
+                    }
+                    Ok(())
+                }
                 other => Err(format!(
-                    "unknown plugin subcommand '{other}' (expected list, install, share, release, or remove)"
+                    "unknown plugin subcommand '{other}' (expected list, install, share, release, rollout, rollback, or remove)"
                 )),
             }
         }).await,

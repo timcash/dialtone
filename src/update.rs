@@ -64,8 +64,10 @@ pub fn has_service(state_dir: &Path, pid: u32, var: impl Fn(&str) -> Option<Stri
 }
 /// A trial binary that has started this many times without becoming healthy is rolled back.
 pub const MAX_TRIAL_STARTS: u32 = 3;
-/// A trial binary must have run this long, healthy, to be kept.
+/// A trial binary must have run this long, healthy, to be kept on WAN/relay routes.
 const TRIAL_MIN_UP: Duration = Duration::from_secs(60);
+/// Fast-commit trial duration when gossip is ready and at least one direct LAN/QUIC neighbor is healthy.
+const TRIAL_LAN_MIN_UP: Duration = Duration::from_secs(15);
 /// ... and must get there within this long of starting (or four beat intervals, if longer).
 const TRIAL_DEADLINE: Duration = Duration::from_secs(180);
 
@@ -73,6 +75,8 @@ const TRIAL_DEADLINE: Duration = Duration::from_secs(180);
 pub static READY: AtomicBool = AtomicBool::new(false);
 /// Current gossip neighbors (set by the Mesh actor).
 pub static NEIGHBORS: AtomicU64 = AtomicU64::new(0);
+/// Current direct-path QUIC neighbors (set by the Paths actor for fast LAN trial commit).
+pub static DIRECT_NEIGHBORS: AtomicU64 = AtomicU64::new(0);
 /// The beat interval in seconds (set by the Mesh actor).
 pub static BEAT_INTERVAL_SECS: AtomicU64 = AtomicU64::new(5);
 static RUNNING_VERSION: OnceLock<String> = OnceLock::new();
@@ -154,6 +158,92 @@ pub fn verify_manifest(
     }
     parse_version(&manifest.version)
         .ok_or_else(|| format!("bad manifest version {}", manifest.version))?;
+    Ok(manifest)
+}
+
+/// Independent mesh-driven plugin release manifest schema (`plugins/releases/<name>` in channel KV).
+pub const PLUGIN_RELEASE_SCHEMA: &str = "dialtone.plugin.release.v1";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginHealthCheck {
+    #[serde(default)]
+    pub offline_args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_path: Option<String>,
+    #[serde(default = "default_plugin_health_timeout")]
+    pub timeout_secs: u64,
+}
+
+fn default_plugin_health_timeout() -> u64 {
+    10
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginReleaseAsset {
+    pub os: String,
+    pub arch: String,
+    pub sha256: String,
+    pub blake3: String,
+    pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_from_sha256: Option<String>,
+    #[serde(default)]
+    pub seed_nodes: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginReleaseManifest {
+    pub schema: String,
+    pub name: String,
+    pub version: String,
+    #[serde(default)]
+    pub channel: String,
+    pub assets: Vec<PluginReleaseAsset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health_check: Option<PluginHealthCheck>,
+}
+
+impl PluginReleaseManifest {
+    pub fn asset_for(&self, os: &str, arch: &str) -> Option<&PluginReleaseAsset> {
+        self.assets.iter().find(|a| a.os == os && a.arch == arch)
+    }
+
+    pub fn own_asset(&self) -> Option<&PluginReleaseAsset> {
+        self.asset_for(std::env::consts::OS, std::env::consts::ARCH)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedPluginRelease {
+    pub manifest: String,
+    pub sig: String,
+}
+
+impl SignedPluginRelease {
+    pub fn verify(&self) -> Result<PluginReleaseManifest, String> {
+        verify_plugin_release(self.manifest.as_bytes(), &self.sig, &release_public_key()?)
+    }
+}
+
+pub fn verify_plugin_release(
+    bytes: &[u8],
+    sig_hex: &str,
+    key: &iroh::PublicKey,
+) -> Result<PluginReleaseManifest, String> {
+    let sig: [u8; 64] = hex::decode(sig_hex.trim())
+        .ok()
+        .and_then(|b| b.try_into().ok())
+        .ok_or("the plugin release signature is not 64 bytes of hex")?;
+    key.verify(bytes, &iroh::Signature::from_bytes(&sig))
+        .map_err(|_| "the plugin release manifest is not signed by the release key".to_string())?;
+    let manifest: PluginReleaseManifest =
+        serde_json::from_slice(bytes).map_err(|e| format!("bad plugin release manifest: {e}"))?;
+    if manifest.schema != PLUGIN_RELEASE_SCHEMA {
+        return Err(format!("unknown plugin release schema {}", manifest.schema));
+    }
+    crate::plugin::validate_plugin_name(&manifest.name)?;
+    parse_version(&manifest.version)
+        .ok_or_else(|| format!("bad plugin release version {}", manifest.version))?;
     Ok(manifest)
 }
 
@@ -500,21 +590,44 @@ pub fn on_start(paths: &Paths) {
     }
 }
 
+/// Compute the effective healthy hold time before committing a trial binary.
+/// Nodes with at least one direct QUIC/LAN neighbor commit in `lan_min` (default 15s)
+/// instead of waiting the full `wan_min` (default 60s).
+pub fn effective_trial_min_up(
+    direct_neighbors: u64,
+    lan_min: Duration,
+    wan_min: Duration,
+) -> Duration {
+    if direct_neighbors > 0 {
+        lan_min.min(wan_min)
+    } else {
+        wan_min
+    }
+}
+
 /// Keep the binary on trial once it is healthy, or roll it back at the deadline.
 fn watch_trial(paths: &Paths, trial: &Trial) {
     let started = Instant::now();
-    let min_up = env_secs("DIALTONE_TRIAL_MIN_SECS", TRIAL_MIN_UP);
+    let wan_min_up = env_secs("DIALTONE_TRIAL_MIN_SECS", TRIAL_MIN_UP);
+    let lan_min_up = env_secs("DIALTONE_TRIAL_LAN_MIN_SECS", TRIAL_LAN_MIN_UP);
     let deadline = env_secs("DIALTONE_TRIAL_DEADLINE_SECS", TRIAL_DEADLINE)
         .max(Duration::from_secs(4 * trial.beat_interval_secs));
     let hangs = test_marker(&paths.exe) == Some(TestMarker::Hang);
     loop {
         std::thread::sleep(Duration::from_millis(500));
+        let direct = DIRECT_NEIGHBORS.load(Ordering::Relaxed);
+        let min_up = effective_trial_min_up(direct, lan_min_up, wan_min_up);
         let healthy = !hangs
             && READY.load(Ordering::Relaxed)
             && (!trial.had_neighbors || NEIGHBORS.load(Ordering::Relaxed) > 0);
         if healthy && started.elapsed() >= min_up {
             match commit(paths, trial) {
-                Ok(()) => crate::dt_info!("[update] kept v{}: it started healthy", trial.version),
+                Ok(()) => crate::dt_info!(
+                    "[update] kept v{}: it started healthy (elapsed={}s, direct_neighbors={})",
+                    trial.version,
+                    started.elapsed().as_secs(),
+                    direct
+                ),
                 Err(e) => {
                     crate::dt_error!("[update] could not record v{} as kept: {e}", trial.version)
                 }
@@ -2080,5 +2193,80 @@ mod tests {
 
         blobs.close_blocking();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn effective_trial_min_up_fast_commits_on_direct_lan_neighbors() {
+        let lan = Duration::from_secs(15);
+        let wan = Duration::from_secs(60);
+        assert_eq!(effective_trial_min_up(0, lan, wan), wan);
+        assert_eq!(effective_trial_min_up(1, lan, wan), lan);
+        assert_eq!(effective_trial_min_up(5, lan, wan), lan);
+        // Never exceeds WAN hold time even if env overrides lan > wan.
+        assert_eq!(
+            effective_trial_min_up(2, Duration::from_secs(90), Duration::from_secs(30)),
+            Duration::from_secs(30)
+        );
+    }
+
+    #[test]
+    fn verify_plugin_release_checks_signature_schema_name_and_asset_selection() {
+        let key = iroh::SecretKey::from_bytes(&[42; 32]);
+        let other = iroh::SecretKey::from_bytes(&[99; 32]);
+        let manifest = PluginReleaseManifest {
+            schema: PLUGIN_RELEASE_SCHEMA.to_string(),
+            name: "robot-chat".to_string(),
+            version: "0.8.71".to_string(),
+            channel: "metal".to_string(),
+            assets: vec![
+                PluginReleaseAsset {
+                    os: "windows".to_string(),
+                    arch: "x86_64".to_string(),
+                    sha256: "a".repeat(64),
+                    blake3: "b".repeat(64),
+                    size: 14_000_000,
+                    delta_from_sha256: None,
+                    seed_nodes: vec!["build-1".to_string()],
+                },
+                PluginReleaseAsset {
+                    os: "linux".to_string(),
+                    arch: "aarch64".to_string(),
+                    sha256: "c".repeat(64),
+                    blake3: "d".repeat(64),
+                    size: 13_500_000,
+                    delta_from_sha256: Some("e".repeat(64)),
+                    seed_nodes: vec!["build-1".to_string()],
+                },
+            ],
+            health_check: Some(PluginHealthCheck {
+                offline_args: vec![
+                    "test".to_string(),
+                    "--offline".to_string(),
+                    "--json".to_string(),
+                ],
+                http_path: Some("/api/health".to_string()),
+                timeout_secs: 10,
+            }),
+        };
+        let bytes = serde_json::to_vec(&manifest).unwrap();
+        let sig = hex::encode(key.sign(&bytes).to_bytes());
+        let verified = verify_plugin_release(&bytes, &sig, &key.public()).unwrap();
+        assert_eq!(verified.name, "robot-chat");
+        assert_eq!(verified.version, "0.8.71");
+        assert_eq!(
+            verified
+                .asset_for("linux", "aarch64")
+                .unwrap()
+                .seed_nodes
+                .as_slice(),
+            &["build-1".to_string()]
+        );
+        assert!(verify_plugin_release(&bytes, &sig, &other.public()).is_err());
+
+        let mut bad_schema = manifest.clone();
+        bad_schema.schema = "wrong.schema.v0".to_string();
+        let bad_bytes = serde_json::to_vec(&bad_schema).unwrap();
+        let bad_sig = hex::encode(key.sign(&bad_bytes).to_bytes());
+        assert!(verify_plugin_release(&bad_bytes, &bad_sig, &key.public()).is_err());
     }
 }
