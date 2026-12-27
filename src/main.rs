@@ -2159,7 +2159,7 @@ fn request_admin_lease_via_auth(
                 command,
                 reason,
                 ttl_sec: 900,
-                timeout_sec: 600,
+                timeout_sec: 10800,
             },
         ))
     })
@@ -3418,7 +3418,7 @@ async fn main() {
                 scope,
                 reason: opts.exec_reason.clone().unwrap_or_default(),
                 ttl_sec,
-                timeout_sec: opts.exec_timeout_secs.unwrap_or(600),
+                timeout_sec: opts.exec_timeout_secs.unwrap_or(10800),
                 out_path: opts.lease_out.as_deref().map(PathBuf::from),
             };
             let outcome = dialtone::lease::request_and_poll_grant(&lease_opts, &state_dir).await?;

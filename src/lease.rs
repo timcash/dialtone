@@ -574,7 +574,7 @@ pub async fn request_admin_lease(
         opts.target, opts.action
     );
 
-    let deadline = Instant::now() + Duration::from_secs(opts.timeout_sec.clamp(10, 900));
+    let deadline = Instant::now() + Duration::from_secs(opts.timeout_sec.clamp(10, 10800));
     loop {
         if Instant::now() >= deadline {
             return Err(format!(
